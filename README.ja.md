@@ -1,17 +1,18 @@
-# Aurallis Core 1.0.0
+# Aurallis Core 1.0.1
 
 **[English (README.md)](README.md)** | **日本語**
 
-[![Version](https://img.shields.io/badge/release-v1.0.0-d4b06c?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v1.0.1-d4b06c?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1b2434?style=flat-square)](#動作要件)
 [![License](https://img.shields.io/badge/license-GPLv3-34d399?style=flat-square)](LICENSE)
 [![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64-7ab2f5?style=flat-square)](#aurallis-core-が追求した技術とこだわり)
+[![BOOTHで支援](https://img.shields.io/badge/support-BOOTH-fc4d50?style=flat-square)](https://hamu-aurallis.booth.pm/)
 
 **PC の圧倒的な FP64 演算力で、DAC の限界を引き出すリアルタイム・オーディオ処理エンジン。**
 
 **Aurallis Core** は、Qobuz・foobar2000 などの Windows 音楽プレーヤーからステレオ PCM をビットパーフェクトに受け取り、リアルタイムで **最高品位 1 ビット DSD 変換（最大 DSD512）** または **最大 705.6 / 768 kHz 高精細 PCM アップサンプリング** を行って USB DAC へ送り出す、Windows 向けオープンソース（GPLv3）のリアルタイム DSP エンジンです。
 
-![Aurallis Core 1.0.0 メイン画面](docs/images/aurallis-main-ja.png)
+![Aurallis Core 1.0.1 メイン画面](docs/images/aurallis-main-ja.png)
 
 ---
 
@@ -159,6 +160,18 @@ powershell -ExecutionPolicy Bypass -File .\Register-Driver.ps1 -Unregister
 ### Q8. アップデート方法とアンインストール方法
 - **アップデート**：音楽プレーヤーと Aurallis Core をどちらも終了し、新しい ZIP の中身を同じフォルダーへ上書きしてください。設定と仮想ドライバー登録はそのまま引き継がれます。
 - **アンインストール**：管理者 PowerShell で `powershell -ExecutionPolicy Bypass -File .\Register-Driver.ps1 -Unregister` を実行して仮想ドライバーの登録を解除したあと、展開フォルダーを削除してください（設定ファイルは `%LOCALAPPDATA%\AurallisCore\settings.xml` に保存されています）。
+
+---
+
+## 開発者支援（BOOTH）
+
+**Aurallis Core** は GNU GPLv3 の下で全フィルター・全モジュレーター・GPU 機能を完全無料・オープンソースとして公開しています。
+
+もし日々のリスニングで気に入っていただけた場合、**BOOTH** からの任意のご支援は今後の新フィルター研究・実機 DAC 互換性検証・機能改善の大きな励みになります。
+
+- **BOOTH（開発者支援ページ）**：https://hamu-aurallis.booth.pm/
+
+アプリ内の **「詳細設定…」→「About（バージョン・開発者支援）」** タブからもいつでも開くことができます。
 
 ---
 

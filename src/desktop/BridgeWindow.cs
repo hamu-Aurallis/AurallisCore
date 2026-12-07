@@ -14,8 +14,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Aurallis Core")]
 [assembly: AssemblyDescription("Aurallis Core real-time audio upsampling and modulation engine")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
 
 namespace AurallisCore.Desktop
 {
@@ -125,7 +125,7 @@ namespace AurallisCore.Desktop
             this.configPath = configPath;
             this.log = log;
             engine = new Engine(directory);
-            log.Write("APP", "Start Aurallis Core 1.0.0 | OS=" + Environment.OSVersion + " | x64=" + Environment.Is64BitOperatingSystem + " | Dir=" + directory);
+            log.Write("APP", "Start Aurallis Core 1.0.1 | OS=" + Environment.OSVersion + " | x64=" + Environment.Is64BitOperatingSystem + " | Dir=" + directory);
 
             string readError = null;
             try { preferences = PreferenceFile.Read(configPath); }
@@ -257,14 +257,14 @@ namespace AurallisCore.Desktop
                 using (var gp = new Pen(goldLine, Math.Max(1.5f, 1.5f * sc)))
                     g.DrawLine(gp, accentX + 2f, header.Height - 1.5f, accentX + accentW, header.Height - 1.5f);
 
-                // Brand wordmark: A U R A L L I S | C O R E [1.0.0] (fully DPI-aware)
+                // Brand wordmark: A U R A L L I S | C O R E [1.0.1] (fully DPI-aware)
                 using (var brandGold = AurallisTheme.DisplayFont(15.0f, FontStyle.Bold))
                 using (var brandWhite = AurallisTheme.DisplayFont(15.0f, FontStyle.Regular))
                 using (var verFont = AurallisTheme.MonoFont(8.0f))
                 {
                     const string leftWord = "A U R A L L I S";
                     const string rightWord = "C O R E";
-                    const string verText = "1.0.0";
+                    const string verText = "1.0.1";
 
                     var sz1 = TextRenderer.MeasureText(g, leftWord, brandGold, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
                     var sz2 = TextRenderer.MeasureText(g, rightWord, brandWhite, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
@@ -910,7 +910,7 @@ namespace AurallisCore.Desktop
                 sb.AppendLine("Aurallis Core Diagnostic Report");
                 sb.AppendLine("========================================================================");
                 sb.AppendLine("Generated     : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss zzz"));
-                sb.AppendLine("App Version   : 1.0.0");
+                sb.AppendLine("App Version   : 1.0.1");
                 sb.AppendLine("OS            : " + Environment.OSVersion + " (64-bit OS=" + Environment.Is64BitOperatingSystem + ")");
                 sb.AppendLine("App Directory : " + directory);
                 sb.AppendLine("Config Path   : " + configPath);

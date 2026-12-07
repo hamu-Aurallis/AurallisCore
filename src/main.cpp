@@ -288,7 +288,7 @@ Settings arguments(int argc,wchar_t** argv) {
 }
 
 void usage() {
-    std::cout<<R"help(Aurallis Core 1.0.0 (Windows x64)
+    std::cout<<R"help(Aurallis Core 1.0.1 (Windows x64)
   --list                    List ASIO drivers, WASAPI endpoints and FP64 GPUs
   --profiles                List filter, modulator and PCM shaper IDs
   --probe                   Check selected ASIO DSD/PCM rate without streaming
@@ -861,7 +861,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         if (s.diagnose) {
             std::cout<<"=== Engine Environment ===\n"
-                     <<"Version : 1.0.0\n"
+                     <<"Version : 1.0.1\n"
                      <<"AVX-512 : "<<(trellis_avx512_available()?"available":"not available")<<"\n";
             print_gpus(false);
             std::cout<<"\n=== Audio Devices ===\n";

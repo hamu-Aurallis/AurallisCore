@@ -2,16 +2,17 @@
 
 **English** | **[日本語 (Japanese)](README.ja.md)**
 
-[![Version](https://img.shields.io/badge/release-v1.0.0-d4b06c?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v1.0.1-d4b06c?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1b2434?style=flat-square)](#system-requirements)
 [![License](https://img.shields.io/badge/license-GPLv3-34d399?style=flat-square)](LICENSE)
 [![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64-7ab2f5?style=flat-square)](#why-aurallis-core)
+[![Support on BOOTH](https://img.shields.io/badge/support-BOOTH-fc4d50?style=flat-square)](https://hamu-aurallis.booth.pm/)
 
 **Unleash your DAC's true analog potential with real-time 64-bit floating-point upsampling, 4.19-million-tap FIR filtering, and 64-bit look-ahead Trellis DSD modulation.**
 
 **Aurallis Core** is an open-source (GPLv3) Windows real-time audio DSP engine and bit-perfect virtual ASIO driver. It receives stereo PCM from music players such as Qobuz, foobar2000, or Roon, performs studio-grade **1-bit DSD modulation (up to DSD512)** or **high-precision PCM upsampling (up to 705.6 / 768 kHz)** entirely in 64-bit double precision (`FP64`), and streams directly to your USB DAC via Native ASIO or WASAPI Exclusive.
 
-![Aurallis Core 1.0.0 Main Interface](docs/images/aurallis-main-en.png)
+![Aurallis Core 1.0.1 Main Interface](docs/images/aurallis-main-en.png)
 
 ---
 
@@ -56,7 +57,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 ## Quick Start (4 Steps)
 
 ### Step 1: Download & Extract to a Permanent Folder
-1. Download `AurallisCore-1.0.0-win-x64.zip` from the **Releases** page.
+1. Download `AurallisCore-1.0.1-win-x64.zip` from the **Releases** page.
 2. Right-click the ZIP → **Properties** → check **Unblock** (if shown) → **OK**.
 3. Extract to a permanent location such as `C:\Tools\AurallisCore`.
    > *Note*: Registering the virtual ASIO driver records the absolute path to `bin\AurallisCoreDriver.dll`. If you move the folder later, simply re-run Step 3.
@@ -104,7 +105,7 @@ To capture bit-perfect PCM from Qobuz, foobar2000, or other ASIO-capable players
 
 ### Q1. DSD512 is silent (no audio / DAC does not lock)
 Many USB DACs (including common ESS/XMOS designs) only support **44.1 kHz-family DSD512 (22.5792 MHz)** and silently mute if sent 48 kHz-family DSD512 (24.576 MHz).
-- Ensure **Settings… → 44.1 / 48 kHz Clock Family** is set to **`Lock to 44.1 kHz Family`** (default in v1.0.0). Both 44.1 kHz and 48 kHz PCM sources will cleanly convert to 22.5792 MHz DSD512.
+- Ensure **Settings… → 44.1 / 48 kHz Clock Family** is set to **`Lock to 44.1 kHz Family`** (default). Both 44.1 kHz and 48 kHz PCM sources will cleanly convert to 22.5792 MHz DSD512.
 
 ### Q2. `ASIO init failed: No device` or cannot open DAC
 Another application (player, DAW, or browser) is holding exclusive access to your DAC, or the USB link reset.
@@ -158,6 +159,18 @@ powershell -ExecutionPolicy Bypass -File .\Build.ps1 -Compiler "C:\llvm-mingw\bi
 .\bin\AurallisCoreEngine.exe --benchmark --mode dsd --rate 256 `
   --1x aura-apod-minimax-Min --modulator aurallis7-256-optimized --seconds 5
 ```
+
+---
+
+## Support Development
+
+**Aurallis Core** is 100% free and open-source software under the GNU GPLv3 license — every filter, modulator, and GPU feature is unlocked for everyone.
+
+If Aurallis Core enhances your music listening and you would like to support ongoing DSP filter research, DAC hardware compatibility testing, and future development, optional donations are gratefully accepted on **BOOTH**:
+
+- **BOOTH (Optional Developer Support)**: https://hamu-aurallis.booth.pm/
+
+You can also open the support page anytime from **Settings… → About & Support** inside the app.
 
 ---
 

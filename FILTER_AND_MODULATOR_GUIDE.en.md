@@ -1,8 +1,8 @@
-# Aurallis Core 1.0.0 — Complete Guide to Filters, Modulators & PCM Shapers
+# Aurallis Core 1.0.1 — Complete Guide to Filters, Modulators & PCM Shapers
 
 **English** | **[日本語 (FILTER_AND_MODULATOR_GUIDE.md)](FILTER_AND_MODULATOR_GUIDE.md)**
 
-This guide explains every **interpolation filter**, **DSD modulator**, and **PCM multi-bit noise shaper** included in Aurallis Core 1.0.0 — how each works, its design philosophy, measured objective performance, and sonic character.
+This guide explains every **interpolation filter**, **DSD modulator**, and **PCM multi-bit noise shaper** included in Aurallis Core 1.0.1 — how each works, its design philosophy, measured objective performance, and sonic character.
 
 > **Why upsample and modulate on your PC in 64-bit FP64?**
 > Dedicated DAC chips are forced to squeeze digital filters into a few hundred fixed-point taps. Aurallis Core moves that processing onto modern x64 CPUs (AVX2 / AVX-512) and FP64 GPUs — running 1,000- to **4.19-million-tap** double-precision filters and **64-bit look-ahead Trellis DSD modulation (`Aurallis7`)** in real time so your DAC can act as a pure, unburdened D/A converter.

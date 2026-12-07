@@ -1,4 +1,4 @@
-# Aurallis Core 1.0.0 参照 DSP・Aurallis7 トレリス変調器 技術仕様
+# Aurallis Core 1.0.1 参照 DSP・Aurallis7 トレリス変調器 技術仕様
 
 ## 1. Aurallis7 トレリス変調器（ストリーミング M-Algorithm）
 

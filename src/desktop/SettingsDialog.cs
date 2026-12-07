@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -9,6 +12,10 @@ namespace AurallisCore.Desktop
 {
     internal sealed class SettingsDialog : Form
     {
+        private const string VersionString = "1.0.1";
+        private const string GitHubUrl = "https://github.com/hamu-Aurallis/AurallisCore";
+        private const string BoothUrl = "https://hamu-aurallis.booth.pm/";
+
         private sealed class SettingsDraft
         {
             internal string Input;
@@ -71,6 +78,195 @@ namespace AurallisCore.Desktop
             }
         }
 
+        private sealed class DarkTabButton : Control
+        {
+            private bool activeTab;
+            private bool hovered;
+
+            internal DarkTabButton(string name)
+            {
+                Name = name;
+                DoubleBuffered = true;
+                Cursor = Cursors.Hand;
+                Font = AurallisTheme.UiBoldFont(9.5f);
+                TabStop = true;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                         ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
+                         ControlStyles.Selectable | ControlStyles.SupportsTransparentBackColor, true);
+                BackColor = Color.Transparent;
+            }
+
+            internal bool Active
+            {
+                get { return activeTab; }
+                set { if (activeTab != value) { activeTab = value; Invalidate(); } }
+            }
+
+            protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
+            protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
+            protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                float s = AurallisTheme.DpiScale(g);
+
+                Color parentBg = Parent != null && Parent.BackColor != Color.Transparent ? Parent.BackColor : AurallisTheme.BgChassis;
+                g.Clear(parentBg);
+
+                var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+                Color bg = activeTab ? Color.FromArgb(26, 33, 47) : (hovered ? Color.FromArgb(20, 26, 38) : Color.FromArgb(14, 18, 26));
+                Color border = activeTab ? Color.FromArgb(90, AurallisTheme.Gold) : AurallisTheme.BorderSubtle;
+                Color fg = activeTab ? AurallisTheme.GoldBright : (hovered ? AurallisTheme.TextPrimary : AurallisTheme.TextSecondary);
+
+                using (var path = AurallisTheme.RoundedRect(rect, 7f * s))
+                using (var fill = new SolidBrush(bg))
+                using (var pen = new Pen(border, 1f))
+                {
+                    g.FillPath(fill, path);
+                    g.DrawPath(pen, path);
+                }
+
+                if (activeTab)
+                {
+                    int barPad = AurallisTheme.S(14f, s);
+                    float barH = Math.Max(2f, 2.2f * s);
+                    using (var gp = new SolidBrush(AurallisTheme.Gold))
+                        g.FillRectangle(gp, barPad, Height - barH - 1f, Math.Max(10, Width - barPad * 2), barH);
+                }
+
+                TextRenderer.DrawText(g, Text, Font, new Rectangle(8, 0, Math.Max(10, Width - 16), Height), fg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+        }
+
+        private sealed class AboutBannerPanel : Control
+        {
+            internal string Subtitle = "";
+
+            internal AboutBannerPanel()
+            {
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                         ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                float s = AurallisTheme.DpiScale(g);
+
+                Color parentBg = Parent != null && Parent.BackColor != Color.Transparent ? Parent.BackColor : AurallisTheme.BgCard;
+                g.Clear(parentBg);
+
+                var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+                using (var path = AurallisTheme.RoundedRect(rect, 10f * s))
+                using (var bg = new LinearGradientBrush(rect, Color.FromArgb(13, 18, 28), AurallisTheme.BgOled, LinearGradientMode.Vertical))
+                using (var border = new Pen(AurallisTheme.BorderOled, 1.1f))
+                {
+                    g.FillPath(bg, path);
+                    g.DrawPath(border, path);
+                }
+
+                // Subtle top gold accent
+                int gpad = AurallisTheme.S(24f, s);
+                using (var glow = new LinearGradientBrush(new RectangleF(gpad, 1f, Math.Max(40f, Width - gpad * 2f), 2f),
+                    Color.FromArgb(0, AurallisTheme.Gold), Color.FromArgb(140, AurallisTheme.Gold), LinearGradientMode.Horizontal))
+                {
+                    var blend = new ColorBlend(3);
+                    blend.Colors = new[] { Color.FromArgb(0, AurallisTheme.Gold), Color.FromArgb(160, AurallisTheme.Gold), Color.FromArgb(0, AurallisTheme.Gold) };
+                    blend.Positions = new[] { 0f, 0.5f, 1f };
+                    glow.InterpolationColors = blend;
+                    using (var pen = new Pen(glow, Math.Max(1.5f, 1.5f * s)))
+                        g.DrawLine(pen, gpad, 1.5f, Width - gpad, 1.5f);
+                }
+
+                // Bespoke geometric 'A' emblem on the left
+                float emSz = 56f * s;
+                float emX = 24f * s;
+                float emY = (Height - emSz) / 2f;
+                var emRect = new RectangleF(emX, emY, emSz, emSz);
+                using (var ep = AurallisTheme.RoundedRect(emRect, 12f * s))
+                using (var ebg = new LinearGradientBrush(emRect, Color.FromArgb(30, 38, 54), Color.FromArgb(10, 13, 20), 50f))
+                using (var epen = new Pen(AurallisTheme.Gold, Math.Max(1.5f, 1.8f * s)))
+                {
+                    g.FillPath(ebg, ep);
+                    g.DrawPath(epen, ep);
+                }
+                using (var ap = new Pen(AurallisTheme.GoldBright, Math.Max(2.2f, 3.0f * s)))
+                {
+                    ap.StartCap = LineCap.Round;
+                    ap.EndCap = LineCap.Round;
+                    ap.LineJoin = LineJoin.Round;
+                    float cx = emX + emSz * 0.5f;
+                    float topY = emY + emSz * 0.24f;
+                    float botY = emY + emSz * 0.74f;
+                    float lx = emX + emSz * 0.30f;
+                    float rx = emX + emSz * 0.70f;
+                    float by = emY + emSz * 0.58f;
+                    g.DrawLine(ap, lx, botY, cx, topY);
+                    g.DrawLine(ap, cx, topY, rx, botY);
+                    g.DrawLine(ap, emX + emSz * 0.38f, by, emX + emSz * 0.62f, by);
+                }
+
+                int textX = (int)Math.Round(emX + emSz + 20f * s);
+                int textW = Math.Max(120, Width - textX - AurallisTheme.S(20f, s));
+
+                using (var brandGold = AurallisTheme.DisplayFont(17f, FontStyle.Bold))
+                using (var brandWhite = AurallisTheme.DisplayFont(17f, FontStyle.Regular))
+                using (var verFont = AurallisTheme.MonoFont(9.0f, FontStyle.Bold))
+                using (var subFont = AurallisTheme.UiFont(9.4f))
+                {
+                    const string leftW = "A U R A L L I S";
+                    const string rightW = "C O R E";
+                    string verBadge = "v" + VersionString;
+
+                    var sz1 = TextRenderer.MeasureText(g, leftW, brandGold, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
+                    var sz2 = TextRenderer.MeasureText(g, rightW, brandWhite, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
+                    var szV = TextRenderer.MeasureText(g, verBadge, verFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
+                    int subH = AurallisTheme.LineHeight(g, subFont);
+
+                    int totalH = sz1.Height + AurallisTheme.S(8f, s) + subH;
+                    int y0 = Math.Max(AurallisTheme.S(12f, s), (Height - totalH) / 2);
+
+                    TextRenderer.DrawText(g, leftW, brandGold, new Rectangle(textX, y0, sz1.Width + 4, sz1.Height + 2),
+                        AurallisTheme.GoldBright, TextFormatFlags.Left | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+
+                    int divX = textX + sz1.Width + AurallisTheme.S(10f, s);
+                    int divH = Math.Max(AurallisTheme.S(18f, s), sz1.Height - AurallisTheme.S(8f, s));
+                    using (var vpen = new Pen(Color.FromArgb(72, AurallisTheme.Gold), Math.Max(1.2f, 1.2f * s)))
+                        g.DrawLine(vpen, divX, y0 + (sz1.Height - divH) / 2, divX, y0 + (sz1.Height + divH) / 2);
+
+                    int rx = divX + AurallisTheme.S(11f, s);
+                    TextRenderer.DrawText(g, rightW, brandWhite, new Rectangle(rx, y0, sz2.Width + 4, sz2.Height + 2),
+                        AurallisTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+
+                    int px = rx + sz2.Width + AurallisTheme.S(14f, s);
+                    int pillW = szV.Width + AurallisTheme.S(18f, s);
+                    int pillH = szV.Height + AurallisTheme.S(6f, s);
+                    int pillY = y0 + (sz1.Height - pillH) / 2;
+                    var pill = new RectangleF(px, pillY, pillW, pillH);
+                    using (var pPath = AurallisTheme.RoundedRect(pill, 5f * s))
+                    using (var pFill = new SolidBrush(AurallisTheme.GoldDarkBg))
+                    using (var pPen = new Pen(AurallisTheme.Gold, 1f))
+                    {
+                        g.FillPath(pFill, pPath);
+                        g.DrawPath(pPen, pPath);
+                    }
+                    TextRenderer.DrawText(g, verBadge, verFont, new Rectangle(px, pillY, pillW, pillH), AurallisTheme.GoldBright,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+
+                    int subY = y0 + sz1.Height + AurallisTheme.S(8f, s);
+                    TextRenderer.DrawText(g, Subtitle, subFont, new Rectangle(textX, subY, textW, subH + 4),
+                        AurallisTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                }
+            }
+        }
+
         private readonly Preferences preferences;
         private readonly SettingsDraft draft;
         private readonly Func<Devices> getDevices;
@@ -79,8 +275,26 @@ namespace AurallisCore.Desktop
         private readonly Func<Task> rescanAction;
         private readonly Action onChanged;
 
+        // Top tab bar & pages
+        private readonly DarkTabButton settingsTabBtn = new DarkTabButton("TabSettings");
+        private readonly DarkTabButton aboutTabBtn = new DarkTabButton("TabAbout");
+        private TableLayoutPanel settingsPage;
+        private TableLayoutPanel aboutPage;
+        private int activeTabIndex;
+
+        // Settings cards
         private DarkCard ioCard;
         private DarkCard engCard;
+
+        // About cards & controls
+        private readonly AboutBannerPanel aboutBanner = new AboutBannerPanel();
+        private DarkCard supportCard;
+        private DarkCard licenseCard;
+        private readonly Label supportDesc = new Label();
+        private readonly Label boothUrlLabel = new Label();
+        private readonly DarkButton boothBtn = new DarkButton("OpenBooth", "", true);
+        private readonly DarkButton githubBtn = new DarkButton("OpenGitHub", "", false);
+        private readonly Label licenseDesc = new Label();
 
         private readonly DarkComboBox input = new DarkComboBox("Input");
         private readonly DarkComboBox sourceMode = new DarkComboBox("SourceMode");
@@ -143,8 +357,8 @@ namespace AurallisCore.Desktop
             KeyPreview = true;
             AutoScaleDimensions = new SizeF(96, 96);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(880, 704);
-            MinimumSize = new Size(780, 640);
+            ClientSize = new Size(880, 728);
+            MinimumSize = new Size(780, 650);
             BackColor = AurallisTheme.BgChassis;
             ForeColor = AurallisTheme.TextPrimary;
             Font = AurallisTheme.UiFont(9.5f);
@@ -154,6 +368,7 @@ namespace AurallisCore.Desktop
             Compose();
             ApplyLanguage();
             SyncFromDraft();
+            SelectTab(0);
             Bind();
         }
 
@@ -241,22 +456,58 @@ namespace AurallisCore.Desktop
             grid.Controls.Add(cell, col, row);
         }
 
+        private void SelectTab(int index)
+        {
+            activeTabIndex = index;
+            settingsTabBtn.Active = (index == 0);
+            aboutTabBtn.Active = (index == 1);
+            settingsPage.Visible = (index == 0);
+            aboutPage.Visible = (index == 1);
+            rescanBtn.Visible = (index == 0);
+        }
+
+        private static void OpenExternalUrl(string url)
+        {
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+            catch { }
+        }
+
         private void Compose()
         {
             var root = new TableLayoutPanel {
                 ColumnCount = 1,
                 RowCount = 4,
                 Dock = DockStyle.Fill,
-                Padding = new Padding(22, 16, 22, 16),
+                Padding = new Padding(22, 14, 22, 14),
                 BackColor = AurallisTheme.BgChassis
             };
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 55f));
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 45f));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 54f));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44f));  // Tab bar
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // Lock banner
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));  // Active page host
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52f));  // Footer
             Controls.Add(root);
 
+            // Row 0: Luxury 2-tab bar (Settings | About & Support)
+            var tabBar = new TableLayoutPanel {
+                ColumnCount = 2,
+                RowCount = 1,
+                Dock = DockStyle.Fill,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            tabBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            tabBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            tabBar.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            settingsTabBtn.Dock = DockStyle.Fill;
+            settingsTabBtn.Margin = new Padding(0, 0, 6, 0);
+            aboutTabBtn.Dock = DockStyle.Fill;
+            aboutTabBtn.Margin = new Padding(6, 0, 0, 0);
+            tabBar.Controls.Add(settingsTabBtn, 0, 0);
+            tabBar.Controls.Add(aboutTabBtn, 1, 0);
+            root.Controls.Add(tabBar, 0, 0);
+
+            // Row 1: Lock banner
             lockBanner.ForeColor = AurallisTheme.Amber;
             lockBanner.BackColor = AurallisTheme.AmberBg;
             lockBanner.Font = AurallisTheme.UiFont(9.0f);
@@ -264,11 +515,25 @@ namespace AurallisCore.Desktop
             lockBanner.Height = 32;
             lockBanner.Dock = DockStyle.Top;
             lockBanner.TextAlign = ContentAlignment.MiddleCenter;
-            lockBanner.Margin = new Padding(0, 0, 0, 10);
+            lockBanner.Margin = new Padding(0, 0, 0, 8);
             lockBanner.Visible = false;
-            root.Controls.Add(lockBanner, 0, 0);
+            root.Controls.Add(lockBanner, 0, 1);
 
-            // Card 1: I/O & Format Details
+            // Row 2: Page Host (holds both Settings page & About page)
+            var pageHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
+
+            // --- Page 0: Settings Page ---
+            settingsPage = new TableLayoutPanel {
+                ColumnCount = 1,
+                RowCount = 2,
+                Dock = DockStyle.Fill,
+                BackColor = Color.Transparent,
+                Margin = Padding.Empty
+            };
+            settingsPage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            settingsPage.RowStyles.Add(new RowStyle(SizeType.Percent, 55f));
+            settingsPage.RowStyles.Add(new RowStyle(SizeType.Percent, 45f));
+
             ioCard = new DarkCard("", "I/O & CLOCK");
             ioCard.Dock = DockStyle.Fill;
             ioCard.Margin = new Padding(0, 0, 0, 12);
@@ -289,12 +554,11 @@ namespace AurallisCore.Desktop
             ioGrid.Controls.Add(intHost, 1, 3);
 
             ioCard.Body.Controls.Add(ioGrid);
-            root.Controls.Add(ioCard, 0, 1);
+            settingsPage.Controls.Add(ioCard, 0, 0);
 
-            // Card 2: Engine, Hardware & Language
             engCard = new DarkCard("", "BUFFER, GPU & LANGUAGE");
             engCard.Dock = DockStyle.Fill;
-            engCard.Margin = new Padding(0, 0, 0, 12);
+            engCard.Margin = new Padding(0, 0, 0, 10);
             var engGrid = MakeGrid(2);
             engGrid.RowCount = 3;
             engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 38f));
@@ -318,9 +582,95 @@ namespace AurallisCore.Desktop
             AddField(engGrid, 1, 2, language, languageLabel);
 
             engCard.Body.Controls.Add(engGrid);
-            root.Controls.Add(engCard, 0, 2);
+            settingsPage.Controls.Add(engCard, 0, 1);
 
-            // Footer: Left [Rescan]  |  Right [Cancel] [Apply] [OK]
+            // --- Page 1: About & Developer Support Page ---
+            aboutPage = new TableLayoutPanel {
+                ColumnCount = 1,
+                RowCount = 3,
+                Dock = DockStyle.Fill,
+                BackColor = Color.Transparent,
+                Margin = Padding.Empty,
+                Visible = false
+            };
+            aboutPage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            aboutPage.RowStyles.Add(new RowStyle(SizeType.Absolute, 114f));
+            aboutPage.RowStyles.Add(new RowStyle(SizeType.Percent, 58f));
+            aboutPage.RowStyles.Add(new RowStyle(SizeType.Percent, 42f));
+
+            aboutBanner.Dock = DockStyle.Fill;
+            aboutBanner.Margin = new Padding(0, 0, 0, 12);
+            aboutPage.Controls.Add(aboutBanner, 0, 0);
+
+            // Developer Support (BOOTH) Card
+            supportCard = new DarkCard("", "SUPPORT DEVELOPMENT");
+            supportCard.Dock = DockStyle.Fill;
+            supportCard.Margin = new Padding(0, 0, 0, 12);
+
+            var supportLayout = new TableLayoutPanel {
+                ColumnCount = 1,
+                RowCount = 3,
+                Dock = DockStyle.Fill,
+                BackColor = Color.Transparent,
+                Margin = Padding.Empty
+            };
+            supportLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            supportLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            supportLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            supportLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48f));
+
+            supportDesc.Dock = DockStyle.Fill;
+            supportDesc.UseMnemonic = false;
+            supportDesc.ForeColor = AurallisTheme.TextPrimary;
+            supportDesc.Font = AurallisTheme.UiFont(9.1f);
+            supportDesc.Margin = new Padding(0, 2, 0, 4);
+
+            boothUrlLabel.AutoSize = true;
+            boothUrlLabel.UseMnemonic = false;
+            boothUrlLabel.ForeColor = AurallisTheme.Gold;
+            boothUrlLabel.Font = AurallisTheme.MonoFont(8.4f);
+            boothUrlLabel.Text = "BOOTH  : " + BoothUrl + "\nGitHub : " + GitHubUrl;
+            boothUrlLabel.Margin = new Padding(0, 0, 0, 8);
+
+            var linkRow = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
+            boothBtn.Size = new Size(250, 38);
+            githubBtn.Size = new Size(228, 38);
+            linkRow.Controls.Add(boothBtn);
+            linkRow.Controls.Add(githubBtn);
+            Action layoutLinks = () => {
+                if (linkRow.ClientSize.Width <= 0) return;
+                int y = Math.Max(2, (linkRow.ClientSize.Height - boothBtn.Height) / 2);
+                int gap = Math.Max(10, boothBtn.Height / 3);
+                boothBtn.Location = new Point(0, y);
+                githubBtn.Location = new Point(boothBtn.Width + gap, y);
+            };
+            linkRow.Resize += (s, e) => layoutLinks();
+            linkRow.Layout += (s, e) => layoutLinks();
+
+            supportLayout.Controls.Add(supportDesc, 0, 0);
+            supportLayout.Controls.Add(boothUrlLabel, 0, 1);
+            supportLayout.Controls.Add(linkRow, 0, 2);
+            supportCard.Body.Controls.Add(supportLayout);
+            aboutPage.Controls.Add(supportCard, 0, 1);
+
+            // Engine Info & License Card
+            licenseCard = new DarkCard("", "LICENSE & TRADEMARKS");
+            licenseCard.Dock = DockStyle.Fill;
+            licenseCard.Margin = new Padding(0, 0, 0, 10);
+
+            licenseDesc.Dock = DockStyle.Fill;
+            licenseDesc.UseMnemonic = false;
+            licenseDesc.ForeColor = AurallisTheme.TextSecondary;
+            licenseDesc.Font = AurallisTheme.UiFont(9.0f);
+            licenseDesc.Margin = new Padding(0, 2, 0, 0);
+            licenseCard.Body.Controls.Add(licenseDesc);
+            aboutPage.Controls.Add(licenseCard, 0, 2);
+
+            pageHost.Controls.Add(settingsPage);
+            pageHost.Controls.Add(aboutPage);
+            root.Controls.Add(pageHost, 0, 2);
+
+            // Row 3: Footer
             var footer = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
             rescanBtn.Size = new Size(168, 38);
             cancelBtn.Size = new Size(112, 38);
@@ -355,6 +705,9 @@ namespace AurallisCore.Desktop
         private void ApplyLanguage()
         {
             Text = L10n.T("詳細設定 — Aurallis Core", "Settings — Aurallis Core");
+            settingsTabBtn.Text = L10n.T("設定（入出力・エンジン・言語）", "Settings (I/O, Engine & Language)");
+            aboutTabBtn.Text = L10n.T("About（バージョン・開発者支援）", "About & Support (v" + VersionString + ")");
+
             lockBanner.Text = L10n.T(
                 "現在出力中です。設定を変更するにはメイン画面で「停止」を押してください。",
                 "Playback is active. Click Stop on the main window before changing settings.");
@@ -375,6 +728,32 @@ namespace AurallisCore.Desktop
             headroom.Text = L10n.T("ピーク保護（先読み）", "Look-Ahead Peak Protection");
             autoStart.Text = L10n.T("起動時に開始", "Auto-Start on Launch");
             languageLabel.Text = L10n.T("表示言語 / Language", "Language / 表示言語");
+
+            // About tab strings
+            aboutBanner.Subtitle = L10n.T(
+                "全段 FP64 リアルタイム DSD / PCM オーディオ処理エンジン（Windows x64）",
+                "End-to-End 64-Bit FP64 Real-Time DSD & PCM Audio Engine (Windows x64)");
+            aboutBanner.Invalidate();
+
+            supportCard.SetHeader(L10n.T("開発者支援（BOOTH）", "Support Development (BOOTH)"), "OPTIONAL DONATION");
+            supportDesc.Text = L10n.T(
+                "Aurallis Core は GNU GPLv3 の下で全機能を完全無料・オープンソースとして公開しています。\n" +
+                "BOOTH からの任意のご支援は、今後の新フィルター研究や DAC 互換性検証の励みになります。",
+                "Aurallis Core is 100% free and open-source software under the GNU GPLv3 license.\n" +
+                "Optional donations on BOOTH directly support ongoing DSP research, DAC testing, and updates.");
+            boothBtn.Text = L10n.T("BOOTH で開発を支援する ↗", "Support on BOOTH ↗");
+            githubBtn.Text = L10n.T("GitHub ページを開く ↗", "GitHub Repository ↗");
+
+            licenseCard.SetHeader(L10n.T("バージョン・ライセンス情報", "Version & License Information"), "GNU GPLv3");
+            licenseDesc.Text = L10n.T(
+                "バージョン : Aurallis Core v" + VersionString + " (Windows x64 / AVX2 + AVX-512 / CUDA & OpenCL FP64)\n" +
+                "ライセンス : GNU General Public License v3.0 (GPLv3)\n" +
+                "商標表記   : ASIO is a trademark and software of Steinberg Media Technologies GmbH.\n" +
+                "             DSD is a registered trademark of Sony Group Corporation.",
+                "Version    : Aurallis Core v" + VersionString + " (Windows x64 / AVX2 + AVX-512 / CUDA & OpenCL FP64)\n" +
+                "License    : GNU General Public License v3.0 (GPLv3)\n" +
+                "Trademarks : ASIO is a trademark and software of Steinberg Media Technologies GmbH.\n" +
+                "             DSD is a registered trademark of Sony Group Corporation.");
 
             input.AccessibleName = inputLabel.Text;
             output.AccessibleName = outputLabel.Text;
@@ -614,6 +993,11 @@ namespace AurallisCore.Desktop
 
         private void Bind()
         {
+            settingsTabBtn.Click += (s, e) => SelectTab(0);
+            aboutTabBtn.Click += (s, e) => SelectTab(1);
+            boothBtn.Click += (s, e) => OpenExternalUrl(BoothUrl);
+            githubBtn.Click += (s, e) => OpenExternalUrl(GitHubUrl);
+
             input.SelectedIndexChanged += (s, e) => OnDraftEdited(true);
             output.SelectedIndexChanged += (s, e) => OnDraftEdited(true);
             sourceMode.SelectedIndexChanged += (s, e) => OnDraftEdited(true);

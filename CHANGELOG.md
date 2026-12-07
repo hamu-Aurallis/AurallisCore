@@ -2,6 +2,18 @@
 
 All notable changes to **Aurallis Core** are documented here.
 
+## [1.0.1] — About & Support Tab, GitHub Funding
+
+### English
+- Added a dedicated **About & Support** tab inside **Settings…** displaying version (`v1.0.1`), GPLv3 license & trademark details, and direct links to GitHub and optional developer support on **BOOTH** (`https://hamu-aurallis.booth.pm/`).
+- Added `.github/FUNDING.yml` and Support Development sections to `README.md` and `README.ja.md`.
+
+### 日本語
+- **「詳細設定…」** 内に **「About（バージョン・開発者支援）」** タブを追加し、バージョン表示（`v1.0.1`）・ライセンス／商標表記・GitHub および **BOOTH** 開発者支援ページ（`https://hamu-aurallis.booth.pm/`）へのリンクを掲載しました。
+- GitHub の Sponsor ボタン用 `.github/FUNDING.yml` と、`README.md` / `README.ja.md` の開発者支援セクションを追加しました。
+
+---
+
 ## [1.0.0] — Initial Public Release
 
 ### English
