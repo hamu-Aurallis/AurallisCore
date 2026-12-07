@@ -1,1 +1,169 @@
-# AurallisCore
+# Aurallis Core
+
+**English** | **[日本語 (Japanese)](README.ja.md)**
+
+[![Version](https://img.shields.io/badge/release-v1.0.0-d4b06c?style=flat-square)](CHANGELOG.md)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1b2434?style=flat-square)](#system-requirements)
+[![License](https://img.shields.io/badge/license-GPLv3-34d399?style=flat-square)](LICENSE)
+[![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64-7ab2f5?style=flat-square)](#why-aurallis-core)
+
+**Unleash your DAC's true analog potential with real-time 64-bit floating-point upsampling, 4.19-million-tap FIR filtering, and 64-bit look-ahead Trellis DSD modulation.**
+
+**Aurallis Core** is an open-source (GPLv3) Windows real-time audio DSP engine and bit-perfect virtual ASIO driver. It receives stereo PCM from music players such as Qobuz, foobar2000, or Roon, performs studio-grade **1-bit DSD modulation (up to DSD512)** or **high-precision PCM upsampling (up to 705.6 / 768 kHz)** entirely in 64-bit double precision (`FP64`), and streams directly to your USB DAC via Native ASIO or WASAPI Exclusive.
+
+![Aurallis Core 1.0.0 Main Interface](docs/images/aurallis-main-en.png)
+
+---
+
+## Why Aurallis Core?
+
+On-chip digital filters and delta-sigma modulators inside commercial DAC silicon are constrained by tiny die area, power budgets, and fixed-point arithmetic. Aurallis Core moves that heavy mathematics to your desktop CPU (AVX2 / AVX-512) and FP64-capable GPU, letting your DAC focus purely on clean D/A conversion and analog output:
+
+- **End-to-End 64-Bit Floating-Point (`FP64`) Pipeline**: Interpolation filters, digital volume attenuation, look-ahead peak protection, and modulators all compute in full double precision.
+- **Custom `aura-*` Filter Architecture**:
+  - **Digital Reference (`aura-apod-minimax-*`, `aura-dpss-gauss-*`, `aura-hires-clean-*`)**: `< 10⁻⁹ dB` passband ripple and **`-220 dB`** stopband attenuation across the full cascade.
+  - **Non-LTI Adaptive Transient Hybrid (`aura-analog-adaptive-transient`)**: Combines `-220 dB` DPSS precision on steady tones with zero-phase, ultra-low-overshoot (`5.47%`) non-ringing Gaussian response on musical transients — zero CCIF distortion on steady signals, razor-sharp realism on percussion and plucked strings.
+  - **4.19-Million-Tap NUPOLS (`aura-sinc-4m-nupols`)**: Non-uniform partitioned FFT convolution reaching **`-252.1 dB`** stopband rejection with optional GPU acceleration.
+- **`Aurallis7` Look-Ahead Trellis DSD Modulator**: Unlike conventional 1-step greedy delta-sigma modulators, `Aurallis7` tracks up to **8 parallel beam candidates** and looks **48–64 bits into the future** to pick the optimal 1-bit stream — achieving **> 229 dB audible-band dynamic range**, **< 1 dB noise floor modulation (NFM)**, and **zero overload resets** in real time (automatic runtime AVX-512 / AVX2 dispatch).
+- **High-Precision PCM Upsampling (Up to 768 kHz)**: Reuse every filter with 24-bit or 32-bit output and a **15th-order multi-bit noise shaper** (`shaper-15`, **225.7 dB DR20** at 24-bit / 705.6 kHz).
+- **Multi-Vendor FP64 GPU Offload**: Supports both **NVIDIA CUDA** and **OpenCL FP64 (`cl_khr_fp64`)** for AMD Radeon (RDNA2+), Intel Arc B-Series, and legacy GeForce GPUs, with seamless automatic CPU fallback.
+- **Windows 11 Hybrid CPU Real-Time QoS**: Prevents EcoQoS throttling on Intel Core Ultra 200S / 12th–14th Gen hybrid CPUs using `HighQoS`, dynamic `EfficiencyClass` P-core CPU Set pinning (untouched on homogeneous Ryzen CPUs), MMCSS `"Pro Audio"` thread priority, and a 1.0 ms high-resolution waitable timer.
+- **Hardware-Inspired Dark UI (English & Japanese)**: Front-panel OLED signal path telemetry, latency-synchronized **32-band real-time FFT spectrum analyzer**, `0.1 dB`-step rotary FP64 volume dial, pop-free cosine fade-out on stop, and instant in-app **English / Japanese** language switching.
+
+### Documentation
+
+| Document | Description |
+|---|---|
+| **[FILTER_AND_MODULATOR_GUIDE.en.md](FILTER_AND_MODULATOR_GUIDE.en.md)** | Complete English guide to all filters, `Aurallis7` / `SDM` modulators, PCM shapers, and recommended presets |
+| **[FILTER_AND_MODULATOR_GUIDE.md](FILTER_AND_MODULATOR_GUIDE.md)** | Full Japanese filter, modulator & PCM shaper guide (日本語) |
+| **[REFERENCE_DSP.md](REFERENCE_DSP.md)** | Technical specifications & digital audit measurements (`aura-*`, `Aurallis7`, GPU FP64, QoS, FFT) |
+| **[FILTERS.md](FILTERS.md)** | Specifications for cascaded polyphase Sinc (`casc-sinc-*`), long FFT Sinc (`sinc-64k..4m`), and 1-loop ΔΣ modulators |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history & v1.0.0 release notes |
+
+---
+
+## System Requirements
+
+- **OS**: Windows 11 / 10 64-bit (.NET Framework 4.8+, built into Windows)
+- **CPU**: x64 CPU with AVX2 / FMA (Intel 4th Gen+ / AMD Zen+)
+  - **AVX-512 CPUs** (e.g., AMD Ryzen 7000 / 9000) automatically enable the accelerated `Aurallis7` path, supporting real-time DSD512 trellis modulation (`Aurallis7-512-fast`).
+  - **Hybrid CPUs** (Intel Core Ultra 200S / 12th–14th Gen) automatically activate HighQoS + P-core scheduling.
+- **GPU (Optional)**: FP64-capable GPU (NVIDIA CUDA 11+ or OpenCL `cl_khr_fp64` on AMD Radeon RDNA2+ / Intel Arc B). Full functionality runs on CPU alone if no FP64 GPU is present.
+- **DAC**: USB DAC with official ASIO driver (Native DSD / Native PCM), or WASAPI Exclusive (DoP / PCM).
+
+---
+
+## Quick Start (4 Steps)
+
+### Step 1: Download & Extract to a Permanent Folder
+1. Download `AurallisCore-1.0.0-win-x64.zip` from the **Releases** page.
+2. Right-click the ZIP → **Properties** → check **Unblock** (if shown) → **OK**.
+3. Extract to a permanent location such as `C:\Tools\AurallisCore`.
+   > *Note*: Registering the virtual ASIO driver records the absolute path to `bin\AurallisCoreDriver.dll`. If you move the folder later, simply re-run Step 3.
+
+### Step 2: Launch Aurallis Core
+- Double-click **`AurallisCore.exe`** in the extracted folder.
+- If Windows SmartScreen appears, click **More info** → **Run anyway**.
+- The UI automatically matches your Windows display language (English or Japanese). You can also switch languages anytime under **Settings… → Language**.
+
+### Step 3: Register the Virtual ASIO Driver (First Time Only)
+To capture bit-perfect PCM from Qobuz, foobar2000, or other ASIO-capable players:
+- **Method A (Recommended — In-App)**: Click **Register Virtual Driver…** in the bottom-left corner of the main window and approve the Administrator (UAC) prompt. The status badge switches from `Setup Required` to `Stopped`.
+- **Method B (PowerShell — Register / Unregister)**: Open **Windows PowerShell as Administrator** in the `AurallisCore` folder:
+  ```powershell
+  # Register
+  powershell -ExecutionPolicy Bypass -File .\Register-Driver.ps1
+
+  # Unregister (for clean uninstall)
+  powershell -ExecutionPolicy Bypass -File .\Register-Driver.ps1 -Unregister
+  ```
+  > *Tip*: You can also use **WASAPI Loopback** input (under **Settings…**) to process browser or desktop app audio without registering the virtual driver.
+
+### Step 4: Configure DAC & Start Playback
+1. Click **Settings…** (bottom-left):
+   - Set **Output Mode** (`Native ASIO` recommended) and choose your DAC under **ASIO Driver Output** (click **Rescan Devices** if needed).
+   - Keep **44.1 / 48 kHz Clock Family** set to **`Lock to 44.1 kHz Family`** (default) for maximum DSD512 DAC compatibility.
+   - Keep **Look-Ahead Peak Protection** **ON** (bit-exact bypass below ceiling).
+   - Click **OK** (or **Apply** to keep Settings open).
+2. On the main window under **Sound Control**, choose your format, rate, filters, and modulator:
+   - **Recommended DSD256 Starting Point**:
+     - `1x Filter`: `aura-apod-minimax-Min` (reference precision) or `aura-analog-adaptive-transient` (hybrid clarity + transient punch)
+     - `Nx Filter`: `aura-hires-clean-Inter`
+     - `DSD Modulator`: `Aurallis7-256-optimized` (or `SDM7 High Precision` for ultra-low CPU load)
+   - **Recommended PCM Starting Point**:
+     - `Output Format`: `PCM` / `Max PCM Rate`: match your DAC (e.g., `768 kHz`)
+     - `Multi-Bit Noise Shaper`: `15th-Order Ultra Shaper (352.8k+)` / `Preserve Integer Multiple`: **ON**
+3. Check the **Precision Digital Volume** rotary dial on the right (default **`-3.0 dB`** protects against inter-sample overs; scroll wheel or vertical drag adjusts in **0.1 dB** steps; double-click resets to `-3.0 dB`).
+4. Click **Start** (gold button) — status changes to `Standby`.
+5. In Qobuz / foobar2000, select ASIO output device **`Aurallis Core`** and press Play!
+   > *Safety*: Lower your amplifier / DAC volume before the first test playback and confirm your DAC displays the expected DSD / PCM rate.
+
+---
+
+## FAQ & Troubleshooting
+
+### Q1. DSD512 is silent (no audio / DAC does not lock)
+Many USB DACs (including common ESS/XMOS designs) only support **44.1 kHz-family DSD512 (22.5792 MHz)** and silently mute if sent 48 kHz-family DSD512 (24.576 MHz).
+- Ensure **Settings… → 44.1 / 48 kHz Clock Family** is set to **`Lock to 44.1 kHz Family`** (default in v1.0.0). Both 44.1 kHz and 48 kHz PCM sources will cleanly convert to 22.5792 MHz DSD512.
+
+### Q2. `ASIO init failed: No device` or cannot open DAC
+Another application (player, DAW, or browser) is holding exclusive access to your DAC, or the USB link reset.
+- Stop playback in all other audio apps, verify your DAC's USB input is active, click **Settings… → Rescan Devices**, and reselect your ASIO driver.
+
+### Q3. Status stays `Driver Busy` and `Start` is disabled
+Your music player still has the `Aurallis Core` virtual driver open. Stop playback in the player (and temporarily switch its output device if needed) before clicking **Start**.
+
+### Q4. Short 1–3 second delay when pressing Play
+This is expected behavior: Aurallis Core fills the initial buffer (default `750 ms`) plus the linear-phase FIR look-ahead delay (`~3.0 s` for the 4.19M-tap `aura-sinc-4m-nupols` / `sinc-4m`). For snappy response, use `aura-apod-minimax-Min`, `aura-dpss-gauss-long`, or `aura-analog-adaptive-transient`.
+
+### Q5. Audio dropouts or crackles on DSD512 / `Aurallis7`
+- `Aurallis7-512-fast` requires an **AVX-512** CPU (e.g., Ryzen 7000/9000). On AVX2 CPUs, use **`SDM7 High Precision 512x`** or **`SDM7 Balanced 512x`** for DSD512, or **`Aurallis7-256-fast` / `SDM7 High Precision`** for DSD256.
+- Increase **Initial Buffer (ms)** in **Settings…** to `1000–1500 ms` on heavily loaded systems.
+
+### Q6. When is GPU acceleration used?
+FP64 GPU offload (CUDA / OpenCL `cl_khr_fp64`) accelerates ultra-long FFT FIR filters (`aura-sinc-4m-nupols`, `sinc-256k..4m`, `casc-sinc-sharp-xl*`) and cross-family polyphase resampling. Shorter `aura-apod-*` / `aura-dpss-*` / `aura-analog-*` filters already run at `55x–86x` real-time on CPU alone and automatically stay on CPU to avoid PCIe overhead.
+
+### Q7. How do I report a bug?
+1. Make sure conversion is **Stopped** (this allows full DAC rate probing).
+2. Click **Save Diagnostic Report** in the bottom-left corner.
+3. Attach the generated `logs\AurallisCore-diag-*.txt` file to a [GitHub Issue](.github/ISSUE_TEMPLATE/bug_report.md).
+
+---
+
+## Building from Source & CLI Verification
+
+Requires **llvm-mingw (x86_64 UCRT, Clang 17+ / C++20)** and Windows **.NET Framework 4.8** (`csc.exe`, built into Windows).
+
+```powershell
+# Build engine, virtual ASIO driver, and desktop UI (auto-detects clang++)
+powershell -ExecutionPolicy Bypass -File .\Build.ps1
+
+# Optional: specify clang++ path explicitly
+powershell -ExecutionPolicy Bypass -File .\Build.ps1 -Compiler "C:\llvm-mingw\bin\clang++.exe"
+```
+
+### Engine Verification & Benchmarks
+```powershell
+# Full DSP, filter catalogue, modulator & DoP self-test
+.\bin\AurallisCoreEngine.exe --dsp-test
+
+# Digital audit (DR20/DR50, NFM, ISI, overload resilience)
+.\bin\AurallisCoreEngine.exe --audit
+
+# Verify CUDA & OpenCL FP64 GPU FDL exact parity against CPU (max error 0)
+.\bin\AurallisCoreEngine.exe --test-gpu-fdl
+.\bin\AurallisCoreEngine.exe --test-gpu-fdl --gpu-device opencl
+
+# DSD256 benchmark (Aurallis7-256-optimized)
+.\bin\AurallisCoreEngine.exe --benchmark --mode dsd --rate 256 `
+  --1x aura-apod-minimax-Min --modulator aurallis7-256-optimized --seconds 5
+```
+
+---
+
+## License & Trademarks
+
+- Distributed under the **GNU General Public License v3.0 (GPLv3)**. See [LICENSE](LICENSE) / [COPYING.txt](COPYING.txt) for the full text.
+- Included Steinberg ASIO SDK headers under `vendor/asio/` are used under the GPLv3 license option.
+- **ASIO** is a trademark and software of Steinberg Media Technologies GmbH.
+- **DSD** is a registered trademark of Sony Group Corporation.
