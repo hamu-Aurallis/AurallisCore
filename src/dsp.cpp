@@ -354,6 +354,8 @@ std::vector<double> interpolation_impulse(Filter f,unsigned input_rate,unsigned 
 struct Converter::Impl {
     explicit Impl(DspOptions o) : options(o) {
         const auto intermediate=validate(o);
+        init_volume_db=o.volume_db;
+        output_sample_rate=o.pcm_output?double(o.pcm_output_rate):double(o.base_rate)*double(o.multiplier);
         const auto gain=(o.drive/.4)*std::pow(10.,o.volume_db/20.);
         if (o.safe_headroom) {
             if (o.pcm_output) {
@@ -448,6 +450,15 @@ struct Converter::Impl {
     std::unique_ptr<PcmQuantizer> pcm_quantizer;
     std::unique_ptr<SafeHeadroom> headroom;
     std::vector<Frame> modulation_input;
+    std::vector<Frame> gain_scratch;
+    double init_volume_db=0.;
+    double output_sample_rate=0.;
+    double current_rel_gain=1.;
+    double target_rel_gain=1.;
+    double fade_from=1.;
+    double fade_to=1.;
+    size_t fade_pos=0;
+    size_t fade_len=0;
     std::vector<BytePair> result;
     std::vector<PcmFrame32> pcm_result;
     long double target_bytes=0;
@@ -456,6 +467,79 @@ struct Converter::Impl {
     std::vector<BytePair> tail;
     std::vector<PcmFrame32> pcm_tail;
     bool draining=false, finished=false;
+
+    void start_ramp(double from_gain,double to_gain,double duration_seconds) {
+        current_rel_gain=from_gain;
+        target_rel_gain=to_gain;
+        fade_from=from_gain;
+        fade_to=to_gain;
+        fade_pos=0;
+        const auto len=static_cast<size_t>(std::llround(std::max(0.001,duration_seconds)*output_sample_rate));
+        fade_len=std::max<size_t>(1,len);
+        if (std::abs(fade_to-fade_from)<1e-12) {
+            current_rel_gain=to_gain;
+            fade_len=0;
+        }
+    }
+
+    std::span<const Frame> apply_live_gain(std::span<const Frame> frames) {
+        if (frames.empty()) return frames;
+        if (fade_len==0 && current_rel_gain==1.0) return frames;
+        gain_scratch.resize(frames.size());
+        if (fade_len==0) {
+            if (current_rel_gain==0.0) {
+                std::fill(gain_scratch.begin(),gain_scratch.end(),Frame{0.,0.});
+                return gain_scratch;
+            }
+            const __m256d gv=_mm256_set1_pd(current_rel_gain);
+            size_t i=0;
+            for (;i+1<frames.size();i+=2) {
+                const auto v=_mm256_loadu_pd(&frames[i].l);
+                _mm256_storeu_pd(&gain_scratch[i].l,_mm256_mul_pd(v,gv));
+            }
+            for (;i<frames.size();++i)
+                gain_scratch[i]={frames[i].l*current_rel_gain,frames[i].r*current_rel_gain};
+            return gain_scratch;
+        }
+        // Piecewise-linear cosine ramp (knot spacing <= 64 samples; < 22 us at DSD rates, C1-smooth)
+        const size_t knot=options.pcm_output?16u:64u;
+        size_t i=0;
+        while (i<frames.size() && fade_pos<fade_len) {
+            const size_t n=std::min({knot,frames.size()-i,fade_len-fade_pos});
+            const double w0=0.5*(1.0-std::cos(pi*double(fade_pos)/double(fade_len)));
+            const double w1=0.5*(1.0-std::cos(pi*double(fade_pos+n)/double(fade_len)));
+            const double g0=fade_from+(fade_to-fade_from)*w0;
+            const double g1=fade_from+(fade_to-fade_from)*w1;
+            const double dg=(g1-g0)/double(n);
+            for (size_t k=0;k<n;++k) {
+                const double g=g0+dg*double(k+1);
+                gain_scratch[i+k]={frames[i+k].l*g,frames[i+k].r*g};
+            }
+            fade_pos+=n;
+            i+=n;
+            current_rel_gain=g1;
+        }
+        if (fade_pos>=fade_len) {
+            fade_len=0;
+            fade_pos=0;
+            current_rel_gain=target_rel_gain;
+        }
+        if (i<frames.size()) {
+            const double g=current_rel_gain;
+            if (g==0.0) {
+                std::fill(gain_scratch.begin()+i,gain_scratch.end(),Frame{0.,0.});
+            } else {
+                const __m256d gv=_mm256_set1_pd(g);
+                for (;i+1<frames.size();i+=2) {
+                    const auto v=_mm256_loadu_pd(&frames[i].l);
+                    _mm256_storeu_pd(&gain_scratch[i].l,_mm256_mul_pd(v,gv));
+                }
+                for (;i<frames.size();++i)
+                    gain_scratch[i]={frames[i].l*g,frames[i].r*g};
+            }
+        }
+        return gain_scratch;
+    }
 
     std::span<const Frame> interpolate(std::span<const Frame> frames,double ppm) {
         if (adaptive_fir) {
@@ -479,6 +563,20 @@ struct Converter::Impl {
 
 Converter::Converter(DspOptions options) : impl(std::make_unique<Impl>(options)) {}
 Converter::~Converter()=default;
+void Converter::set_volume(double volume_db, bool muted) {
+    auto& s=*impl;
+    const double clamped=std::clamp(volume_db,-30.0,0.0);
+    const double next=muted?0.0:std::pow(10.0,(clamped-s.init_volume_db)/20.0);
+    s.start_ramp(s.current_rel_gain,next,0.015);
+}
+void Converter::begin_fade_in(double duration_seconds) {
+    auto& s=*impl;
+    s.start_ramp(0.0,s.target_rel_gain,duration_seconds);
+}
+void Converter::begin_fade_out(double duration_seconds) {
+    auto& s=*impl;
+    s.start_ramp(s.current_rel_gain,0.0,duration_seconds);
+}
 std::span<const BytePair> Converter::process(std::span<const Frame> input, double ppm) {
     auto& s=*impl;
     if (s.finished) throw std::logic_error("Converter has finished");
@@ -488,7 +586,8 @@ std::span<const BytePair> Converter::process(std::span<const Frame> input, doubl
         s.target_bytes+=static_cast<long double>(input.size())*s.options.base_rate*s.options.multiplier
             /(8.L*s.options.input_rate*(1+trim*1e-6L));
     }
-    const auto frames=s.interpolate(input,ppm);
+    const auto raw_frames=s.interpolate(input,ppm);
+    const auto frames=s.apply_live_gain(raw_frames);
     if (s.headroom) {
         s.modulation_input.reserve(frames.size());
         s.headroom->run(frames,[&s](Frame frame){s.modulation_input.push_back(frame);});
@@ -536,7 +635,8 @@ std::span<const PcmFrame32> Converter::process_pcm(std::span<const Frame> input,
         s.target_bytes+=static_cast<long double>(input.size())*s.options.pcm_output_rate
             /(static_cast<long double>(s.options.input_rate)*(1+trim*1e-6L));
     }
-    const auto frames=s.interpolate(input,ppm);
+    const auto raw_frames=s.interpolate(input,ppm);
+    const auto frames=s.apply_live_gain(raw_frames);
     s.pcm_result.clear();
     s.pcm_result.reserve(frames.size());
     const auto emit=[&s](Frame frame){ s.pcm_result.push_back(s.pcm_quantizer->quantize(frame)); };

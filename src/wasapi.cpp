@@ -562,6 +562,15 @@ bool same_endpoint(const std::wstring& first,const std::wstring& second) {
     return device_id(*find_endpoint(first))==device_id(*find_endpoint(second));
 }
 
+bool wasapi_available(const std::wstring& endpoint) {
+    try {
+        auto dev=find_endpoint(endpoint);
+        return dev!=nullptr;
+    } catch (...) {
+        return false;
+    }
+}
+
 void list_devices(bool machine_readable) {
     HKEY key=nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\ASIO",0,KEY_ENUMERATE_SUB_KEYS,&key)==ERROR_SUCCESS) {

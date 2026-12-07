@@ -1,8 +1,8 @@
-# Aurallis Core 1.0.1 — Complete Guide to Filters, Modulators & PCM Shapers
+# Aurallis Core 1.1.0 — Complete Guide to Filters, Modulators & PCM Shapers
 
 **English** | **[日本語 (FILTER_AND_MODULATOR_GUIDE.md)](FILTER_AND_MODULATOR_GUIDE.md)**
 
-This guide explains every **interpolation filter**, **DSD modulator**, and **PCM multi-bit noise shaper** included in Aurallis Core 1.0.1 — how each works, its design philosophy, measured objective performance, and sonic character.
+This guide explains every **interpolation filter**, **DSD modulator**, and **PCM multi-bit noise shaper** included in Aurallis Core 1.1.0 — how each works, its design philosophy, measured objective performance, and sonic character.
 
 > **Why upsample and modulate on your PC in 64-bit FP64?**
 > Dedicated DAC chips are forced to squeeze digital filters into a few hundred fixed-point taps. Aurallis Core moves that processing onto modern x64 CPUs (AVX2 / AVX-512) and FP64 GPUs — running 1,000- to **4.19-million-tap** double-precision filters and **64-bit look-ahead Trellis DSD modulation (`Aurallis7`)** in real time so your DAC can act as a pure, unburdened D/A converter.
@@ -21,11 +21,11 @@ This guide explains every **interpolation filter**, **DSD modulator**, and **PCM
 | **Analog / NOS Feel Without Ultrasonic Noise** | **`aura-analog-nonring-gauss`** | `aura-hires-clean-Inter` | **`Aurallis7-256-optimized`** |
 | **Fast Attack, Zero Pre-Echo, Flat 18 kHz** | **`aura-analog-asym-transient`** | `aura-hires-clean-Min` | **`Aurallis7-256-optimized`** |
 | **Extreme Brickwall Separation (GPU Recommended, ~3s delay)** | `aura-sinc-4m-nupols` (GPU ON) | `aura-hires-clean-Inter` | **`Aurallis7-256-optimized`** |
-| **Ultra-Low CPU / Laptop Mode** | `aura-apod-minimax-Min` | `aura-hires-clean-Inter` | **`SDM7 High Precision`** (or `Aurallis7-256-fast`) |
+| **AVX2 CPU / Low-Load Laptop Mode** | `aura-apod-minimax-Min` | `aura-hires-clean-Inter` | **`Aurallis7-256-AVX2`** (or `SDM7 High Precision` for ultra-low load) |
 
 ### DSD512 Output
 - **Clock Family**: Keep **`Lock to 44.1 kHz Family`** (default) — most USB DACs support 22.5792 MHz (44.1k × 512) but silently mute on 24.576 MHz (48k × 512).
-- **Modulator**: **`Aurallis7-512-fast`** on AVX-512 CPUs (Ryzen 7000/9000); **`SDM7 High Precision 512x`** or **`SDM7 Balanced 512x`** on AVX2 CPUs.
+- **Modulator**: **`Aurallis7-512-AVX2`** (pure AVX2 hybrid — real-time DSD512 on AVX2 CPUs without AVX-512) or **`Aurallis7-512-fast`** (AVX-512 CPUs); **`SDM7 High Precision 512x`** / **`SDM7 Balanced 512x`** for ultra-low CPU load.
 
 ### PCM Upsampling Output (Up to 705.6 / 768 kHz)
 - Set **Max PCM Rate** to your DAC's maximum (e.g., `768 kHz`) and keep **Preserve Integer Multiple of Base Rate** **ON**.
@@ -66,12 +66,19 @@ Designed to keep ultrasonic imaging strictly below the analog floor of flagship 
 
 ### 2.1 `Aurallis7` Streaming Trellis Modulators (M-Algorithm Look-Ahead)
 
+New in v1.1.0, **`Aurallis7-256-AVX2`** and **`Aurallis7-512-AVX2`** combine three optimizations so **non-AVX-512 CPUs** (Intel Core 12th–14th Gen / Core Ultra, Ryzen 5000, etc.) can run Aurallis7 in real time—even at **DSD512**—using pure AVX2 instructions:
+1. **Mixed-Precision Hybrid Core**: Keeps the 7th-order NTF loop integrators in full **FP64** while moving OOB filtering, ISI transition tracking, branch cost evaluation, and 8-wide bitonic selection to **FP32 AVX2** (all 8 lanes in one 256-bit register).
+2. **Adaptive Beam Width (`M = 4 ↔ M = 8`)**: Runs `M = 4` during steady low/mid-level music and expands seamlessly to `M = 8` on high amplitude (`|x| > 0.48`), steep transients (`|dx| > 0.14`), or elevated integrator states (`max|t| > 4.2`) with hold hysteresis for 0 overload resets.
+3. **Radix-4 (2-Bit Simultaneous Look-Ahead)**: In `M = 4` steady mode, evaluates 2 samples (`4 × 4 = 16` candidates) per single exact top-4 AVX2 selection and 4-wide FP64 state gather, halving sort and permutation overhead.
+
 | Modulator | Rate | Audible DR20 | Wideband DR50 | 50–500 kHz NFM | Audible NFM | ΔTr (DAC ISI) | Overload Resets | Speed (9800X3D) |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| **`Aurallis7-256-optimized`** | **DSD256** | **229.5 dB** | **149.5 dB** | **0.83 dB** | **0.68 dB** | **-2.19 pp** | **0** | **1.86x** |
-| `Aurallis7-256-super` | DSD256 | 231.9 dB | 152.6 dB | 3.52 dB | 2.17 dB | -9.85 pp | 0 | 1.88x |
-| `Aurallis7-256-fast` | DSD256 | 228.4 dB | 150.0 dB | 5.37 dB | 2.46 dB | -8.70 pp | 0–1 | 2.7x |
-| **`Aurallis7-512-fast`** | **DSD512** | **204.3 dB** | **200.7 dB** | **0.61 dB** | **1.02 dB** | -10.9 pp | **0** | **1.39x** (AVX-512) |
+| **`Aurallis7-256-optimized`** | **DSD256** | **229.3 dB** | **150.2 dB** | **0.76 dB** | **0.73 dB** | **-2.20 pp** | **0** | **1.84x** (AVX-512) |
+| **`Aurallis7-256-AVX2`** | **DSD256** | **227.9 dB** | **148.2 dB** | **0.15 dB** | **1.68 dB** | **-3.03 pp** | **0** | **2.91x** (**Pure AVX2**) |
+| `Aurallis7-256-super` | DSD256 | 232.9 dB | 153.5 dB | 2.49 dB | 1.18 dB | -9.88 pp | 0 | 1.88x |
+| `Aurallis7-256-fast` | DSD256 | 229.7 dB | 150.8 dB | 4.09 dB | 1.47 dB | -8.66 pp | 0–1 | 2.7x |
+| **`Aurallis7-512-AVX2`** | **DSD512** | **204.2 dB** | **200.7 dB** | **0.94 dB** | **0.46 dB** | -12.7 pp | **0** (0.68) | **1.39x** (**Pure AVX2**) |
+| **`Aurallis7-512-fast`** | **DSD512** | **204.3 dB** | **200.7 dB** | **0.61 dB** | **1.02 dB** | -10.9 pp | **0** (0.60) | **1.33x** (AVX-512) |
 
 ### 2.2 Fast 1-Loop ΔΣ Modulators (`SDM7` / `SDM5`)
 - **`SDM7 High Precision`** (`sdm7-precision`): Highest resolution & stability among ultra-fast 7th-order modulators (`222.3 dB` DR20, `~9x` real-time at DSD256).

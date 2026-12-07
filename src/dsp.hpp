@@ -39,6 +39,7 @@ struct NoiseShaper {
     double oob_weight=0.,isi_weight=0.;
     double trellis_state_weight=.10;
     double isi_target=.56;
+    bool avx2_hybrid=false;
 };
 struct DspOptions {
     unsigned input_rate, base_rate, multiplier;
@@ -67,6 +68,9 @@ public:
     std::span<const BytePair> finish(const std::function<void()>& on_block={});
     std::span<const PcmFrame32> process_pcm(std::span<const Frame> input, double ppm = 0);
     std::span<const PcmFrame32> finish_pcm(const std::function<void()>& on_block={});
+    void set_volume(double volume_db, bool muted = false);
+    void begin_fade_in(double duration_seconds = 0.015);
+    void begin_fade_out(double duration_seconds = 0.015);
     bool gpu_active() const;
     bool gpu_fdl_active() const;
     bool gpu_polyphase_active() const;

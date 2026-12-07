@@ -1,8 +1,8 @@
-# Aurallis Core 1.0.1
+# Aurallis Core 1.1.0
 
 **[English (README.md)](README.md)** | **日本語**
 
-[![Version](https://img.shields.io/badge/release-v1.0.1-d4b06c?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v1.1.0-d4b06c?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1b2434?style=flat-square)](#動作要件)
 [![License](https://img.shields.io/badge/license-GPLv3-34d399?style=flat-square)](LICENSE)
 [![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64-7ab2f5?style=flat-square)](#aurallis-core-が追求した技術とこだわり)
@@ -12,7 +12,7 @@
 
 **Aurallis Core** は、Qobuz・foobar2000 などの Windows 音楽プレーヤーからステレオ PCM をビットパーフェクトに受け取り、リアルタイムで **最高品位 1 ビット DSD 変換（最大 DSD512）** または **最大 705.6 / 768 kHz 高精細 PCM アップサンプリング** を行って USB DAC へ送り出す、Windows 向けオープンソース（GPLv3）のリアルタイム DSP エンジンです。
 
-![Aurallis Core 1.0.1 メイン画面](docs/images/aurallis-main-ja.png)
+![Aurallis Core 1.1.0 メイン画面](docs/images/aurallis-main-ja.png)
 
 ---
 
@@ -25,11 +25,12 @@
   - 通過域リップル `10⁻⁹ dB` 未満・阻止域 **`−220 dB`** 級を達成した精密 Remez アポダイジング＆DPSS フィルター。
   - 定常音は −220 dB 級の超高解像を維持したまま、ドラムや撥弦のアタック瞬間だけ無リンギング・ガウス経路へゼロ位相で切り替わる **非 LTI 過渡適応ハイブリッドフィルター**（`aura-analog-adaptive-transient`）。
   - 419 万タップの超長尺 Sinc を低遅延で畳み込む **NUPOLS 非均一分割 FFT 畳み込み**（`aura-sinc-4m-nupols`、阻止域 **`−252.1 dB`**）。
-- **先読みビーム探索トレリス変調器 `Aurallis7`**：1 サンプル先の誤差だけを見る従来の貪欲 ΔΣ 変調器とは異なり、最大 8 本の候補パスを並列追跡しながら **48〜64 ビット先の未来を見通して最適な 1 ビット列を選抜**。可聴帯域ダイナミックレンジ **229 dB 超**・ノイズフロア変調（NFM）**1 dB 未満**・過負荷リセット 0 回を実時間達成します（AVX-512 / AVX2 を実行時に自動選択）。
+- **先読みビーム探索トレリス変調器 `Aurallis7`（AVX-512 ＆ 純 AVX2 ハイブリッド版）**：1 サンプル先の誤差だけを見る従来の貪欲 ΔΣ 変調器とは異なり、最大 8 本の候補パスを並列追跡しながら **48〜64 ビット先の未来を見通して最適な 1 ビット列を選抜**。可聴帯域ダイナミックレンジ **229 dB 超**・ノイズフロア変調（NFM）**1 dB 未満**・過負荷リセット 0 回を実時間達成します。v1.1.0 では純 AVX2 命令のみで動作する **`Aurallis7-256-AVX2`（2.91x）**・**`Aurallis7-512-AVX2`（1.39x）** も追加しました。
+- **64-bit FP64 Pre-DSP（ADI-2 スタイル専用画面）**：12 バンド パラメトリック EQ（10 プリセット枠・自動プリアンプ・Equalizer APO / AutoEQ `.txt`＆XML 読込/書出）、64-bit 分割 FFT WAV コンボリューション、モノラル無着色の 10 段階 BS2B クロスフィード（`0〜10`、`5 = BS2B 標準`）、L/R バランス、極性反転（180°）を再生中リアルタイム切替対応で統合。
 - **最大 705.6 / 768 kHz PCM＋15 次マルチビット・ノイズシェーパー**：DSD 非対応 DAC や PCM 派のリスナーにも、同じ全フィルターと 24-bit 出力で **225.7 dB DR** を実現する 15 次シェーパー（`shaper-15`）を提供します。
 - **マルチベンダー GPU FP64 オフロード**：NVIDIA CUDA に加え、AMD Radeon（RDNA2 以降）・Intel Arc B シリーズ・旧世代 GeForce 向けの **OpenCL FP64（`cl_khr_fp64`）** に対応。非対応環境では自動で CPU 処理へ安全にフォールバックします。
 - **Windows 11 ハイブリッド CPU リアルタイム最適化**：Intel Core Ultra 200S / 第 12〜14 世代などの P/E コア混載 CPU において、Windows の省電力降格（EcoQoS）を抑止し、**HighQoS＋P コア優先 CPU Set＋MMCSS `"Pro Audio"`＋1.0 ms 高精度タイマー** で安定したリアルタイム再生を実現します。
-- **オーディオ機器調ダーク UI（日英切替対応）＋実遅延同期 32 バンド FFT スペアナ**：シグナルパス表示、実際の出音遅延に同期した 32 バンド OLED スペクトラム＆L/R ピークメーター、0.1 dB 刻みのロータリー式 FP64 デジタルボリューム、停止時の無ノイズフェードアウト処理を統合しています。
+- **オーディオ機器調 3 画面統合ダーク UI（日英切替対応）**：下部タブバー（`詳細設定`・`PEQ / DSP`・`HOME`）、リアルタイム変換速度表示付き OLED シグナルパス、実遅延同期 32 バンド FFT スペアナ、再生中ライブ音量＆ミュート、フィルター／変調器ホットスワップ、タスクトレイ常駐＆DAC 自動再接続、GitHub Releases 自動アップデート機能を搭載しています。
 
 ### 収録ドキュメント
 
@@ -40,7 +41,7 @@
 | **[REFERENCE_DSP.md](REFERENCE_DSP.md)** | 独自 `aura-*` フィルター・`Aurallis7` トレリス変調器・GPU／QoS 設計の技術仕様と実測監査データ |
 | **[FILTERS.md](FILTERS.md)** | 汎用多相 Sinc（`casc-sinc-*`）・長大 FFT Sinc（`sinc-64k〜4m`）・1 ループ ΔΣ 変調器の仕様 |
 | **[README.txt](README.txt)** | メモ帳でもすぐ読める簡易導入・操作ガイド |
-| **[CHANGELOG.md](CHANGELOG.md)** | リリース履歴・v1.0.0 変更内容 |
+| **[CHANGELOG.md](CHANGELOG.md)** | リリース履歴・v1.1.0 変更内容 |
 
 ### ファイル構成
 

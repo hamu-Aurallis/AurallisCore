@@ -115,8 +115,10 @@ struct ModulatorPreset {
 };
 inline constexpr ModulatorPreset modulator_presets[]={
     {"aurallis7-256-optimized","Aurallis7-256-optimized",{7,1.52,.035,.47,22000,.68,false,8,64,.65,3.0,.10,.60},{256,256}},
+    {"aurallis7-256-avx2","Aurallis7-256-AVX2",{7,1.52,.035,.47,22000,.64,false,8,64,.65,3.0,.10,.60,true},{256,256}},
     {"aurallis7-256-fast","Aurallis7-256-fast",{7,1.52,.014,.50,18000,.60,false,4,48,.20,0.},{256,256}},
     {"aurallis7-256-super","Aurallis7-256-super",{7,1.52,.014,.50,22000,.68,false,8,64,.32,0.},{256,256}},
+    {"aurallis7-512-avx2","Aurallis7-512-AVX2",{7,1.50,.04,.50,70000,.68,true,8,48,.32,0.,.10,.56,true},{512,512}},
     {"aurallis7-512-fast","Aurallis7-512-fast",{7,1.50,.04,.50,70000,.60,true,4,48,.20,0.},{0,512}},
     {"aurallis7-512-super","Aurallis7-512-super",{7,1.50,.04,.50,70000,.72,true,8,64,.32,0.},{0,0}},
     {"aurallis7-512-isi","Aurallis7-512-isi",{7,1.50,.04,.50,70000,.72,true,8,64,.45,5.},{0,0}},

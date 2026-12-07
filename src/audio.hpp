@@ -67,6 +67,8 @@ void list_devices(bool machine_readable=false);
 bool same_endpoint(const std::wstring& first,const std::wstring& second);
 void probe_native(const std::wstring& driver, unsigned dsd_rate);
 void probe_native_pcm(const std::wstring& driver, unsigned pcm_rate);
+bool native_available(const std::wstring& driver);
+bool wasapi_available(const std::wstring& endpoint);
 void diagnose_native(const std::wstring& driver);
 void check_hr(HRESULT hr, const char* operation);
 }

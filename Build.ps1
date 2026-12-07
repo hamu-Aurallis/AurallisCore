@@ -64,7 +64,7 @@ $desktop = Join-Path $Source 'desktop'
 $manifest = Join-Path $desktop 'app.manifest'
 $icon = Join-Path $desktop 'aurallis.ico'
 $gui = Join-Path $PSScriptRoot 'AurallisCore.exe'
-$guiSources = @('Strings.cs','Engine.cs','ThemeControls.cs','SettingsDialog.cs','BridgeWindow.cs') | ForEach-Object { Join-Path $desktop $_ }
+$guiSources = @('Strings.cs','DspConfig.cs','Updater.cs','Engine.cs','ThemeControls.cs','PeqDspPanel.cs','SettingsDialog.cs','BridgeWindow.cs') | ForEach-Object { Join-Path $desktop $_ }
 $cscArgs = @('/nologo','/target:winexe','/platform:x64','/optimize+','/codepage:65001',"/win32manifest:$manifest","/out:$gui",'/r:System.Windows.Forms.dll','/r:System.Drawing.dll')
 if (Test-Path -LiteralPath $icon) { $cscArgs += "/win32icon:$icon" }
 & $Csc @cscArgs @guiSources

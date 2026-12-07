@@ -472,6 +472,17 @@ void probe_native_pcm(const std::wstring& name,unsigned rate) {
              <<", buffer min/max/preferred "<<min<<"/"<<max<<"/"<<size<<"\n";
 }
 
+bool native_available(const std::wstring& name) {
+    try {
+        auto driver=driver_from_registry(name);
+        long input=0,output=0;
+        if (driver->getChannels(&input,&output)!=ASE_OK) return false;
+        return output>=2;
+    } catch (...) {
+        return false;
+    }
+}
+
 void diagnose_native(const std::wstring& name) {
     const auto err_str=[](ASIOError r) -> std::string {
         if (r==ASE_OK || r==ASE_SUCCESS) return "OK";

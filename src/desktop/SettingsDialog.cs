@@ -10,73 +10,11 @@ using System.Windows.Forms;
 
 namespace AurallisCore.Desktop
 {
-    internal sealed class SettingsDialog : Form
+    internal sealed class SettingsPanel : Panel
     {
-        private const string VersionString = "1.0.1";
+        internal const string VersionString = "1.1.0";
         private const string GitHubUrl = "https://github.com/hamu-Aurallis/AurallisCore";
         private const string BoothUrl = "https://hamu-aurallis.booth.pm/";
-
-        private sealed class SettingsDraft
-        {
-            internal string Input;
-            internal string Output;
-            internal string Driver;
-            internal string Endpoint;
-            internal bool CaptureProcess;
-            internal string CaptureEndpoint;
-            internal string CaptureApp;
-            internal string Family;
-            internal int PcmBits;
-            internal bool PcmIntegerMultiple;
-            internal int Buffer;
-            internal bool Cuda;
-            internal string GpuDevice;
-            internal bool SafeHeadroom;
-            internal bool AutoStart;
-            internal string Language;
-
-            internal static SettingsDraft From(Preferences p)
-            {
-                return new SettingsDraft {
-                    Input = p.Input,
-                    Output = p.Output,
-                    Driver = p.Driver,
-                    Endpoint = p.Endpoint,
-                    CaptureProcess = p.CaptureProcess,
-                    CaptureEndpoint = p.CaptureEndpoint,
-                    CaptureApp = p.CaptureApp,
-                    Family = p.Family,
-                    PcmBits = p.PcmBits,
-                    PcmIntegerMultiple = p.PcmIntegerMultiple,
-                    Buffer = p.Buffer,
-                    Cuda = p.Cuda,
-                    GpuDevice = p.GpuDevice,
-                    SafeHeadroom = p.SafeHeadroom,
-                    AutoStart = p.AutoStart,
-                    Language = String.IsNullOrWhiteSpace(p.Language) ? "auto" : p.Language
-                };
-            }
-
-            internal void CopyTo(Preferences p)
-            {
-                p.Input = Input;
-                p.Output = Output;
-                p.Driver = Driver;
-                p.Endpoint = Endpoint;
-                p.CaptureProcess = CaptureProcess;
-                p.CaptureEndpoint = CaptureEndpoint;
-                p.CaptureApp = CaptureApp;
-                p.Family = Family;
-                p.PcmBits = PcmBits;
-                p.PcmIntegerMultiple = PcmIntegerMultiple;
-                p.Buffer = Buffer;
-                p.Cuda = Cuda;
-                p.GpuDevice = GpuDevice;
-                p.SafeHeadroom = SafeHeadroom;
-                p.AutoStart = AutoStart;
-                p.Language = String.IsNullOrWhiteSpace(Language) ? "auto" : Language;
-            }
-        }
 
         private sealed class DarkTabButton : Control
         {
@@ -88,7 +26,7 @@ namespace AurallisCore.Desktop
                 Name = name;
                 DoubleBuffered = true;
                 Cursor = Cursors.Hand;
-                Font = AurallisTheme.UiBoldFont(9.5f);
+                Font = AurallisTheme.UiBoldFont(9.2f);
                 TabStop = true;
                 SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
                          ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
@@ -160,7 +98,7 @@ namespace AurallisCore.Desktop
                 g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
                 float s = AurallisTheme.DpiScale(g);
 
-                Color parentBg = Parent != null && Parent.BackColor != Color.Transparent ? Parent.BackColor : AurallisTheme.BgCard;
+                Color parentBg = Parent != null && Parent.BackColor != Color.Transparent ? Parent.BackColor : AurallisTheme.BgChassis;
                 g.Clear(parentBg);
 
                 var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
@@ -172,7 +110,6 @@ namespace AurallisCore.Desktop
                     g.DrawPath(border, path);
                 }
 
-                // Subtle top gold accent
                 int gpad = AurallisTheme.S(24f, s);
                 using (var glow = new LinearGradientBrush(new RectangleF(gpad, 1f, Math.Max(40f, Width - gpad * 2f), 2f),
                     Color.FromArgb(0, AurallisTheme.Gold), Color.FromArgb(140, AurallisTheme.Gold), LinearGradientMode.Horizontal))
@@ -185,19 +122,18 @@ namespace AurallisCore.Desktop
                         g.DrawLine(pen, gpad, 1.5f, Width - gpad, 1.5f);
                 }
 
-                // Bespoke geometric 'A' emblem on the left
-                float emSz = 56f * s;
-                float emX = 24f * s;
+                float emSz = Math.Min(Height - 16f * s, 44f * s);
+                float emX = 20f * s;
                 float emY = (Height - emSz) / 2f;
                 var emRect = new RectangleF(emX, emY, emSz, emSz);
-                using (var ep = AurallisTheme.RoundedRect(emRect, 12f * s))
+                using (var ep = AurallisTheme.RoundedRect(emRect, 10f * s))
                 using (var ebg = new LinearGradientBrush(emRect, Color.FromArgb(30, 38, 54), Color.FromArgb(10, 13, 20), 50f))
-                using (var epen = new Pen(AurallisTheme.Gold, Math.Max(1.5f, 1.8f * s)))
+                using (var epen = new Pen(AurallisTheme.Gold, Math.Max(1.4f, 1.7f * s)))
                 {
                     g.FillPath(ebg, ep);
                     g.DrawPath(epen, ep);
                 }
-                using (var ap = new Pen(AurallisTheme.GoldBright, Math.Max(2.2f, 3.0f * s)))
+                using (var ap = new Pen(AurallisTheme.GoldBright, Math.Max(2.0f, 2.5f * s)))
                 {
                     ap.StartCap = LineCap.Round;
                     ap.EndCap = LineCap.Round;
@@ -213,13 +149,13 @@ namespace AurallisCore.Desktop
                     g.DrawLine(ap, emX + emSz * 0.38f, by, emX + emSz * 0.62f, by);
                 }
 
-                int textX = (int)Math.Round(emX + emSz + 20f * s);
+                int textX = (int)Math.Round(emX + emSz + 16f * s);
                 int textW = Math.Max(120, Width - textX - AurallisTheme.S(20f, s));
 
-                using (var brandGold = AurallisTheme.DisplayFont(17f, FontStyle.Bold))
-                using (var brandWhite = AurallisTheme.DisplayFont(17f, FontStyle.Regular))
-                using (var verFont = AurallisTheme.MonoFont(9.0f, FontStyle.Bold))
-                using (var subFont = AurallisTheme.UiFont(9.4f))
+                using (var brandGold = AurallisTheme.DisplayFont(14.5f, FontStyle.Bold))
+                using (var brandWhite = AurallisTheme.DisplayFont(14.5f, FontStyle.Regular))
+                using (var verFont = AurallisTheme.MonoFont(8.4f, FontStyle.Bold))
+                using (var subFont = AurallisTheme.UiFont(8.8f))
                 {
                     const string leftW = "A U R A L L I S";
                     const string rightW = "C O R E";
@@ -230,14 +166,14 @@ namespace AurallisCore.Desktop
                     var szV = TextRenderer.MeasureText(g, verBadge, verFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
                     int subH = AurallisTheme.LineHeight(g, subFont);
 
-                    int totalH = sz1.Height + AurallisTheme.S(8f, s) + subH;
-                    int y0 = Math.Max(AurallisTheme.S(12f, s), (Height - totalH) / 2);
+                    int totalH = sz1.Height + AurallisTheme.S(4f, s) + subH;
+                    int y0 = Math.Max(AurallisTheme.S(8f, s), (Height - totalH) / 2);
 
                     TextRenderer.DrawText(g, leftW, brandGold, new Rectangle(textX, y0, sz1.Width + 4, sz1.Height + 2),
                         AurallisTheme.GoldBright, TextFormatFlags.Left | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
 
                     int divX = textX + sz1.Width + AurallisTheme.S(10f, s);
-                    int divH = Math.Max(AurallisTheme.S(18f, s), sz1.Height - AurallisTheme.S(8f, s));
+                    int divH = Math.Max(AurallisTheme.S(14f, s), sz1.Height - AurallisTheme.S(8f, s));
                     using (var vpen = new Pen(Color.FromArgb(72, AurallisTheme.Gold), Math.Max(1.2f, 1.2f * s)))
                         g.DrawLine(vpen, divX, y0 + (sz1.Height - divH) / 2, divX, y0 + (sz1.Height + divH) / 2);
 
@@ -246,8 +182,8 @@ namespace AurallisCore.Desktop
                         AurallisTheme.TextPrimary, TextFormatFlags.Left | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
 
                     int px = rx + sz2.Width + AurallisTheme.S(14f, s);
-                    int pillW = szV.Width + AurallisTheme.S(18f, s);
-                    int pillH = szV.Height + AurallisTheme.S(6f, s);
+                    int pillW = szV.Width + AurallisTheme.S(14f, s);
+                    int pillH = szV.Height + AurallisTheme.S(5f, s);
                     int pillY = y0 + (sz1.Height - pillH) / 2;
                     var pill = new RectangleF(px, pillY, pillW, pillH);
                     using (var pPath = AurallisTheme.RoundedRect(pill, 5f * s))
@@ -260,7 +196,7 @@ namespace AurallisCore.Desktop
                     TextRenderer.DrawText(g, verBadge, verFont, new Rectangle(px, pillY, pillW, pillH), AurallisTheme.GoldBright,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
-                    int subY = y0 + sz1.Height + AurallisTheme.S(8f, s);
+                    int subY = y0 + sz1.Height + AurallisTheme.S(4f, s);
                     TextRenderer.DrawText(g, Subtitle, subFont, new Rectangle(textX, subY, textW, subH + 4),
                         AurallisTheme.TextSecondary, TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 }
@@ -268,34 +204,27 @@ namespace AurallisCore.Desktop
         }
 
         private readonly Preferences preferences;
-        private readonly SettingsDraft draft;
+        private readonly string appDirectory;
         private readonly Func<Devices> getDevices;
         private readonly Func<List<Choice>> getApps;
         private readonly Func<bool> isLocked;
         private readonly Func<Task> rescanAction;
-        private readonly Action onChanged;
+        private readonly Action<bool> onChanged; // bool languageChanged
+        private readonly Action<string> onTriggerSelfUpdate;
 
-        // Top tab bar & pages
+        // Top 2-tab bar (Settings | About & Updates) + Rescan button on Tab 0
+        private Panel tabBar;
+        private Action layoutTabBarAction;
         private readonly DarkTabButton settingsTabBtn = new DarkTabButton("TabSettings");
         private readonly DarkTabButton aboutTabBtn = new DarkTabButton("TabAbout");
+        private readonly DarkButton rescanBtn = new DarkButton("Refresh", "", false);
         private TableLayoutPanel settingsPage;
         private TableLayoutPanel aboutPage;
         private int activeTabIndex;
 
-        // Settings cards
+        // Settings cards & controls
         private DarkCard ioCard;
         private DarkCard engCard;
-
-        // About cards & controls
-        private readonly AboutBannerPanel aboutBanner = new AboutBannerPanel();
-        private DarkCard supportCard;
-        private DarkCard licenseCard;
-        private readonly Label supportDesc = new Label();
-        private readonly Label boothUrlLabel = new Label();
-        private readonly DarkButton boothBtn = new DarkButton("OpenBooth", "", true);
-        private readonly DarkButton githubBtn = new DarkButton("OpenGitHub", "", false);
-        private readonly Label licenseDesc = new Label();
-
         private readonly DarkComboBox input = new DarkComboBox("Input");
         private readonly DarkComboBox sourceMode = new DarkComboBox("SourceMode");
         private readonly DarkComboBox source = new DarkComboBox("Source");
@@ -310,6 +239,9 @@ namespace AurallisCore.Desktop
         private readonly DarkCheckBox gpuToggle = new DarkCheckBox("Cuda", "");
         private readonly DarkCheckBox headroom = new DarkCheckBox("SafeHeadroom", "");
         private readonly DarkCheckBox autoStart = new DarkCheckBox("AutoStart", "");
+        private readonly DarkCheckBox autoReconnect = new DarkCheckBox("AutoReconnect", "");
+        private readonly DarkCheckBox minimizeToTray = new DarkCheckBox("MinimizeToTray", "");
+        private readonly DarkCheckBox launchAtStartup = new DarkCheckBox("LaunchAtStartup", "");
 
         private readonly Label inputLabel = FieldLabel("");
         private readonly Label outputLabel = FieldLabel("");
@@ -323,84 +255,86 @@ namespace AurallisCore.Desktop
         private readonly Label languageLabel = FieldLabel("");
         private readonly Label lockBanner = new Label();
 
-        private readonly DarkButton rescanBtn = new DarkButton("Refresh", "", false);
-        private readonly DarkButton cancelBtn = new DarkButton("Cancel", "", false);
-        private readonly DarkButton applyBtn = new DarkButton("Apply", "", false);
-        private readonly DarkButton okBtn = new DarkButton("Ok", "", true);
+        // About, Updates & Support controls
+        private readonly AboutBannerPanel aboutBanner = new AboutBannerPanel();
+        private DarkCard updateCard;
+        private readonly Label updateStatusLabel = new Label();
+        private readonly DarkButton checkUpdateBtn = new DarkButton("CheckUpdate", "", false);
+        private readonly DarkButton applyUpdateBtn = new DarkButton("ApplyUpdate", "", true);
+        private readonly DarkCheckBox checkStartupToggle = new DarkCheckBox("CheckUpdatesOnStartup", "");
+        private Action layoutUpdAction;
+        private UpdateInfo latestUpdate;
+        private bool updateBusy;
+
+        private DarkCard supportCard;
+        private DarkCard licenseCard;
+        private readonly Label supportDesc = new Label();
+        private readonly Label boothUrlLabel = new Label();
+        private readonly DarkButton boothBtn = new DarkButton("OpenBooth", "", true);
+        private readonly DarkButton githubBtn = new DarkButton("OpenGitHub", "", false);
+        private readonly Label licenseDesc = new Label();
 
         private bool populating;
         private bool scanning;
-        private bool dirty;
 
-        internal SettingsDialog(
+        internal SettingsPanel(
             Preferences preferences,
+            string appDirectory,
             Func<Devices> getDevices,
             Func<List<Choice>> getApps,
             Func<bool> isLocked,
             Func<Task> rescanAction,
-            Action onChanged)
+            Action<bool> onChanged,
+            Action<string> onTriggerSelfUpdate)
         {
             this.preferences = preferences;
-            this.draft = SettingsDraft.From(preferences);
+            this.appDirectory = appDirectory;
             this.getDevices = getDevices;
             this.getApps = getApps;
             this.isLocked = isLocked;
             this.rescanAction = rescanAction;
             this.onChanged = onChanged;
+            this.onTriggerSelfUpdate = onTriggerSelfUpdate;
 
-            Name = "AurallisSettingsDialog";
-            FormBorderStyle = FormBorderStyle.Sizable;
-            MaximizeBox = false;
-            MinimizeBox = false;
-            ShowInTaskbar = false;
-            StartPosition = FormStartPosition.CenterParent;
-            KeyPreview = true;
-            AutoScaleDimensions = new SizeF(96, 96);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(880, 728);
-            MinimumSize = new Size(780, 650);
+            Name = "AurallisSettingsPanel";
+            Dock = DockStyle.Fill;
             BackColor = AurallisTheme.BgChassis;
             ForeColor = AurallisTheme.TextPrimary;
-            Font = AurallisTheme.UiFont(9.5f);
-            Icon = AurallisTheme.CreateAppIcon();
+            Font = AurallisTheme.UiFont(9.2f);
             DoubleBuffered = true;
 
             Compose();
             ApplyLanguage();
-            SyncFromDraft();
+            SyncFromPreferences();
+            RefreshUpdateStatus();
             SelectTab(0);
             Bind();
         }
 
-        protected override void OnHandleCreated(EventArgs e)
+        internal void SetCachedUpdate(UpdateInfo info)
         {
-            base.OnHandleCreated(e);
-            AurallisTheme.EnableDarkTitleBar(Handle);
+            latestUpdate = info;
+            if (!IsDisposed) RefreshUpdateStatus();
         }
 
-        protected override void OnLoad(EventArgs e)
+        internal void SelectTab(int index)
         {
-            var area = Screen.FromControl(this).WorkingArea;
-            var largest = new Size(Math.Max(1, area.Width - 36), Math.Max(1, area.Height - 36));
-            MinimumSize = new Size(Math.Min(MinimumSize.Width, largest.Width), Math.Min(MinimumSize.Height, largest.Height));
-            var fitted = new Size(Math.Min(Width, largest.Width), Math.Min(Height, largest.Height));
-            if (fitted != Size)
-            {
-                Size = fitted;
-                Location = new Point(area.X + (area.Width - Width) / 2, area.Y + (area.Height - Height) / 2);
-            }
-            base.OnLoad(e);
+            activeTabIndex = index == 1 ? 1 : 0;
+            settingsTabBtn.Active = (activeTabIndex == 0);
+            aboutTabBtn.Active = (activeTabIndex == 1);
+            settingsPage.Visible = (activeTabIndex == 0);
+            aboutPage.Visible = (activeTabIndex == 1);
+            rescanBtn.Visible = (activeTabIndex == 0);
+            lockBanner.Visible = (activeTabIndex == 0 && isLocked());
+            if (layoutTabBarAction != null) layoutTabBarAction();
+            if (activeTabIndex == 1 && layoutUpdAction != null) layoutUpdAction();
         }
 
-        protected override void OnKeyDown(KeyEventArgs e)
+        internal void Relayout()
         {
-            base.OnKeyDown(e);
-            if (e.KeyCode == Keys.Escape)
-            {
-                DialogResult = DialogResult.Cancel;
-                Close();
-                e.Handled = true;
-            }
+            if (layoutTabBarAction != null) layoutTabBarAction();
+            if (layoutUpdAction != null) layoutUpdAction();
+            PerformLayout();
         }
 
         private static Label FieldLabel(string text)
@@ -408,9 +342,9 @@ namespace AurallisCore.Desktop
             return new Label {
                 Text = text,
                 ForeColor = Color.FromArgb(164, 178, 200),
-                Font = AurallisTheme.UiFont(9.0f),
+                Font = AurallisTheme.UiFont(8.7f),
                 AutoSize = true,
-                Margin = new Padding(0, 0, 0, 5)
+                Margin = new Padding(0, 0, 0, 2)
             };
         }
 
@@ -432,38 +366,29 @@ namespace AurallisCore.Desktop
             var cell = new Panel {
                 Dock = DockStyle.Fill,
                 BackColor = Color.Transparent,
-                Margin = new Padding(col == 0 ? 0 : 12, 0, col == 0 ? 12 : 0, 6)
+                Margin = new Padding(col == 0 ? 0 : 12, 0, col == 0 ? 12 : 0, 2)
             };
             lbl.Location = new Point(0, 0);
             editor.Dock = DockStyle.None;
-            editor.Location = new Point(0, 24);
+            editor.Location = new Point(0, 20);
             editor.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             editor.Width = cell.Width;
             cell.Controls.Add(lbl);
             cell.Controls.Add(editor);
             Action syncCell = () => {
-                int ly = Math.Max(20, lbl.PreferredHeight + 5);
+                if (cell.ClientSize.Width <= 0) return;
+                int ly = Math.Max(16, lbl.PreferredHeight + 2);
                 editor.Location = new Point(0, ly);
                 editor.Width = Math.Max(40, cell.ClientSize.Width);
                 if (!(editor is ComboBox))
                 {
-                    int targetH = input.Height > 0 ? input.Height : Math.Max(30, cell.ClientSize.Height - ly - 2);
-                    editor.Height = Math.Min(targetH, Math.Max(26, cell.ClientSize.Height - ly));
+                    int targetH = input.Height > 0 ? input.Height : Math.Max(26, cell.ClientSize.Height - ly - 2);
+                    editor.Height = Math.Min(targetH, Math.Max(24, cell.ClientSize.Height - ly));
                 }
             };
             cell.Resize += (s, e) => syncCell();
             cell.Layout += (s, e) => syncCell();
             grid.Controls.Add(cell, col, row);
-        }
-
-        private void SelectTab(int index)
-        {
-            activeTabIndex = index;
-            settingsTabBtn.Active = (index == 0);
-            aboutTabBtn.Active = (index == 1);
-            settingsPage.Visible = (index == 0);
-            aboutPage.Visible = (index == 1);
-            rescanBtn.Visible = (index == 0);
         }
 
         private static void OpenExternalUrl(string url)
@@ -476,53 +401,72 @@ namespace AurallisCore.Desktop
         {
             var root = new TableLayoutPanel {
                 ColumnCount = 1,
-                RowCount = 4,
+                RowCount = 3,
                 Dock = DockStyle.Fill,
-                Padding = new Padding(22, 14, 22, 14),
-                BackColor = AurallisTheme.BgChassis
+                Padding = new Padding(20, 10, 20, 8),
+                BackColor = AurallisTheme.BgChassis,
+                Margin = Padding.Empty
             };
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44f));  // Tab bar
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42f));  // 2-tab bar (+ Rescan on Tab 0)
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // Lock banner
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));  // Active page host
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52f));  // Footer
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));  // Page host
             Controls.Add(root);
 
-            // Row 0: Luxury 2-tab bar (Settings | About & Support)
-            var tabBar = new TableLayoutPanel {
-                ColumnCount = 2,
-                RowCount = 1,
-                Dock = DockStyle.Fill,
-                BackColor = Color.Transparent,
-                Margin = new Padding(0, 0, 0, 8)
+            tabBar = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = new Padding(0, 0, 0, 6) };
+            rescanBtn.Font = AurallisTheme.UiBoldFont(8.7f);
+            tabBar.Controls.Add(settingsTabBtn);
+            tabBar.Controls.Add(aboutTabBtn);
+            tabBar.Controls.Add(rescanBtn);
+            Action layoutTabs = () => {
+                if (tabBar.ClientSize.Width <= 0) return;
+                float sc = 1f;
+                using (var g = tabBar.CreateGraphics()) sc = AurallisTheme.DpiScale(g);
+                int w = tabBar.ClientSize.Width;
+                int h = tabBar.ClientSize.Height;
+                int gap = AurallisTheme.S(8f, sc);
+                if (rescanBtn.Visible)
+                {
+                    int rw = AurallisTheme.S(L10n.IsJapanese ? 132f : 144f, sc);
+                    int avail = Math.Max(120, w - rw - gap * 2);
+                    int tw = avail / 2;
+                    settingsTabBtn.SetBounds(0, 0, tw, h);
+                    aboutTabBtn.SetBounds(tw + gap, 0, avail - tw, h);
+                    rescanBtn.SetBounds(w - rw, 0, rw, h);
+                }
+                else
+                {
+                    int tw = Math.Max(60, (w - gap) / 2);
+                    settingsTabBtn.SetBounds(0, 0, tw, h);
+                    aboutTabBtn.SetBounds(tw + gap, 0, Math.Max(60, w - tw - gap), h);
+                }
             };
-            tabBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
-            tabBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
-            tabBar.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-            settingsTabBtn.Dock = DockStyle.Fill;
-            settingsTabBtn.Margin = new Padding(0, 0, 6, 0);
-            aboutTabBtn.Dock = DockStyle.Fill;
-            aboutTabBtn.Margin = new Padding(6, 0, 0, 0);
-            tabBar.Controls.Add(settingsTabBtn, 0, 0);
-            tabBar.Controls.Add(aboutTabBtn, 1, 0);
+            layoutTabBarAction = layoutTabs;
+            tabBar.Resize += (s, e) => layoutTabs();
+            tabBar.Layout += (s, e) => layoutTabs();
             root.Controls.Add(tabBar, 0, 0);
 
-            // Row 1: Lock banner
             lockBanner.ForeColor = AurallisTheme.Amber;
             lockBanner.BackColor = AurallisTheme.AmberBg;
-            lockBanner.Font = AurallisTheme.UiFont(9.0f);
+            lockBanner.Font = AurallisTheme.UiFont(8.5f);
             lockBanner.AutoSize = false;
-            lockBanner.Height = 32;
+            lockBanner.Height = 26;
             lockBanner.Dock = DockStyle.Top;
             lockBanner.TextAlign = ContentAlignment.MiddleCenter;
-            lockBanner.Margin = new Padding(0, 0, 0, 8);
+            lockBanner.Margin = new Padding(0, 0, 0, 6);
             lockBanner.Visible = false;
             root.Controls.Add(lockBanner, 0, 1);
 
-            // Row 2: Page Host (holds both Settings page & About page)
             var pageHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
+            ComposeSettingsPage();
+            ComposeAboutPage();
+            pageHost.Controls.Add(settingsPage);
+            pageHost.Controls.Add(aboutPage);
+            root.Controls.Add(pageHost, 0, 2);
+        }
 
-            // --- Page 0: Settings Page ---
+        private void ComposeSettingsPage()
+        {
             settingsPage = new TableLayoutPanel {
                 ColumnCount = 1,
                 RowCount = 2,
@@ -531,12 +475,19 @@ namespace AurallisCore.Desktop
                 Margin = Padding.Empty
             };
             settingsPage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            settingsPage.RowStyles.Add(new RowStyle(SizeType.Percent, 55f));
-            settingsPage.RowStyles.Add(new RowStyle(SizeType.Percent, 45f));
+            settingsPage.RowStyles.Add(new RowStyle(SizeType.Percent, 53f));
+            settingsPage.RowStyles.Add(new RowStyle(SizeType.Percent, 47f));
+
+            foreach (var box in new[] { input, sourceMode, source, output, endpoint, family, pcmBits, gpuDevice, language })
+            {
+                box.Font = AurallisTheme.UiFont(9.0f);
+                box.ItemHeight = 22;
+            }
 
             ioCard = new DarkCard("", "I/O & CLOCK");
             ioCard.Dock = DockStyle.Fill;
-            ioCard.Margin = new Padding(0, 0, 0, 12);
+            ioCard.Padding = new Padding(16, 38, 16, 8);
+            ioCard.Margin = new Padding(0, 0, 0, 8);
             var ioGrid = MakeGrid(2);
             ioGrid.RowCount = 4;
             for (int r = 0; r < 4; r++) ioGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 25f));
@@ -548,64 +499,142 @@ namespace AurallisCore.Desktop
             AddField(ioGrid, 1, 2, family, familyLabel);
             AddField(ioGrid, 0, 3, pcmBits, pcmBitsLabel);
 
-            var intHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = new Padding(12, 22, 0, 0) };
-            pcmInteger.Dock = DockStyle.Top;
+            var intHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = new Padding(12, 16, 0, 0) };
+            pcmInteger.Dock = DockStyle.Fill;
             intHost.Controls.Add(pcmInteger);
             ioGrid.Controls.Add(intHost, 1, 3);
 
             ioCard.Body.Controls.Add(ioGrid);
             settingsPage.Controls.Add(ioCard, 0, 0);
 
-            engCard = new DarkCard("", "BUFFER, GPU & LANGUAGE");
+            engCard = new DarkCard("", "BUFFER, GPU, TRAY & LANGUAGE");
             engCard.Dock = DockStyle.Fill;
-            engCard.Margin = new Padding(0, 0, 0, 10);
+            engCard.Padding = new Padding(16, 38, 16, 8);
+            engCard.Margin = Padding.Empty;
             var engGrid = MakeGrid(2);
-            engGrid.RowCount = 3;
-            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 38f));
-            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 24f));
-            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 38f));
+            engGrid.RowCount = 4;
+            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 31f));
+            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 17f));
+            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 17f));
+            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 35f));
             AddField(engGrid, 0, 0, buffer, bufferLabel);
             AddField(engGrid, 1, 0, gpuDevice, gpuDeviceLabel);
 
             gpuToggle.Dock = DockStyle.Fill;
-            gpuToggle.Margin = new Padding(0, 4, 12, 0);
+            gpuToggle.Margin = new Padding(0, 1, 12, 0);
             headroom.Dock = DockStyle.Fill;
-            headroom.Margin = new Padding(12, 4, 0, 0);
+            headroom.Margin = new Padding(12, 1, 0, 0);
 
-            var autoHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = new Padding(0, 22, 12, 0) };
-            autoStart.Dock = DockStyle.Top;
-            autoHost.Controls.Add(autoStart);
+            autoStart.Dock = DockStyle.Fill;
+            autoStart.Margin = new Padding(0, 1, 12, 0);
+            autoReconnect.Dock = DockStyle.Fill;
+            autoReconnect.Margin = new Padding(12, 1, 0, 0);
+
+            var trayStack = new TableLayoutPanel {
+                ColumnCount = 1,
+                RowCount = 2,
+                Dock = DockStyle.Fill,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, 2, 12, 0)
+            };
+            trayStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            trayStack.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+            trayStack.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+            minimizeToTray.Dock = DockStyle.Fill;
+            minimizeToTray.Margin = Padding.Empty;
+            launchAtStartup.Dock = DockStyle.Fill;
+            launchAtStartup.Margin = Padding.Empty;
+            trayStack.Controls.Add(minimizeToTray, 0, 0);
+            trayStack.Controls.Add(launchAtStartup, 0, 1);
 
             engGrid.Controls.Add(gpuToggle, 0, 1);
             engGrid.Controls.Add(headroom, 1, 1);
-            engGrid.Controls.Add(autoHost, 0, 2);
-            AddField(engGrid, 1, 2, language, languageLabel);
+            engGrid.Controls.Add(autoStart, 0, 2);
+            engGrid.Controls.Add(autoReconnect, 1, 2);
+            engGrid.Controls.Add(trayStack, 0, 3);
+            AddField(engGrid, 1, 3, language, languageLabel);
 
             engCard.Body.Controls.Add(engGrid);
             settingsPage.Controls.Add(engCard, 0, 1);
+        }
 
-            // --- Page 1: About & Developer Support Page ---
+        private void ComposeAboutPage()
+        {
             aboutPage = new TableLayoutPanel {
                 ColumnCount = 1,
-                RowCount = 3,
+                RowCount = 4,
                 Dock = DockStyle.Fill,
                 BackColor = Color.Transparent,
                 Margin = Padding.Empty,
                 Visible = false
             };
             aboutPage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            aboutPage.RowStyles.Add(new RowStyle(SizeType.Absolute, 114f));
-            aboutPage.RowStyles.Add(new RowStyle(SizeType.Percent, 58f));
-            aboutPage.RowStyles.Add(new RowStyle(SizeType.Percent, 42f));
+            aboutPage.RowStyles.Add(new RowStyle(SizeType.Absolute, 80f));
+            aboutPage.RowStyles.Add(new RowStyle(SizeType.Absolute, 118f));
+            aboutPage.RowStyles.Add(new RowStyle(SizeType.Percent, 56f));
+            aboutPage.RowStyles.Add(new RowStyle(SizeType.Percent, 44f));
 
             aboutBanner.Dock = DockStyle.Fill;
-            aboutBanner.Margin = new Padding(0, 0, 0, 12);
+            aboutBanner.Margin = new Padding(0, 0, 0, 8);
             aboutPage.Controls.Add(aboutBanner, 0, 0);
 
-            // Developer Support (BOOTH) Card
-            supportCard = new DarkCard("", "SUPPORT DEVELOPMENT");
+            updateCard = new DarkCard("", "SERVERLESS · SHA-256");
+            updateCard.Dock = DockStyle.Fill;
+            updateCard.Padding = new Padding(16, 36, 16, 8);
+            updateCard.Margin = new Padding(0, 0, 0, 8);
+
+            var updLayout = new TableLayoutPanel {
+                ColumnCount = 1,
+                RowCount = 2,
+                Dock = DockStyle.Fill,
+                BackColor = Color.Transparent,
+                Margin = Padding.Empty
+            };
+            updLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            updLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 44f));
+            updLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 56f));
+
+            updateStatusLabel.Dock = DockStyle.Fill;
+            updateStatusLabel.UseMnemonic = false;
+            updateStatusLabel.ForeColor = AurallisTheme.TextPrimary;
+            updateStatusLabel.Font = AurallisTheme.UiFont(8.8f);
+            updateStatusLabel.TextAlign = ContentAlignment.MiddleLeft;
+
+            var updRow = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
+            checkUpdateBtn.Font = AurallisTheme.UiBoldFont(8.8f);
+            applyUpdateBtn.Font = AurallisTheme.UiBoldFont(8.8f);
+            applyUpdateBtn.Enabled = false;
+            updRow.Controls.Add(checkUpdateBtn);
+            updRow.Controls.Add(applyUpdateBtn);
+            updRow.Controls.Add(checkStartupToggle);
+            Action layoutUpd = () => {
+                if (updRow.ClientSize.Width <= 0) return;
+                float sc = 1f;
+                using (var g = updRow.CreateGraphics()) sc = AurallisTheme.DpiScale(g);
+                int h = updRow.ClientSize.Height;
+                int bh = Math.Min(h - 2, AurallisTheme.S(32f, sc));
+                int by = Math.Max(0, (h - bh) / 2);
+                int gap = AurallisTheme.S(10f, sc);
+                int b1W = AurallisTheme.S(168f, sc);
+                int b2W = AurallisTheme.S(168f, sc);
+                checkUpdateBtn.SetBounds(0, by, b1W, bh);
+                applyUpdateBtn.SetBounds(b1W + gap, by, b2W, bh);
+                int tx = b1W + gap + b2W + AurallisTheme.S(16f, sc);
+                checkStartupToggle.SetBounds(tx, by, Math.Max(160, updRow.ClientSize.Width - tx), bh);
+            };
+            layoutUpdAction = layoutUpd;
+            updRow.Resize += (s, e) => layoutUpd();
+            updRow.Layout += (s, e) => layoutUpd();
+
+            updLayout.Controls.Add(updateStatusLabel, 0, 0);
+            updLayout.Controls.Add(updRow, 0, 1);
+            updateCard.Body.Controls.Add(updLayout);
+            aboutPage.Controls.Add(updateCard, 0, 1);
+
+            supportCard = new DarkCard("", "OPTIONAL DONATION");
             supportCard.Dock = DockStyle.Fill;
-            supportCard.Margin = new Padding(0, 0, 0, 12);
+            supportCard.Padding = new Padding(16, 36, 16, 8);
+            supportCard.Margin = new Padding(0, 0, 0, 8);
 
             var supportLayout = new TableLayoutPanel {
                 ColumnCount = 1,
@@ -617,32 +646,37 @@ namespace AurallisCore.Desktop
             supportLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             supportLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
             supportLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            supportLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48f));
+            supportLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38f));
 
             supportDesc.Dock = DockStyle.Fill;
             supportDesc.UseMnemonic = false;
             supportDesc.ForeColor = AurallisTheme.TextPrimary;
-            supportDesc.Font = AurallisTheme.UiFont(9.1f);
-            supportDesc.Margin = new Padding(0, 2, 0, 4);
+            supportDesc.Font = AurallisTheme.UiFont(8.7f);
+            supportDesc.Margin = new Padding(0, 0, 0, 2);
 
             boothUrlLabel.AutoSize = true;
             boothUrlLabel.UseMnemonic = false;
             boothUrlLabel.ForeColor = AurallisTheme.Gold;
-            boothUrlLabel.Font = AurallisTheme.MonoFont(8.4f);
+            boothUrlLabel.Font = AurallisTheme.MonoFont(8.0f);
             boothUrlLabel.Text = "BOOTH  : " + BoothUrl + "\nGitHub : " + GitHubUrl;
-            boothUrlLabel.Margin = new Padding(0, 0, 0, 8);
+            boothUrlLabel.Margin = new Padding(0, 0, 0, 4);
 
             var linkRow = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
-            boothBtn.Size = new Size(250, 38);
-            githubBtn.Size = new Size(228, 38);
+            boothBtn.Font = AurallisTheme.UiBoldFont(8.8f);
+            githubBtn.Font = AurallisTheme.UiBoldFont(8.8f);
             linkRow.Controls.Add(boothBtn);
             linkRow.Controls.Add(githubBtn);
             Action layoutLinks = () => {
                 if (linkRow.ClientSize.Width <= 0) return;
-                int y = Math.Max(2, (linkRow.ClientSize.Height - boothBtn.Height) / 2);
-                int gap = Math.Max(10, boothBtn.Height / 3);
-                boothBtn.Location = new Point(0, y);
-                githubBtn.Location = new Point(boothBtn.Width + gap, y);
+                float sc = 1f;
+                using (var g = linkRow.CreateGraphics()) sc = AurallisTheme.DpiScale(g);
+                int bh = Math.Min(linkRow.ClientSize.Height - 2, AurallisTheme.S(32f, sc));
+                int y = Math.Max(1, (linkRow.ClientSize.Height - bh) / 2);
+                int gap = AurallisTheme.S(10f, sc);
+                int bw = AurallisTheme.S(224f, sc);
+                int gw = AurallisTheme.S(190f, sc);
+                boothBtn.SetBounds(0, y, bw, bh);
+                githubBtn.SetBounds(bw + gap, y, gw, bh);
             };
             linkRow.Resize += (s, e) => layoutLinks();
             linkRow.Layout += (s, e) => layoutLinks();
@@ -651,69 +685,32 @@ namespace AurallisCore.Desktop
             supportLayout.Controls.Add(boothUrlLabel, 0, 1);
             supportLayout.Controls.Add(linkRow, 0, 2);
             supportCard.Body.Controls.Add(supportLayout);
-            aboutPage.Controls.Add(supportCard, 0, 1);
+            aboutPage.Controls.Add(supportCard, 0, 2);
 
-            // Engine Info & License Card
-            licenseCard = new DarkCard("", "LICENSE & TRADEMARKS");
+            licenseCard = new DarkCard("", "GNU GPLv3");
             licenseCard.Dock = DockStyle.Fill;
-            licenseCard.Margin = new Padding(0, 0, 0, 10);
+            licenseCard.Padding = new Padding(16, 36, 16, 8);
+            licenseCard.Margin = Padding.Empty;
 
             licenseDesc.Dock = DockStyle.Fill;
             licenseDesc.UseMnemonic = false;
             licenseDesc.ForeColor = AurallisTheme.TextSecondary;
-            licenseDesc.Font = AurallisTheme.UiFont(9.0f);
-            licenseDesc.Margin = new Padding(0, 2, 0, 0);
+            licenseDesc.Font = AurallisTheme.UiFont(8.6f);
             licenseCard.Body.Controls.Add(licenseDesc);
-            aboutPage.Controls.Add(licenseCard, 0, 2);
-
-            pageHost.Controls.Add(settingsPage);
-            pageHost.Controls.Add(aboutPage);
-            root.Controls.Add(pageHost, 0, 2);
-
-            // Row 3: Footer
-            var footer = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
-            rescanBtn.Size = new Size(168, 38);
-            cancelBtn.Size = new Size(112, 38);
-            applyBtn.Size = new Size(104, 38);
-            okBtn.Size = new Size(118, 38);
-
-            footer.Controls.Add(rescanBtn);
-            footer.Controls.Add(cancelBtn);
-            footer.Controls.Add(applyBtn);
-            footer.Controls.Add(okBtn);
-
-            Action layoutFooter = () => {
-                if (footer.ClientSize.Width <= 0) return;
-                int btnH = okBtn.Height;
-                int y = Math.Max(4, (footer.ClientSize.Height - btnH) / 2);
-                int gap = Math.Max(8, btnH / 4);
-
-                rescanBtn.Location = new Point(0, y);
-
-                int rx = footer.ClientSize.Width;
-                okBtn.Location = new Point(rx - okBtn.Width, y);
-                rx -= okBtn.Width + gap;
-                applyBtn.Location = new Point(rx - applyBtn.Width, y);
-                rx -= applyBtn.Width + gap;
-                cancelBtn.Location = new Point(rx - cancelBtn.Width, y);
-            };
-            footer.Resize += (s, e) => layoutFooter();
-            footer.Layout += (s, e) => layoutFooter();
-            root.Controls.Add(footer, 0, 3);
+            aboutPage.Controls.Add(licenseCard, 0, 3);
         }
 
-        private void ApplyLanguage()
+        internal void ApplyLanguage()
         {
-            Text = L10n.T("詳細設定 — Aurallis Core", "Settings — Aurallis Core");
             settingsTabBtn.Text = L10n.T("設定（入出力・エンジン・言語）", "Settings (I/O, Engine & Language)");
-            aboutTabBtn.Text = L10n.T("About（バージョン・開発者支援）", "About & Support (v" + VersionString + ")");
+            aboutTabBtn.Text = L10n.T("About（アップデート・開発者支援）", "About, Updates & Support (v" + VersionString + ")");
 
             lockBanner.Text = L10n.T(
-                "現在出力中です。設定を変更するにはメイン画面で「停止」を押してください。",
-                "Playback is active. Click Stop on the main window before changing settings.");
+                "現在出力中です。入出力設定を変更するには右下の「停止」を押してください（トレイ・自動起動・更新設定は変更可）。",
+                "Playback is active. Click Stop below to change I/O settings (tray, startup & update options remain active).");
 
             ioCard.SetHeader(L10n.T("入出力・フォーマット詳細", "I/O & Format Details"), "I/O & CLOCK");
-            engCard.SetHeader(L10n.T("エンジン・ハードウェア詳細", "Engine & Hardware"), "BUFFER, GPU & LANGUAGE");
+            engCard.SetHeader(L10n.T("エンジン・動作・システム設定", "Engine, System & Behavior"), "BUFFER, GPU, TRAY & LANGUAGE");
 
             inputLabel.Text = L10n.T("入力", "Input Source");
             outputLabel.Text = L10n.T("出力方式", "Output Mode");
@@ -727,13 +724,21 @@ namespace AurallisCore.Desktop
             gpuToggle.Text = L10n.T("FIRにGPUを使う (CUDA / OpenCL)", "Use GPU for FIR (CUDA / OpenCL)");
             headroom.Text = L10n.T("ピーク保護（先読み）", "Look-Ahead Peak Protection");
             autoStart.Text = L10n.T("起動時に開始", "Auto-Start on Launch");
+            autoReconnect.Text = L10n.T("DAC切断・スリープ時に自動再接続", "Auto-Reconnect DAC / Sleep");
+            minimizeToTray.Text = L10n.T("最小化・閉じるでタスクトレイに格納", "Minimize / Close to System Tray");
+            launchAtStartup.Text = L10n.T("Windows 起動時に自動起動", "Launch on Windows Startup");
             languageLabel.Text = L10n.T("表示言語 / Language", "Language / 表示言語");
 
-            // About tab strings
             aboutBanner.Subtitle = L10n.T(
                 "全段 FP64 リアルタイム DSD / PCM オーディオ処理エンジン（Windows x64）",
                 "End-to-End 64-Bit FP64 Real-Time DSD & PCM Audio Engine (Windows x64)");
             aboutBanner.Invalidate();
+
+            updateCard.SetHeader(L10n.T("ソフトウェア更新（GitHub Releases 自動アップデート）", "Software Updates (GitHub Releases Self-Update)"), "SERVERLESS · SHA-256");
+            checkUpdateBtn.Text = updateBusy ? L10n.T("確認中…", "Checking…") : L10n.T("アップデートを確認", "Check for Updates");
+            applyUpdateBtn.Text = L10n.T("今すぐアップデート", "Download & Update");
+            checkStartupToggle.Text = L10n.T("起動時に最新版を確認", "Check on Startup");
+            RefreshUpdateStatus();
 
             supportCard.SetHeader(L10n.T("開発者支援（BOOTH）", "Support Development (BOOTH)"), "OPTIONAL DONATION");
             supportDesc.Text = L10n.T(
@@ -755,19 +760,37 @@ namespace AurallisCore.Desktop
                 "Trademarks : ASIO is a trademark and software of Steinberg Media Technologies GmbH.\n" +
                 "             DSD is a registered trademark of Sony Group Corporation.");
 
-            input.AccessibleName = inputLabel.Text;
-            output.AccessibleName = outputLabel.Text;
-            sourceMode.AccessibleName = sourceModeLabel.Text;
-            family.AccessibleName = familyLabel.Text;
-            pcmBits.AccessibleName = pcmBitsLabel.Text;
-            buffer.AccessibleName = bufferLabel.Text;
-            gpuDevice.AccessibleName = gpuDeviceLabel.Text;
-            language.AccessibleName = languageLabel.Text;
-
             rescanBtn.Text = scanning ? L10n.T("検出中…", "Scanning…") : L10n.T("機器を再検出", "Rescan Devices");
-            cancelBtn.Text = L10n.T("キャンセル", "Cancel");
-            applyBtn.Text = L10n.T("適用", "Apply");
-            okBtn.Text = L10n.T("決定", "OK");
+            if (layoutTabBarAction != null) layoutTabBarAction();
+        }
+
+        private void RefreshUpdateStatus()
+        {
+            if (updateBusy) return;
+            if (latestUpdate == null)
+            {
+                updateStatusLabel.ForeColor = AurallisTheme.TextPrimary;
+                updateStatusLabel.Text = L10n.T(
+                    "現在バージョン: v" + VersionString + " — 「アップデートを確認」で GitHub Releases の最新版をチェックできます。",
+                    "Current version: v" + VersionString + " — Click \"Check for Updates\" to query GitHub Releases.");
+                applyUpdateBtn.Enabled = false;
+            }
+            else if (latestUpdate.UpdateAvailable)
+            {
+                updateStatusLabel.ForeColor = AurallisTheme.Emerald;
+                updateStatusLabel.Text = L10n.T(
+                    "新しいバージョン v" + latestUpdate.LatestVersion + " が利用可能です！（現在: v" + VersionString + "）",
+                    "New version v" + latestUpdate.LatestVersion + " is available! (Current: v" + VersionString + ")");
+                applyUpdateBtn.Enabled = !String.IsNullOrEmpty(latestUpdate.AssetUrl);
+            }
+            else
+            {
+                updateStatusLabel.ForeColor = AurallisTheme.TextSecondary;
+                updateStatusLabel.Text = L10n.T(
+                    "お使いの Aurallis Core (v" + VersionString + ") は最新バージョンです。",
+                    "Aurallis Core v" + VersionString + " is up to date.");
+                applyUpdateBtn.Enabled = false;
+            }
         }
 
         private static Choice Item(string value, string text) { return new Choice(value, text); }
@@ -796,7 +819,7 @@ namespace AurallisCore.Desktop
             finally { box.EndUpdate(); }
         }
 
-        internal void SyncFromDraft()
+        internal void SyncFromPreferences()
         {
             populating = true;
             try
@@ -808,26 +831,26 @@ namespace AurallisCore.Desktop
                 PopulateChoices(input, new[] {
                     Item("asio", L10n.T("Aurallis Core 仮想ドライバ", "Aurallis Core Virtual Driver")),
                     Item("loopback", L10n.T("WASAPIループバック", "WASAPI Loopback"))
-                }, draft.Input);
+                }, preferences.Input);
 
                 PopulateChoices(sourceMode, new[] {
                     Item("endpoint", L10n.T("再生デバイス", "Playback Device")),
                     Item("process", L10n.T("アプリ", "Application"))
-                }, draft.CaptureProcess ? "process" : "endpoint");
+                }, preferences.CaptureProcess ? "process" : "endpoint");
 
-                PopulateChoices(pcmBits, new[] { Item("32", "32 bit"), Item("24", "24 bit") }, draft.PcmBits.ToString());
-                pcmInteger.Checked = draft.PcmIntegerMultiple;
+                PopulateChoices(pcmBits, new[] { Item("32", "32 bit"), Item("24", "24 bit") }, preferences.PcmBits.ToString());
+                pcmInteger.Checked = preferences.PcmIntegerMultiple;
 
                 if (isPcm)
                 {
-                    string outChoice = draft.Output == "native" ? "native" : "wasapi";
+                    string outChoice = preferences.Output == "native" ? "native" : "wasapi";
                     PopulateChoices(output, new[] {
                         Item("native", "Native ASIO (PCM)"),
                         Item("wasapi", L10n.T("WASAPI排他 (PCM)", "WASAPI Exclusive (PCM)"))
                     }, outChoice);
-                    draft.Output = Selected(output);
+                    preferences.Output = Selected(output);
 
-                    if (draft.PcmIntegerMultiple)
+                    if (preferences.PcmIntegerMultiple)
                     {
                         PopulateChoices(family, new[] {
                             Item("auto", L10n.T("入力PCMの整数倍に追従", "Follow Input PCM Integer Multiple"))
@@ -839,50 +862,49 @@ namespace AurallisCore.Desktop
                             Item("48", L10n.T("48 kHz系に固定", "Lock to 48 kHz Family")),
                             Item("44", L10n.T("44.1 kHz系に固定", "Lock to 44.1 kHz Family"))
                         };
-                        string want = draft.Family == "44" ? "44" : "48";
+                        string want = preferences.Family == "44" ? "44" : "48";
                         PopulateChoices(family, fixedFamilies, want);
-                        draft.Family = Selected(family);
+                        preferences.Family = Selected(family);
                     }
                 }
                 else
                 {
-                    string outChoice = draft.Output == "native" ? "native" : "dop";
+                    string outChoice = preferences.Output == "native" ? "native" : "dop";
                     PopulateChoices(output, new[] {
                         Item("native", "Native ASIO"),
                         Item("dop", L10n.T("WASAPI排他 DoP", "WASAPI Exclusive DoP"))
                     }, outChoice);
-                    draft.Output = Selected(output);
+                    preferences.Output = Selected(output);
 
                     var families = new[] {
                         Item("44", L10n.T("44.1 kHz系に固定", "Lock to 44.1 kHz Family")),
                         Item("auto", L10n.T("入力PCMに追従", "Follow Input PCM Family")),
                         Item("48", L10n.T("48 kHz系に固定", "Lock to 48 kHz Family"))
                     };
-                    PopulateChoices(family, families, draft.Family);
-                    draft.Family = Selected(family);
+                    PopulateChoices(family, families, preferences.Family);
+                    preferences.Family = Selected(family);
                 }
 
-                if (draft.Input == "asio")
+                if (preferences.Input == "asio")
                     PopulateChoices(source, new[] { Item("", L10n.T("Aurallis Core 仮想ドライバ", "Aurallis Core Virtual Driver")) }, "");
-                else if (draft.CaptureProcess)
-                    PopulateChoices(source, new[] { Item("", L10n.T("取り込むアプリを選択", "Select Application")) }.Concat(apps), draft.CaptureApp, true);
+                else if (preferences.CaptureProcess)
+                    PopulateChoices(source, new[] { Item("", L10n.T("取り込むアプリを選択", "Select Application")) }.Concat(apps), preferences.CaptureApp, true);
                 else
-                    PopulateChoices(source, new[] { Item("default", L10n.T("Windowsの既定の再生先", "Windows Default Playback Device")) }.Concat(devices.Endpoints), draft.CaptureEndpoint, true);
+                    PopulateChoices(source, new[] { Item("default", L10n.T("Windowsの既定の再生先", "Windows Default Playback Device")) }.Concat(devices.Endpoints), preferences.CaptureEndpoint, true);
 
-                sourceLabel.Text = draft.Input == "loopback" && draft.CaptureProcess
+                sourceLabel.Text = preferences.Input == "loopback" && preferences.CaptureProcess
                     ? L10n.T("取り込むアプリ", "Target Application")
                     : L10n.T("取り込み元", "Capture Source");
-                source.AccessibleName = sourceLabel.Text;
 
-                if (draft.Output == "native")
+                if (preferences.Output == "native")
                 {
                     endpointLabel.Text = L10n.T("ASIOドライバ出力", "ASIO Driver Output");
                     if (devices.Drivers.Count == 0)
                         PopulateChoices(endpoint, new[] { Item("", L10n.T("ASIOドライバが見つかりません", "No ASIO drivers found")) }, "");
                     else
                     {
-                        PopulateChoices(endpoint, devices.Drivers, draft.Driver, !String.IsNullOrWhiteSpace(draft.Driver));
-                        draft.Driver = Selected(endpoint);
+                        PopulateChoices(endpoint, devices.Drivers, preferences.Driver, !String.IsNullOrWhiteSpace(preferences.Driver));
+                        preferences.Driver = Selected(endpoint);
                     }
                 }
                 else
@@ -894,101 +916,220 @@ namespace AurallisCore.Desktop
                         PopulateChoices(endpoint, new[] { Item("", L10n.T("出力デバイスが見つかりません", "No output devices found")) }, "");
                     else
                     {
-                        PopulateChoices(endpoint, devices.Endpoints, draft.Endpoint, !String.IsNullOrWhiteSpace(draft.Endpoint));
-                        draft.Endpoint = Selected(endpoint);
+                        PopulateChoices(endpoint, devices.Endpoints, preferences.Endpoint, !String.IsNullOrWhiteSpace(preferences.Endpoint));
+                        preferences.Endpoint = Selected(endpoint);
                     }
                 }
-                endpoint.AccessibleName = endpointLabel.Text;
 
-                buffer.Value = draft.Buffer;
+                buffer.Value = preferences.Buffer;
                 var gpus = new List<Choice> { Item("auto", L10n.T("自動選択（単体GPU優先）", "Auto (Prefer Discrete GPU)")) };
                 gpus.AddRange(devices.Gpus);
-                string wantGpu = String.IsNullOrWhiteSpace(draft.GpuDevice) ? "auto" : draft.GpuDevice;
+                string wantGpu = String.IsNullOrWhiteSpace(preferences.GpuDevice) ? "auto" : preferences.GpuDevice;
                 PopulateChoices(gpuDevice, gpus, wantGpu, wantGpu != "auto");
-                draft.GpuDevice = Selected(gpuDevice);
-                if (String.IsNullOrWhiteSpace(draft.GpuDevice)) draft.GpuDevice = "auto";
+                preferences.GpuDevice = Selected(gpuDevice);
+                if (String.IsNullOrWhiteSpace(preferences.GpuDevice)) preferences.GpuDevice = "auto";
 
+                string langCode = String.IsNullOrWhiteSpace(preferences.Language) ? "auto" : preferences.Language;
                 PopulateChoices(language, new[] {
                     Item("auto", L10n.T("自動（OS設定に従う）", "Auto (System Language)")),
                     Item("ja", "日本語 (Japanese)"),
                     Item("en", "English")
-                }, draft.Language);
+                }, langCode);
 
-                gpuToggle.Checked = draft.Cuda;
-                headroom.Checked = draft.SafeHeadroom;
-                autoStart.Checked = draft.AutoStart;
+                gpuToggle.Checked = preferences.Cuda;
+                headroom.Checked = preferences.SafeHeadroom;
+                autoStart.Checked = preferences.AutoStart;
+                autoReconnect.Checked = preferences.AutoReconnect;
+                minimizeToTray.Checked = preferences.MinimizeToTray;
+                launchAtStartup.Checked = preferences.LaunchAtStartup;
+                checkStartupToggle.Checked = preferences.CheckUpdatesOnStartup;
             }
             finally { populating = false; }
 
             UpdateEnabled();
         }
 
-        private void UpdateEnabled()
+        internal void UpdateEnabled()
         {
             bool edit = !isLocked();
             bool isPcm = preferences.IsPcm;
-            lockBanner.Visible = !edit;
+            lockBanner.Visible = (activeTabIndex == 0 && !edit);
             input.Enabled = edit;
             output.Enabled = edit;
             endpoint.Enabled = edit;
-            sourceMode.Enabled = edit && draft.Input == "loopback";
+            sourceMode.Enabled = edit && preferences.Input == "loopback";
             source.Enabled = sourceMode.Enabled;
-            family.Enabled = edit && (!isPcm || !draft.PcmIntegerMultiple);
+            family.Enabled = edit && (!isPcm || !preferences.PcmIntegerMultiple);
             pcmBits.Enabled = edit && isPcm;
             pcmInteger.Enabled = edit && isPcm;
             buffer.Enabled = edit;
-            gpuToggle.Enabled = edit && draft.Input == "asio";
-            gpuDevice.Enabled = edit && draft.Input == "asio" && draft.Cuda;
+            gpuToggle.Enabled = edit && preferences.Input == "asio";
+            gpuDevice.Enabled = edit && preferences.Input == "asio" && preferences.Cuda;
             headroom.Enabled = edit;
             autoStart.Enabled = edit;
+            autoReconnect.Enabled = edit;
+            minimizeToTray.Enabled = true;
+            launchAtStartup.Enabled = true;
+            checkStartupToggle.Enabled = true;
             language.Enabled = edit;
             rescanBtn.Enabled = edit && !scanning;
-            applyBtn.Enabled = edit && dirty;
-            okBtn.Enabled = true;
         }
 
-        private void OnDraftEdited(bool rebuildDependent)
+        private void OnFieldChanged(bool rebuildDependent, bool languageChanged, bool startupRelated)
         {
             if (populating) return;
-            draft.Input = Selected(input);
-            var outSel = Selected(output);
-            if (!String.IsNullOrEmpty(outSel)) draft.Output = outSel;
-            draft.CaptureProcess = Selected(sourceMode) == "process";
-            int bits;
-            if (Int32.TryParse(Selected(pcmBits), out bits)) draft.PcmBits = bits;
-            draft.PcmIntegerMultiple = pcmInteger.Checked;
-            if (!preferences.IsPcm || !draft.PcmIntegerMultiple)
-                draft.Family = Selected(family);
-            if (draft.Output == "native") draft.Driver = Selected(endpoint);
-            else draft.Endpoint = Selected(endpoint);
-            if (draft.Input == "loopback")
+            if (!isLocked())
             {
-                if (draft.CaptureProcess) draft.CaptureApp = Selected(source);
-                else draft.CaptureEndpoint = Selected(source);
+                preferences.Input = Selected(input);
+                var outSel = Selected(output);
+                if (!String.IsNullOrEmpty(outSel)) preferences.Output = outSel;
+                preferences.CaptureProcess = Selected(sourceMode) == "process";
+                int bits;
+                if (Int32.TryParse(Selected(pcmBits), out bits)) preferences.PcmBits = bits;
+                preferences.PcmIntegerMultiple = pcmInteger.Checked;
+                if (!preferences.IsPcm || !preferences.PcmIntegerMultiple)
+                    preferences.Family = Selected(family);
+                if (preferences.Output == "native") preferences.Driver = Selected(endpoint);
+                else preferences.Endpoint = Selected(endpoint);
+                if (preferences.Input == "loopback")
+                {
+                    if (preferences.CaptureProcess) preferences.CaptureApp = Selected(source);
+                    else preferences.CaptureEndpoint = Selected(source);
+                }
+                preferences.Buffer = buffer.Value;
+                preferences.Cuda = gpuToggle.Checked;
+                var chosenGpu = Selected(gpuDevice);
+                if (!String.IsNullOrEmpty(chosenGpu)) preferences.GpuDevice = chosenGpu;
+                preferences.SafeHeadroom = headroom.Checked;
+                preferences.AutoStart = autoStart.Checked;
+                preferences.AutoReconnect = autoReconnect.Checked;
+                var chosenLang = Selected(language);
+                if (!String.IsNullOrEmpty(chosenLang)) preferences.Language = chosenLang;
             }
-            draft.Buffer = buffer.Value;
-            draft.Cuda = gpuToggle.Checked;
-            var chosenGpu = Selected(gpuDevice);
-            if (!String.IsNullOrEmpty(chosenGpu)) draft.GpuDevice = chosenGpu;
-            draft.SafeHeadroom = headroom.Checked;
-            draft.AutoStart = autoStart.Checked;
-            var chosenLang = Selected(language);
-            if (!String.IsNullOrEmpty(chosenLang)) draft.Language = chosenLang;
 
-            dirty = true;
-            if (rebuildDependent) SyncFromDraft();
-            else UpdateEnabled();
+            preferences.MinimizeToTray = minimizeToTray.Checked;
+            preferences.LaunchAtStartup = launchAtStartup.Checked;
+            preferences.CheckUpdatesOnStartup = checkStartupToggle.Checked;
+
+            if (startupRelated)
+                Engine.SyncStartupRegistration(preferences.LaunchAtStartup, preferences.MinimizeToTray);
+
+            if (languageChanged)
+            {
+                L10n.SetLanguage(preferences.Language);
+                ApplyLanguage();
+                SyncFromPreferences();
+            }
+            else if (rebuildDependent)
+            {
+                SyncFromPreferences();
+            }
+            else
+            {
+                UpdateEnabled();
+            }
+
+            if (onChanged != null) onChanged(languageChanged);
         }
 
-        private void CommitChanges()
+        private async Task CheckUpdatesAsync()
         {
-            if (isLocked()) return;
-            draft.CopyTo(preferences);
-            L10n.SetLanguage(preferences.Language);
-            dirty = false;
-            ApplyLanguage();
-            SyncFromDraft();
-            onChanged();
+            if (updateBusy) return;
+            updateBusy = true;
+            checkUpdateBtn.Enabled = false;
+            applyUpdateBtn.Enabled = false;
+            checkUpdateBtn.Text = L10n.T("確認中…", "Checking…");
+            updateStatusLabel.ForeColor = AurallisTheme.IceBlue;
+            updateStatusLabel.Text = L10n.T("GitHub Releases に接続しています…", "Connecting to GitHub Releases…");
+            try
+            {
+                latestUpdate = await GitHubUpdater.CheckLatestAsync(VersionString);
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed)
+                {
+                    updateStatusLabel.ForeColor = AurallisTheme.Amber;
+                    updateStatusLabel.Text = L10n.T("確認に失敗しました: ", "Update check failed: ") + ex.GetBaseException().Message;
+                }
+                updateBusy = false;
+                if (!IsDisposed)
+                {
+                    checkUpdateBtn.Enabled = true;
+                    checkUpdateBtn.Text = L10n.T("アップデートを確認", "Check for Updates");
+                }
+                return;
+            }
+            updateBusy = false;
+            if (!IsDisposed)
+            {
+                checkUpdateBtn.Enabled = true;
+                checkUpdateBtn.Text = L10n.T("アップデートを確認", "Check for Updates");
+                RefreshUpdateStatus();
+            }
+        }
+
+        private async Task DownloadAndApplyUpdateAsync()
+        {
+            if (updateBusy || latestUpdate == null || !latestUpdate.UpdateAvailable) return;
+            var owner = FindForm();
+            if (GitHubUpdater.IsDriverDllLocked(appDirectory))
+            {
+                MessageBox.Show(owner,
+                    L10n.T(
+                        "仮想 ASIO ドライバ（AurallisCoreDriver.dll）を他の音楽プレーヤーが使用中です。\n" +
+                        "Qobuz / foobar2000 などのプレーヤーを終了してから、もう一度「今すぐアップデート」を押してください。",
+                        "The virtual ASIO driver (AurallisCoreDriver.dll) is currently in use by a music player.\n" +
+                        "Please close your audio player (Qobuz, foobar2000, etc.) and click Download & Update again."),
+                    "Aurallis Core", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (MessageBox.Show(owner,
+                    L10n.T(
+                        "Aurallis Core v" + latestUpdate.LatestVersion + " をダウンロードし、自動で更新・再起動します。\n続行しますか？（設定やプリセットはそのまま保持されます）",
+                        "Download Aurallis Core v" + latestUpdate.LatestVersion + ", apply the update, and restart automatically?\n(Your settings and PEQ presets will be preserved.)"),
+                    L10n.T("アップデートの確認", "Confirm Update"),
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                return;
+
+            updateBusy = true;
+            checkUpdateBtn.Enabled = false;
+            applyUpdateBtn.Enabled = false;
+            updateStatusLabel.ForeColor = AurallisTheme.IceBlue;
+            updateStatusLabel.Text = L10n.T("ダウンロード中… 0%", "Downloading… 0%");
+
+            try
+            {
+                string zipPath = await GitHubUpdater.DownloadAndVerifyAsync(latestUpdate, pct => {
+                    if (IsDisposed || !IsHandleCreated) return;
+                    try
+                    {
+                        BeginInvoke((Action)(() => {
+                            if (!IsDisposed)
+                                updateStatusLabel.Text = L10n.T("ダウンロード中… ", "Downloading… ") + pct + "%";
+                        }));
+                    }
+                    catch { }
+                });
+                if (!IsDisposed)
+                {
+                    updateStatusLabel.ForeColor = AurallisTheme.Emerald;
+                    updateStatusLabel.Text = L10n.T("検証完了！更新を適用して再起動します…", "Verified! Applying update and restarting…");
+                    if (onTriggerSelfUpdate != null) onTriggerSelfUpdate(zipPath);
+                }
+            }
+            catch (Exception ex)
+            {
+                updateBusy = false;
+                if (!IsDisposed)
+                {
+                    updateStatusLabel.ForeColor = AurallisTheme.Amber;
+                    updateStatusLabel.Text = L10n.T("更新に失敗しました: ", "Update failed: ") + ex.GetBaseException().Message;
+                    checkUpdateBtn.Enabled = true;
+                    applyUpdateBtn.Enabled = true;
+                }
+            }
         }
 
         private void Bind()
@@ -998,21 +1139,28 @@ namespace AurallisCore.Desktop
             boothBtn.Click += (s, e) => OpenExternalUrl(BoothUrl);
             githubBtn.Click += (s, e) => OpenExternalUrl(GitHubUrl);
 
-            input.SelectedIndexChanged += (s, e) => OnDraftEdited(true);
-            output.SelectedIndexChanged += (s, e) => OnDraftEdited(true);
-            sourceMode.SelectedIndexChanged += (s, e) => OnDraftEdited(true);
-            pcmInteger.CheckedChanged += (s, e) => OnDraftEdited(true);
+            checkUpdateBtn.Click += async (s, e) => await CheckUpdatesAsync();
+            applyUpdateBtn.Click += async (s, e) => await DownloadAndApplyUpdateAsync();
 
-            source.SelectedIndexChanged += (s, e) => OnDraftEdited(false);
-            endpoint.SelectedIndexChanged += (s, e) => OnDraftEdited(false);
-            family.SelectedIndexChanged += (s, e) => OnDraftEdited(false);
-            pcmBits.SelectedIndexChanged += (s, e) => OnDraftEdited(false);
-            buffer.ValueChanged += (s, e) => OnDraftEdited(false);
-            gpuToggle.CheckedChanged += (s, e) => OnDraftEdited(false);
-            gpuDevice.SelectedIndexChanged += (s, e) => OnDraftEdited(false);
-            headroom.CheckedChanged += (s, e) => OnDraftEdited(false);
-            autoStart.CheckedChanged += (s, e) => OnDraftEdited(false);
-            language.SelectedIndexChanged += (s, e) => OnDraftEdited(false);
+            input.SelectedIndexChanged += (s, e) => OnFieldChanged(true, false, false);
+            output.SelectedIndexChanged += (s, e) => OnFieldChanged(true, false, false);
+            sourceMode.SelectedIndexChanged += (s, e) => OnFieldChanged(true, false, false);
+            pcmInteger.CheckedChanged += (s, e) => OnFieldChanged(true, false, false);
+
+            source.SelectedIndexChanged += (s, e) => OnFieldChanged(false, false, false);
+            endpoint.SelectedIndexChanged += (s, e) => OnFieldChanged(false, false, false);
+            family.SelectedIndexChanged += (s, e) => OnFieldChanged(false, false, false);
+            pcmBits.SelectedIndexChanged += (s, e) => OnFieldChanged(false, false, false);
+            buffer.ValueChanged += (s, e) => OnFieldChanged(false, false, false);
+            gpuToggle.CheckedChanged += (s, e) => OnFieldChanged(false, false, false);
+            gpuDevice.SelectedIndexChanged += (s, e) => OnFieldChanged(false, false, false);
+            headroom.CheckedChanged += (s, e) => OnFieldChanged(false, false, false);
+            autoStart.CheckedChanged += (s, e) => OnFieldChanged(false, false, false);
+            autoReconnect.CheckedChanged += (s, e) => OnFieldChanged(false, false, false);
+            minimizeToTray.CheckedChanged += (s, e) => OnFieldChanged(false, false, true);
+            launchAtStartup.CheckedChanged += (s, e) => OnFieldChanged(false, false, true);
+            checkStartupToggle.CheckedChanged += (s, e) => OnFieldChanged(false, false, false);
+            language.SelectedIndexChanged += (s, e) => OnFieldChanged(false, true, false);
 
             rescanBtn.Click += async (s, e) => {
                 if (scanning || isLocked()) return;
@@ -1023,21 +1171,8 @@ namespace AurallisCore.Desktop
                 finally
                 {
                     scanning = false;
-                    if (!IsDisposed) { ApplyLanguage(); SyncFromDraft(); }
+                    if (!IsDisposed) { ApplyLanguage(); SyncFromPreferences(); }
                 }
-            };
-
-            applyBtn.Click += (s, e) => CommitChanges();
-
-            okBtn.Click += (s, e) => {
-                if (dirty && !isLocked()) CommitChanges();
-                DialogResult = DialogResult.OK;
-                Close();
-            };
-
-            cancelBtn.Click += (s, e) => {
-                DialogResult = DialogResult.Cancel;
-                Close();
             };
         }
     }

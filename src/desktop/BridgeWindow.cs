@@ -11,22 +11,24 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Aurallis Core")]
 [assembly: AssemblyDescription("Aurallis Core real-time audio upsampling and modulation engine")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace AurallisCore.Desktop
 {
     internal static class Program
     {
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             L10n.SetLanguage("auto");
+            bool startMinimized = args != null && args.Any(a => String.Equals(a, "--minimized", StringComparison.OrdinalIgnoreCase));
             var bootLog = new SessionLog(AppDomain.CurrentDomain.BaseDirectory);
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
             Application.ThreadException += (s, e) => {
@@ -40,16 +42,19 @@ namespace AurallisCore.Desktop
                 bootLog.Write("CRASH", "AppDomain UnhandledException: " + e.ExceptionObject);
             };
             bool first;
+            using (var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\AurallisCore.ShowWindow.v1"))
             using (var instance = new Mutex(true, @"Local\AurallisCore.Settings.v1", out first))
             {
                 if (first)
                 {
-                    Application.Run(new BridgeWindow(AppDomain.CurrentDomain.BaseDirectory, PreferenceFile.DefaultLocation, bootLog));
+                    Application.Run(new BridgeWindow(AppDomain.CurrentDomain.BaseDirectory, PreferenceFile.DefaultLocation, bootLog, showEvent, startMinimized));
                     instance.ReleaseMutex();
                 }
-                else MessageBox.Show(
-                    L10n.T("Aurallis Core はすでに起動しています。", "Aurallis Core is already running."),
-                    "Aurallis Core");
+                else
+                {
+                    try { showEvent.Set(); }
+                    catch (Exception) { }
+                }
             }
         }
     }
@@ -58,8 +63,12 @@ namespace AurallisCore.Desktop
     {
         private readonly string directory, configPath;
         private readonly Preferences preferences;
+        private readonly PreDspSettings dspSettings;
         private readonly Engine engine;
         private readonly SessionLog log;
+        private readonly EventWaitHandle showWindowEvent;
+        private readonly bool startMinimized;
+        private string pendingUpdateZip;
 
         private Devices devices = new Devices();
         private List<Choice> apps = new List<Choice>();
@@ -71,9 +80,15 @@ namespace AurallisCore.Desktop
         private readonly float[] spectrumScratch = new float[32];
 
         // Main panel DSP shaping controls
+        private Panel viewHost;
+        private TableLayoutPanel homeView;
+        private PeqDspPanel peqDspView;
+        private SettingsPanel settingsView;
+        private int activeMainView; // 0 = HOME, 1 = PEQ / DSP, 2 = Settings
         private DarkCard dspCard;
         private DarkCard volCard;
         private Action layoutFooterAction;
+        private Action layoutVolumeAction;
         private readonly DarkComboBox mode = new DarkComboBox("OutputMode");
         private readonly DarkComboBox rate = new DarkComboBox("Rate");
         private readonly DarkComboBox one = new DarkComboBox("Filter1x");
@@ -85,22 +100,37 @@ namespace AurallisCore.Desktop
         private readonly Label nxLabel = FieldLabel("Nx フィルター（88.2kHz～）");
         private readonly Label modulatorLabel = FieldLabel("DSDモジュレーター");
 
-        // Precision Rotary Volume Dial
+        // Precision Rotary Volume Dial & Mute
         private readonly RotaryVolumeDial volumeDial = new RotaryVolumeDial();
         private readonly Label volumeReadout = new Label();
+        private readonly DarkButton muteBtn = new DarkButton("Mute", "ミュート", false);
         private readonly Label volumeHint = new Label();
 
-        // Transport & Utility buttons
+        // System Tray
+        private readonly NotifyIcon trayIcon = new NotifyIcon();
+        private readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
+        private readonly ToolStripMenuItem trayShowItem = new ToolStripMenuItem();
+        private readonly ToolStripMenuItem trayStartStopItem = new ToolStripMenuItem();
+        private readonly ToolStripMenuItem trayMuteItem = new ToolStripMenuItem();
+        private readonly ToolStripMenuItem trayExitItem = new ToolStripMenuItem();
+        private bool trayTipShown;
+        private bool hiddenInTray;
+        private bool exitRequested;
+        private bool wasActiveBeforeSleep;
+
+        // Bottom Navigation Tab Bar & Transport buttons
+        private readonly NavTabButton navSettingsBtn = new NavTabButton("NavSettings", "詳細設定", NavIconKind.Gear);
+        private readonly NavTabButton navPeqBtn = new NavTabButton("NavPeqDsp", "PEQ / DSP", NavIconKind.Waveform);
+        private readonly NavTabButton navHomeBtn = new NavTabButton("NavHome", "HOME", NavIconKind.Home);
         private readonly DarkButton startBtn = new DarkButton("Start", "開始", true);
         private readonly DarkButton stopBtn = new DarkButton("Stop", "停止", false);
-        private readonly DarkButton settingsBtn = new DarkButton("Settings", "詳細設定…", false);
-        private readonly DarkButton diagBtn = new DarkButton("Diagnose", "診断レポートを保存", false);
+        private readonly DarkButton diagBtn = new DarkButton("Diagnose", "診断レポート", false);
         private readonly DarkButton registerBtn = new DarkButton("Register", "仮想ドライバを登録…", false);
 
         private readonly System.Windows.Forms.Timer saveTimer = new System.Windows.Forms.Timer { Interval = 350 };
-        private readonly System.Windows.Forms.Timer healthTimer = new System.Windows.Forms.Timer { Interval = 750 };
+        private readonly System.Windows.Forms.Timer healthTimer = new System.Windows.Forms.Timer { Interval = 500 };
 
-        private bool populating, active, stopping, closePending, scanActive, diagActive, registered, busyAsio;
+        private bool populating, active, stopping, closePending, scanActive, diagActive, registered, busyAsio, muted;
         private bool showIdle = true;
         private FormWindowState lastWindowState = FormWindowState.Normal;
         private DateTime requestedStop;
@@ -115,21 +145,26 @@ namespace AurallisCore.Desktop
         private string liveBackend = "";
         private string liveFirInfo = "";
         private string livePeakInfo = "";
+        private string livePreDspInfo = "";
         private string lastErrorLine = "";
+        private double liveSpeedX;
 
         private TableLayoutPanel mainLayout;
 
-        internal BridgeWindow(string directory, string configPath, SessionLog log)
+        internal BridgeWindow(string directory, string configPath, SessionLog log, EventWaitHandle showWindowEvent, bool startMinimized)
         {
             this.directory = directory;
             this.configPath = configPath;
             this.log = log;
+            this.showWindowEvent = showWindowEvent;
+            this.startMinimized = startMinimized;
             engine = new Engine(directory);
-            log.Write("APP", "Start Aurallis Core 1.0.1 | OS=" + Environment.OSVersion + " | x64=" + Environment.Is64BitOperatingSystem + " | Dir=" + directory);
+            log.Write("APP", "Start Aurallis Core 1.1.0 | OS=" + Environment.OSVersion + " | x64=" + Environment.Is64BitOperatingSystem + " | Dir=" + directory);
 
             string readError = null;
             try { preferences = PreferenceFile.Read(configPath); }
             catch (Exception e) { preferences = new Preferences(); preferences.Migrate(); readError = e.GetBaseException().Message; }
+            dspSettings = DspPresetStore.Read();
             L10n.SetLanguage(preferences.Language);
 
             Text = "Aurallis Core";
@@ -138,8 +173,8 @@ namespace AurallisCore.Desktop
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleDimensions = new SizeF(96, 96);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(960, 672);
-            MinimumSize = new Size(820, 610);
+            ClientSize = new Size(980, 680);
+            MinimumSize = new Size(860, 620);
             Font = AurallisTheme.UiFont(9.5f);
             ForeColor = AurallisTheme.TextPrimary;
             BackColor = AurallisTheme.BgChassis;
@@ -147,18 +182,23 @@ namespace AurallisCore.Desktop
             DoubleBuffered = true;
 
             Compose();
+            InitSystemTray();
             ResumeLayout(false);
             ApplyLanguage();
             Restore();
             Bind();
+
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
             if (readError != null) { SetStatus(L10n.T("設定エラー", "Config Error"), readError, "error"); showIdle = false; }
             RefreshEnvironment();
             UpdateDisplay();
 
             Shown += async (sender, e) => {
+                if (this.startMinimized && preferences.MinimizeToTray) HideToTray(false);
                 await ScanDevices();
                 if (preferences.AutoStart && !active && !IsDisposed) StartSession();
+                if (preferences.CheckUpdatesOnStartup && !IsDisposed) CheckStartupUpdateAsync();
             };
             FormClosing += CloseWindow;
         }
@@ -227,16 +267,15 @@ namespace AurallisCore.Desktop
         {
             mainLayout = new TableLayoutPanel {
                 ColumnCount = 1,
-                RowCount = 4,
+                RowCount = 3,
                 Dock = DockStyle.Fill,
                 BackColor = AurallisTheme.BgChassis,
                 Margin = Padding.Empty
             };
             mainLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 60f));   // Header
-            mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 212f));  // Front-panel OLED Status + Spectrum Analyzer
-            mainLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));   // Sound Shaping + Volume Dial
-            mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 64f));   // Bottom transport bar
+            mainLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));   // Active View (HOME or PEQ/DSP)
+            mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 64f));   // Bottom Tab & Transport Bar
             Controls.Add(mainLayout);
 
             // 1. Luxury Top Header Bar
@@ -257,14 +296,14 @@ namespace AurallisCore.Desktop
                 using (var gp = new Pen(goldLine, Math.Max(1.5f, 1.5f * sc)))
                     g.DrawLine(gp, accentX + 2f, header.Height - 1.5f, accentX + accentW, header.Height - 1.5f);
 
-                // Brand wordmark: A U R A L L I S | C O R E [1.0.1] (fully DPI-aware)
+                // Brand wordmark: A U R A L L I S | C O R E [1.1.0] (fully DPI-aware)
                 using (var brandGold = AurallisTheme.DisplayFont(15.0f, FontStyle.Bold))
                 using (var brandWhite = AurallisTheme.DisplayFont(15.0f, FontStyle.Regular))
                 using (var verFont = AurallisTheme.MonoFont(8.0f))
                 {
                     const string leftWord = "A U R A L L I S";
                     const string rightWord = "C O R E";
-                    const string verText = "1.0.1";
+                    const string verText = "1.1.0";
 
                     var sz1 = TextRenderer.MeasureText(g, leftWord, brandGold, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
                     var sz2 = TextRenderer.MeasureText(g, rightWord, brandWhite, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
@@ -313,7 +352,21 @@ namespace AurallisCore.Desktop
             header.Controls.Add(statusPill);
             mainLayout.Controls.Add(header, 0, 0);
 
-            // 2. Hero Front-Panel OLED Twin Row (Left: Signal Path / Right: Real-Time Spectrum Analyzer)
+            // 2. View Host (switches full screen between HOME and PEQ / DSP)
+            viewHost = new Panel { Dock = DockStyle.Fill, BackColor = AurallisTheme.BgChassis, Margin = Padding.Empty };
+
+            homeView = new TableLayoutPanel {
+                ColumnCount = 1,
+                RowCount = 2,
+                Dock = DockStyle.Fill,
+                BackColor = AurallisTheme.BgChassis,
+                Margin = Padding.Empty
+            };
+            homeView.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            homeView.RowStyles.Add(new RowStyle(SizeType.Absolute, 212f));  // Front-panel OLED Status + Spectrum Analyzer
+            homeView.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));   // Sound Shaping + Volume Dial
+
+            // Hero Front-Panel OLED Twin Row (Left: Signal Path / Right: Real-Time Spectrum Analyzer)
             var oledRow = new TableLayoutPanel {
                 ColumnCount = 2,
                 RowCount = 1,
@@ -333,7 +386,7 @@ namespace AurallisCore.Desktop
 
             oledRow.Controls.Add(statusDisplay, 0, 0);
             oledRow.Controls.Add(spectrumDisplay, 1, 0);
-            mainLayout.Controls.Add(oledRow, 0, 1);
+            homeView.Controls.Add(oledRow, 0, 0);
 
             // 3. Center Control Deck (Left: Sound Shaping / Right: Precision Volume Dial)
             var deck = new TableLayoutPanel {
@@ -387,14 +440,17 @@ namespace AurallisCore.Desktop
             var volPanel = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent };
             volumeDial.AccessibleName = "高精度デジタルボリューム（dB）";
 
-            volumeReadout.Font = AurallisTheme.MonoFont(17f, FontStyle.Bold);
+            volumeReadout.Font = AurallisTheme.MonoFont(16.5f, FontStyle.Bold);
             volumeReadout.ForeColor = AurallisTheme.GoldBright;
             volumeReadout.BackColor = Color.Transparent;
             volumeReadout.TextAlign = ContentAlignment.MiddleCenter;
-            volumeReadout.Height = 30;
+            volumeReadout.Height = 28;
             volumeReadout.Text = "-3.0 dB";
 
-            volumeHint.Font = AurallisTheme.UiFont(7.8f);
+            muteBtn.Font = AurallisTheme.UiBoldFont(8.8f);
+            muteBtn.Size = new Size(116, 28);
+
+            volumeHint.Font = AurallisTheme.UiFont(7.6f);
             volumeHint.ForeColor = AurallisTheme.TextMuted;
             volumeHint.BackColor = Color.Transparent;
             volumeHint.TextAlign = ContentAlignment.MiddleCenter;
@@ -403,91 +459,344 @@ namespace AurallisCore.Desktop
 
             volPanel.Controls.Add(volumeDial);
             volPanel.Controls.Add(volumeReadout);
+            volPanel.Controls.Add(muteBtn);
             volPanel.Controls.Add(volumeHint);
             Action layoutVolume = () => {
                 if (WindowState == FormWindowState.Minimized || volPanel.ClientSize.Width <= 0 || volPanel.ClientSize.Height <= 0) return;
                 int w = volPanel.ClientSize.Width;
                 int h = volPanel.ClientSize.Height;
-                int readH = Math.Max(32, volumeReadout.PreferredHeight + 6);
-                int hintH = Math.Max(18, volumeHint.PreferredHeight + 4);
-                int textBlockH = readH + hintH + 2;
-                int dialSide = Math.Max(108, Math.Min(w - 8, h - textBlockH - 4));
+                float sc = 1f;
+                using (var g = volPanel.CreateGraphics()) sc = AurallisTheme.DpiScale(g);
+                int readH = Math.Max(AurallisTheme.S(28f, sc), volumeReadout.PreferredHeight + AurallisTheme.S(4f, sc));
+                int btnW = Math.Min(w - AurallisTheme.S(16f, sc), AurallisTheme.S(120f, sc));
+                int btnH = AurallisTheme.S(27f, sc);
+                int hintH = Math.Max(AurallisTheme.S(17f, sc), volumeHint.PreferredHeight + AurallisTheme.S(2f, sc));
+                int gap1 = AurallisTheme.S(4f, sc);
+                int gap2 = AurallisTheme.S(5f, sc);
+                int textBlockH = readH + gap1 + btnH + gap2 + hintH;
+                int dialSide = Math.Max(AurallisTheme.S(96f, sc), Math.Min(w - AurallisTheme.S(8f, sc), h - textBlockH - AurallisTheme.S(2f, sc)));
                 volumeDial.Size = new Size(dialSide, dialSide);
                 int totalH = dialSide + textBlockH;
                 int topY = Math.Max(0, (h - totalH) / 2);
                 volumeDial.Location = new Point((w - dialSide) / 2, topY);
-                volumeReadout.SetBounds(0, topY + dialSide - 2, w, readH);
-                volumeHint.SetBounds(0, topY + dialSide - 2 + readH + 2, w, hintH);
+                int yRead = topY + dialSide - AurallisTheme.S(2f, sc);
+                volumeReadout.SetBounds(0, yRead, w, readH);
+                int yMute = yRead + readH + gap1;
+                muteBtn.SetBounds((w - btnW) / 2, yMute, btnW, btnH);
+                volumeHint.SetBounds(0, yMute + btnH + gap2, w, hintH);
             };
+            layoutVolumeAction = layoutVolume;
             volPanel.Resize += (s, e) => layoutVolume();
             volPanel.Layout += (s, e) => layoutVolume();
             volCard.Body.Controls.Add(volPanel);
             deck.Controls.Add(volCard, 1, 0);
 
-            mainLayout.Controls.Add(deck, 0, 2);
+            homeView.Controls.Add(deck, 0, 1);
 
-            // 4. Bottom Transport & Utility Bar
+            // Full-Screen PEQ / DSP Workspace (ADI-2 Remote Style)
+            peqDspView = new PeqDspPanel(dspSettings, () => OnDspSettingsChanged());
+            peqDspView.Visible = false;
+
+            // Integrated Settings & About View (replaces popup dialog)
+            settingsView = new SettingsPanel(
+                preferences,
+                directory,
+                () => devices,
+                () => apps,
+                () => active,
+                () => ScanDevices(),
+                langChanged => {
+                    if (langChanged)
+                    {
+                        L10n.SetLanguage(preferences.Language);
+                        ApplyLanguage();
+                    }
+                    else
+                    {
+                        populating = true;
+                        try { UpdateDependent(); }
+                        finally { populating = false; }
+                    }
+                    Changed();
+                },
+                zipPath => TriggerSelfUpdate(zipPath));
+            settingsView.Visible = false;
+
+            viewHost.Controls.Add(homeView);
+            viewHost.Controls.Add(peqDspView);
+            viewHost.Controls.Add(settingsView);
+            mainLayout.Controls.Add(viewHost, 0, 1);
+
+            // 3. Bottom Smartphone-Style Navigation Tab Bar & Transport Controls
             var footer = new Panel {
                 Dock = DockStyle.Fill,
                 BackColor = AurallisTheme.BgHeader,
-                Padding = new Padding(20, 12, 20, 12)
+                Padding = new Padding(18, 10, 18, 10)
             };
             footer.Paint += (s, e) => {
                 using (var sep = new Pen(AurallisTheme.BorderSubtle, 1f))
                     e.Graphics.DrawLine(sep, 0, 0, footer.Width, 0);
             };
 
-            registerBtn.Size = new Size(158, 38);
-            settingsBtn.Size = new Size(116, 38);
-            diagBtn.Size = new Size(156, 38);
-            stopBtn.Size = new Size(106, 38);
-            startBtn.Size = new Size(128, 38);
+            navSettingsBtn.Size = new Size(124, 42);
+            navPeqBtn.Size = new Size(134, 42);
+            navHomeBtn.Size = new Size(112, 42);
+            registerBtn.Size = new Size(146, 38);
+            diagBtn.Size = new Size(124, 38);
+            stopBtn.Size = new Size(94, 38);
+            startBtn.Size = new Size(116, 38);
 
+            footer.Controls.Add(navSettingsBtn);
+            footer.Controls.Add(navPeqBtn);
+            footer.Controls.Add(navHomeBtn);
             footer.Controls.Add(registerBtn);
-            footer.Controls.Add(settingsBtn);
             footer.Controls.Add(diagBtn);
             footer.Controls.Add(stopBtn);
             footer.Controls.Add(startBtn);
 
             Action layoutFooter = () => {
                 if (WindowState == FormWindowState.Minimized || footer.ClientSize.Width <= 0) return;
-                int btnH = startBtn.Height;
-                int y = Math.Max(4, (footer.ClientSize.Height - btnH) / 2);
-                int pad = Math.Max(16, footer.Padding.Left);
-                int gap = Math.Max(8, pad / 2);
+                float sc = 1f;
+                using (var g = footer.CreateGraphics()) sc = AurallisTheme.DpiScale(g);
+                int h = footer.ClientSize.Height;
+                int navH = Math.Min(h - AurallisTheme.S(12f, sc), AurallisTheme.S(42f, sc));
+                int navY = Math.Max(4, (h - navH) / 2);
+                int btnH = Math.Min(h - AurallisTheme.S(14f, sc), AurallisTheme.S(38f, sc));
+                int btnY = Math.Max(4, (h - btnH) / 2);
+                int pad = Math.Max(14, footer.Padding.Left);
+                int gap = AurallisTheme.S(8f, sc);
+
+                // Left: [Gear Settings] [Waveform PEQ/DSP] [Home HOME]
                 int lx = pad;
+                navSettingsBtn.SetBounds(lx, navY, navSettingsBtn.Width, navH);
+                lx += navSettingsBtn.Width + gap;
+                navPeqBtn.SetBounds(lx, navY, navPeqBtn.Width, navH);
+                lx += navPeqBtn.Width + gap;
+                navHomeBtn.SetBounds(lx, navY, navHomeBtn.Width, navH);
+
+                // Right: [Register?] [Diagnostics] [Stop] [Start]
+                int rx = footer.ClientSize.Width - pad;
+                startBtn.SetBounds(rx - startBtn.Width, btnY, startBtn.Width, btnH);
+                rx -= startBtn.Width + gap;
+                stopBtn.SetBounds(rx - stopBtn.Width, btnY, stopBtn.Width, btnH);
+                rx -= stopBtn.Width + gap;
+                diagBtn.SetBounds(rx - diagBtn.Width, btnY, diagBtn.Width, btnH);
+                rx -= diagBtn.Width + gap;
                 if (registerBtn.Visible)
                 {
-                    registerBtn.Location = new Point(lx, y);
-                    lx += registerBtn.Width + gap;
+                    registerBtn.SetBounds(rx - registerBtn.Width, btnY, registerBtn.Width, btnH);
                 }
-                settingsBtn.Location = new Point(lx, y);
-                lx += settingsBtn.Width + gap;
-                diagBtn.Location = new Point(lx, y);
-
-                int rx = footer.ClientSize.Width - pad;
-                startBtn.Location = new Point(rx - startBtn.Width, y);
-                rx -= startBtn.Width + gap;
-                stopBtn.Location = new Point(rx - stopBtn.Width, y);
             };
             layoutFooterAction = layoutFooter;
             footer.Resize += (s, e) => layoutFooter();
             registerBtn.VisibleChanged += (s, e) => layoutFooter();
-            mainLayout.Controls.Add(footer, 0, 3);
+            mainLayout.Controls.Add(footer, 0, 2);
 
-            // Preserve minimize -> restore stability
+            SwitchMainView(0);
+
+            // Preserve minimize -> restore stability & optional Minimize to System Tray
             Resize += (sender, e) => {
                 var previous = lastWindowState;
                 lastWindowState = WindowState;
+                if (WindowState == FormWindowState.Minimized && preferences.MinimizeToTray && !exitRequested && Visible)
+                {
+                    HideToTray(true);
+                    return;
+                }
                 if (previous == FormWindowState.Minimized && WindowState != FormWindowState.Minimized)
                 {
                     mainLayout.PerformLayout();
                     layoutVolume();
                     layoutFooter();
+                    if (settingsView != null && activeMainView == 2) settingsView.Relayout();
                     PerformLayout();
                     Invalidate(true);
                 }
             };
+        }
+
+        private void InitSystemTray()
+        {
+            trayMenu.Items.Add(trayShowItem);
+            trayMenu.Items.Add(new ToolStripSeparator());
+            trayMenu.Items.Add(trayStartStopItem);
+            trayMenu.Items.Add(trayMuteItem);
+            trayMenu.Items.Add(new ToolStripSeparator());
+            trayMenu.Items.Add(trayExitItem);
+
+            trayShowItem.Click += (s, e) => {
+                if (hiddenInTray || !Visible || WindowState == FormWindowState.Minimized) RestoreFromTray();
+                else HideToTray(false);
+            };
+            trayStartStopItem.Click += (s, e) => {
+                if (active) StopSession();
+                else StartSession();
+            };
+            trayMuteItem.Click += (s, e) => ToggleMute();
+            trayExitItem.Click += (s, e) => {
+                exitRequested = true;
+                Close();
+            };
+
+            trayIcon.Icon = AurallisTheme.CreateAppIcon();
+            trayIcon.Text = "Aurallis Core";
+            trayIcon.ContextMenuStrip = trayMenu;
+            trayIcon.Visible = true;
+            trayIcon.DoubleClick += (s, e) => RestoreFromTray();
+            trayIcon.MouseClick += (s, e) => {
+                if (e.Button == MouseButtons.Left && (hiddenInTray || !Visible || WindowState == FormWindowState.Minimized))
+                    RestoreFromTray();
+            };
+        }
+
+        private void HideToTray(bool showBalloon)
+        {
+            if (IsDisposed) return;
+            hiddenInTray = true;
+            ShowInTaskbar = false;
+            Hide();
+            UpdateTrayMenu();
+            if (showBalloon && !trayTipShown)
+            {
+                trayTipShown = true;
+                try
+                {
+                    trayIcon.ShowBalloonTip(2500, "Aurallis Core",
+                        L10n.T("タスクトレイに格納しました。アイコンをダブルクリックすると再表示できます。",
+                               "Minimized to system tray. Double-click the tray icon to restore."),
+                        ToolTipIcon.Info);
+                }
+                catch (Exception) { }
+            }
+        }
+
+        private void RestoreFromTray()
+        {
+            if (IsDisposed) return;
+            hiddenInTray = false;
+            ShowInTaskbar = true;
+            if (!Visible) Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+            BringToFront();
+            mainLayout.PerformLayout();
+            if (layoutVolumeAction != null) layoutVolumeAction();
+            if (layoutFooterAction != null) layoutFooterAction();
+            if (settingsView != null && activeMainView == 2) settingsView.Relayout();
+            PerformLayout();
+            Invalidate(true);
+            UpdateTrayMenu();
+        }
+
+        private void UpdateTrayMenu()
+        {
+            trayShowItem.Text = (hiddenInTray || !Visible || WindowState == FormWindowState.Minimized)
+                ? L10n.T("ウィンドウを表示", "Show Window")
+                : L10n.T("タスクトレイに格納", "Hide to System Tray");
+            trayStartStopItem.Text = active
+                ? L10n.T("停止", "Stop")
+                : L10n.T("開始", "Start");
+            trayStartStopItem.Enabled = active ? !stopping : (!busyAsio || preferences.Input != "asio");
+            trayMuteItem.Text = L10n.T("ミュート", "Mute");
+            trayMuteItem.Checked = muted;
+            trayMuteItem.Enabled = !stopping;
+            trayExitItem.Text = L10n.T("終了", "Exit");
+
+            string tip = "Aurallis Core — " + currentStatusLabel;
+            if (muted) tip += L10n.T(" (ミュート)", " (Muted)");
+            if (tip.Length > 63) tip = tip.Substring(0, 63);
+            try { trayIcon.Text = tip; }
+            catch (Exception) { }
+        }
+
+        private void ToggleMute()
+        {
+            if (stopping) return;
+            muted = !muted;
+            volumeDial.Muted = muted;
+            muteBtn.IsAlert = muted;
+            UpdateVolumeReadout();
+            UpdateMuteButtonText();
+            if (active && !stopping)
+            {
+                engine.SendCommand(muted ? "mute 1" : "mute 0");
+                log.Write("LIVE", "Mute -> " + (muted ? "ON" : "OFF"));
+            }
+            UpdateTrayMenu();
+        }
+
+        private void UpdateMuteButtonText()
+        {
+            muteBtn.Text = muted
+                ? L10n.T("ミュート中", "Muted")
+                : L10n.T("ミュート", "Mute");
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Suspend)
+            {
+                Post(() => {
+                    log.Write("POWER", "System suspending (active=" + active + ", autoReconnect=" + preferences.AutoReconnect + ")");
+                    wasActiveBeforeSleep = active && !stopping;
+                    if (active && !stopping && preferences.AutoReconnect)
+                    {
+                        engine.SendCommand("suspend");
+                    }
+                });
+            }
+            else if (e.Mode == PowerModes.Resume)
+            {
+                Post(() => {
+                    log.Write("POWER", "System resumed (active=" + active + ", wasActive=" + wasActiveBeforeSleep + ")");
+                    if (!preferences.AutoReconnect) return;
+                    Task.Delay(2500).ContinueWith(_ => Post(() => {
+                        if (IsDisposed || closePending) return;
+                        if (active && !stopping)
+                        {
+                            engine.SendCommand("resume");
+                            log.Write("POWER", "Sent resume reconnect command to engine");
+                        }
+                        else if (wasActiveBeforeSleep && !active)
+                        {
+                            wasActiveBeforeSleep = false;
+                            log.Write("POWER", "Restarting session after system resume");
+                            StartSession();
+                        }
+                    }));
+                });
+            }
+        }
+
+        internal void SwitchMainView(int index)
+        {
+            activeMainView = (index == 1 || index == 2) ? index : 0;
+            homeView.Visible = (activeMainView == 0);
+            peqDspView.Visible = (activeMainView == 1);
+            if (settingsView != null) settingsView.Visible = (activeMainView == 2);
+            navHomeBtn.Active = (activeMainView == 0);
+            navPeqBtn.Active = (activeMainView == 1);
+            navSettingsBtn.Active = (activeMainView == 2);
+            if (activeMainView == 1)
+            {
+                peqDspView.SyncFromSettings();
+                peqDspView.PerformLayout();
+            }
+            else if (activeMainView == 2 && settingsView != null)
+            {
+                settingsView.SyncFromPreferences();
+                settingsView.Relayout();
+            }
+            else
+            {
+                homeView.PerformLayout();
+                if (layoutVolumeAction != null) layoutVolumeAction();
+            }
+        }
+
+        internal void SwitchSettingsSubTab(int subTab)
+        {
+            if (settingsView != null) settingsView.SelectTab(subTab);
         }
 
         private static Choice Item(string value, string text) { return new Choice(value, text); }
@@ -510,19 +819,31 @@ namespace AurallisCore.Desktop
             nx.AccessibleName = nxLabel.Text;
             volumeDial.AccessibleName = L10n.T("高精度デジタルボリューム（dB）", "Precision Digital Volume (dB)");
             volumeHint.Text = L10n.T("ホイール / 上下ドラッグで 0.1 dB 調整", "Scroll or drag vertically (0.1 dB)");
+            UpdateMuteButtonText();
+            UpdateVolumeReadout();
+            UpdateTrayMenu();
 
-            registerBtn.Text = L10n.T("仮想ドライバを登録…", "Register Virtual Driver…");
-            settingsBtn.Text = L10n.T("詳細設定…", "Settings…");
-            diagBtn.Text = L10n.T("診断レポートを保存", "Save Diagnostic Report");
+            navSettingsBtn.Text = L10n.T("詳細設定", "Settings");
+            navPeqBtn.Text = "PEQ / DSP";
+            navHomeBtn.Text = "HOME";
+            registerBtn.Text = L10n.T("仮想ドライバ登録", "Register Driver");
+            diagBtn.Text = L10n.T("診断レポート", "Diagnostics");
             startBtn.Text = L10n.T("開始", "Start");
             stopBtn.Text = stopping ? L10n.T("強制終了…", "Force Stop…") : L10n.T("停止", "Stop");
 
             using (var g = CreateGraphics())
             {
                 float sc = AurallisTheme.DpiScale(g);
-                registerBtn.Width = AurallisTheme.S(L10n.IsJapanese ? 158f : 196f, sc);
-                diagBtn.Width = AurallisTheme.S(L10n.IsJapanese ? 156f : 186f, sc);
+                navSettingsBtn.Width = AurallisTheme.S(118f, sc);
+                navPeqBtn.Width = AurallisTheme.S(130f, sc);
+                navHomeBtn.Width = AurallisTheme.S(106f, sc);
+                registerBtn.Width = AurallisTheme.S(L10n.IsJapanese ? 132f : 138f, sc);
+                diagBtn.Width = AurallisTheme.S(116f, sc);
+                stopBtn.Width = AurallisTheme.S(90f, sc);
+                startBtn.Width = AurallisTheme.S(112f, sc);
             }
+            if (peqDspView != null) peqDspView.ApplyLanguage();
+            if (settingsView != null) settingsView.ApplyLanguage();
             if (layoutFooterAction != null) layoutFooterAction();
 
             populating = true;
@@ -582,7 +903,9 @@ namespace AurallisCore.Desktop
 
         private void UpdateVolumeReadout()
         {
-            volumeReadout.Text = volumeDial.ValueDb.ToString("0.0", CultureInfo.InvariantCulture) + " dB";
+            string dbStr = volumeDial.ValueDb.ToString("0.0", CultureInfo.InvariantCulture) + " dB";
+            volumeReadout.Text = muted ? ("MUTE (" + dbStr + ")") : dbStr;
+            volumeReadout.ForeColor = muted ? AurallisTheme.Amber : (stopping ? AurallisTheme.TextDisabled : AurallisTheme.GoldBright);
         }
 
         private void RefreshFilters()
@@ -663,18 +986,22 @@ namespace AurallisCore.Desktop
         private void UpdateEnabled()
         {
             bool edit = !active;
+            bool liveEdit = !stopping;
             mode.Enabled = edit;
             rate.Enabled = edit;
-            one.Enabled = edit;
-            nx.Enabled = edit;
-            modulator.Enabled = edit;
-            volumeDial.Enabled = edit;
-            volumeReadout.ForeColor = edit ? AurallisTheme.GoldBright : AurallisTheme.TextDisabled;
+            one.Enabled = liveEdit;
+            nx.Enabled = liveEdit;
+            modulator.Enabled = liveEdit;
+            volumeDial.Enabled = liveEdit;
+            muteBtn.Enabled = liveEdit;
+            UpdateVolumeReadout();
             startBtn.Enabled = edit && (!busyAsio || preferences.Input != "asio");
             stopBtn.Enabled = active && (!stopping || DateTime.UtcNow - requestedStop > TimeSpan.FromSeconds(7));
             stopBtn.Text = stopping ? L10n.T("強制終了…", "Force Stop…") : L10n.T("停止", "Stop");
             registerBtn.Visible = !registered && preferences.Input == "asio";
             registerBtn.Enabled = edit && !busyAsio;
+            if (settingsView != null) settingsView.UpdateEnabled();
+            UpdateTrayMenu();
         }
 
         private void Bind()
@@ -702,29 +1029,61 @@ namespace AurallisCore.Desktop
             one.SelectedIndexChanged += (s, e) => {
                 if (populating) return;
                 preferences.One = Selected(one);
+                if (active && !stopping && !String.IsNullOrWhiteSpace(preferences.One))
+                {
+                    engine.SendCommand("1x " + preferences.One);
+                    log.Write("LIVE", "1x Filter -> " + preferences.One);
+                }
                 Changed();
             };
             nx.SelectedIndexChanged += (s, e) => {
                 if (populating) return;
                 preferences.Nx = Selected(nx);
+                if (active && !stopping && !String.IsNullOrWhiteSpace(preferences.Nx))
+                {
+                    engine.SendCommand("nx " + preferences.Nx);
+                    log.Write("LIVE", "Nx Filter -> " + preferences.Nx);
+                }
                 Changed();
             };
             modulator.SelectedIndexChanged += (s, e) => {
                 if (populating) return;
-                if (preferences.IsPcm) preferences.PcmShaper = Selected(modulator);
-                else preferences.SelectedModulator = Selected(modulator);
+                if (preferences.IsPcm)
+                {
+                    preferences.PcmShaper = Selected(modulator);
+                    if (active && !stopping && !String.IsNullOrWhiteSpace(preferences.PcmShaper))
+                    {
+                        engine.SendCommand("shaper " + preferences.PcmShaper);
+                        log.Write("LIVE", "PCM Shaper -> " + preferences.PcmShaper);
+                    }
+                }
+                else
+                {
+                    preferences.SelectedModulator = Selected(modulator);
+                    if (active && !stopping && !String.IsNullOrWhiteSpace(preferences.SelectedModulator))
+                    {
+                        engine.SendCommand("mod " + preferences.SelectedModulator);
+                        log.Write("LIVE", "DSD Modulator -> " + preferences.SelectedModulator);
+                    }
+                }
                 Changed();
             };
             volumeDial.ValueChanged += (s, e) => {
                 if (populating) return;
                 preferences.VolumeDb = volumeDial.ValueDb;
                 UpdateVolumeReadout();
+                if (active && !stopping)
+                    engine.SendCommand("vol " + preferences.VolumeDb.ToString("0.0", CultureInfo.InvariantCulture));
                 Changed();
             };
+            volumeDial.MuteToggled += (s, e) => ToggleMute();
+            muteBtn.Click += (s, e) => ToggleMute();
 
             startBtn.Click += (s, e) => StartSession();
             stopBtn.Click += (s, e) => StopSession();
-            settingsBtn.Click += (s, e) => OpenSettingsDialog();
+            navSettingsBtn.Click += (s, e) => SwitchMainView(2);
+            navPeqBtn.Click += (s, e) => SwitchMainView(1);
+            navHomeBtn.Click += (s, e) => SwitchMainView(0);
             diagBtn.Click += async (s, e) => await ExportDiagnostics();
             registerBtn.Click += async (s, e) => await Register();
 
@@ -732,27 +1091,69 @@ namespace AurallisCore.Desktop
             engine.Done += code => Post(() => OnEngineExit(code));
 
             saveTimer.Tick += (s, e) => { saveTimer.Stop(); Save(); };
-            healthTimer.Tick += (s, e) => { RefreshEnvironment(); UpdateEnabled(); };
+            healthTimer.Tick += (s, e) => {
+                if (showWindowEvent != null && showWindowEvent.WaitOne(0))
+                    RestoreFromTray();
+                RefreshEnvironment();
+                UpdateEnabled();
+            };
             healthTimer.Start();
         }
 
-        private void OpenSettingsDialog()
+        private void OnDspSettingsChanged()
         {
-            using (var dlg = new SettingsDialog(
-                preferences,
-                () => devices,
-                () => apps,
-                () => active,
-                () => ScanDevices(),
-                () => {
-                    L10n.SetLanguage(preferences.Language);
-                    ApplyLanguage();
-                    Changed();
-                }))
+            try
             {
-                dlg.ShowDialog(this);
+                DspPresetStore.Write(dspSettings);
+                string cfgPath = DspPresetStore.WriteEngineConfig(dspSettings);
+                if (active && !stopping)
+                {
+                    engine.SendCommand("predsp " + cfgPath);
+                    log.Write("LIVE", "Pre-DSP updated: " + (String.IsNullOrEmpty(dspSettings.Summary()) ? "Bypass" : dspSettings.Summary()));
+                }
+            }
+            catch (Exception ex)
+            {
+                log.Write("DSP_ERR", ex.GetBaseException().Message);
             }
             UpdateDisplay();
+        }
+
+        private void TriggerSelfUpdate(string zipPath)
+        {
+            pendingUpdateZip = zipPath;
+            exitRequested = true;
+            log.Write("UPDATE", "Self-update staged: " + zipPath);
+            Close();
+        }
+
+        private async void CheckStartupUpdateAsync()
+        {
+            try
+            {
+                await Task.Delay(3000);
+                if (IsDisposed) return;
+                var info = await GitHubUpdater.CheckLatestAsync(SettingsPanel.VersionString);
+                if (IsDisposed || info == null) return;
+                if (settingsView != null) settingsView.SetCachedUpdate(info);
+                if (info.UpdateAvailable)
+                {
+                    log.Write("UPDATE", "New release available: v" + info.LatestVersion);
+                    try
+                    {
+                        trayIcon.ShowBalloonTip(4000, "Aurallis Core",
+                            L10n.T(
+                                "新しいバージョン v" + info.LatestVersion + " が公開されています。「詳細設定 → About」から自動アップデートできます。",
+                                "Aurallis Core v" + info.LatestVersion + " is available. Open Settings -> About to update automatically."),
+                            ToolTipIcon.Info);
+                    }
+                    catch (Exception) { }
+                }
+            }
+            catch (Exception)
+            {
+                // Offline or GitHub rate-limit: stay completely silent on startup check.
+            }
         }
 
         private void Changed()
@@ -853,9 +1254,13 @@ namespace AurallisCore.Desktop
                 : preferences.One;
 
             string hr = preferences.SafeHeadroom ? "SafeHeadroom ON" : "SafeHeadroom OFF";
-            statusDisplay.ProtectionInfo = !String.IsNullOrEmpty(livePeakInfo) ? livePeakInfo : hr;
+            string baseProt = !String.IsNullOrEmpty(livePeakInfo) ? livePeakInfo : hr;
+            string preSum = (active && !String.IsNullOrEmpty(livePreDspInfo)) ? livePreDspInfo : dspSettings.Summary();
+            statusDisplay.ProtectionInfo = String.IsNullOrEmpty(preSum) ? baseProt : (baseProt + " · " + preSum);
+            statusDisplay.LiveSpeedX = (active && currentStateKind == "playing") ? liveSpeedX : 0.0;
 
             statusDisplay.Invalidate();
+            UpdateTrayMenu();
         }
 
         private void SetStatus(string label, string explanation, string kind)
@@ -890,7 +1295,13 @@ namespace AurallisCore.Desktop
             finally
             {
                 scanActive = false;
-                if (!IsDisposed) { RefreshEnvironment(); UpdateEnabled(); UpdateDisplay(); }
+                if (!IsDisposed)
+                {
+                    if (settingsView != null) settingsView.SyncFromPreferences();
+                    RefreshEnvironment();
+                    UpdateEnabled();
+                    UpdateDisplay();
+                }
             }
         }
 
@@ -910,7 +1321,7 @@ namespace AurallisCore.Desktop
                 sb.AppendLine("Aurallis Core Diagnostic Report");
                 sb.AppendLine("========================================================================");
                 sb.AppendLine("Generated     : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss zzz"));
-                sb.AppendLine("App Version   : 1.0.1");
+                sb.AppendLine("App Version   : 1.1.0");
                 sb.AppendLine("OS            : " + Environment.OSVersion + " (64-bit OS=" + Environment.Is64BitOperatingSystem + ")");
                 sb.AppendLine("App Directory : " + directory);
                 sb.AppendLine("Config Path   : " + configPath);
@@ -926,7 +1337,7 @@ namespace AurallisCore.Desktop
                 sb.AppendLine("DSD Rate      : DSD" + preferences.Rate + " / Family=" + preferences.Family + " / Mod=" + preferences.SelectedModulator);
                 sb.AppendLine("PCM Settings  : MaxRate=" + preferences.PcmMaxRate + " / IntMult=" + preferences.PcmIntegerMultiple + " / Bits=" + preferences.PcmBits + " / Shaper=" + preferences.PcmShaper);
                 sb.AppendLine("Filters       : 1x=" + preferences.One + " / Nx=" + preferences.Nx);
-                sb.AppendLine("DSP Options   : Volume=" + preferences.VolumeDb.ToString("0.0", CultureInfo.InvariantCulture) + " dB / Buffer=" + preferences.Buffer + " ms / GPU=" + preferences.Cuda + " (" + preferences.GpuDevice + ") / SafeHeadroom=" + preferences.SafeHeadroom);
+                sb.AppendLine("DSP Options   : Volume=" + preferences.VolumeDb.ToString("0.0", CultureInfo.InvariantCulture) + " dB (Muted=" + muted + ") / Buffer=" + preferences.Buffer + " ms / GPU=" + preferences.Cuda + " (" + preferences.GpuDevice + ") / SafeHeadroom=" + preferences.SafeHeadroom + " / AutoReconnect=" + preferences.AutoReconnect + " / Tray=" + preferences.MinimizeToTray + " / Startup=" + preferences.LaunchAtStartup + " / PreDSP=" + (String.IsNullOrEmpty(dspSettings.Summary()) ? "Bypass" : dspSettings.Summary()));
                 sb.AppendLine("Last Args     : " + engine.LastArguments);
                 sb.AppendLine("Last Error    : " + lastErrorLine);
                 sb.AppendLine();
@@ -1054,14 +1465,14 @@ namespace AurallisCore.Desktop
             if (preferences.Output == "native" && String.IsNullOrWhiteSpace(preferences.Driver))
             {
                 SetStatus(L10n.T("開始できません", "Cannot Start"),
-                    L10n.T("「詳細設定…」から ASIOドライバ出力 を選択してください。", "Open Settings… and select an ASIO Driver Output."), "error");
+                    L10n.T("「詳細設定」から ASIOドライバ出力 を選択してください。", "Open Settings and select an ASIO Driver Output."), "error");
                 showIdle = false;
                 return;
             }
             if (preferences.Output != "native" && String.IsNullOrWhiteSpace(preferences.Endpoint))
             {
                 SetStatus(L10n.T("開始できません", "Cannot Start"),
-                    L10n.T("「詳細設定…」から出力先を選択してください。", "Open Settings… and select an output device."), "error");
+                    L10n.T("「詳細設定」から出力先を選択してください。", "Open Settings and select an output device."), "error");
                 showIdle = false;
                 return;
             }
@@ -1072,7 +1483,7 @@ namespace AurallisCore.Desktop
                 if (pid == 0)
                 {
                     SetStatus(L10n.T("開始できません", "Cannot Start"),
-                        L10n.T("取り込むアプリを起動し、「詳細設定…」→「機器を再検出」から選択してください。", "Launch the target app, then open Settings… -> Rescan Devices."), "error");
+                        L10n.T("取り込むアプリを起動し、「詳細設定」→「機器を再検出」から選択してください。", "Launch the target app, then open Settings -> Rescan Devices."), "error");
                     showIdle = false;
                     return;
                 }
@@ -1087,13 +1498,16 @@ namespace AurallisCore.Desktop
             liveBackend = "";
             liveFirInfo = "";
             livePeakInfo = "";
+            livePreDspInfo = dspSettings.Summary();
             lastErrorLine = "";
+            liveSpeedX = 0.0;
             SetStatus(L10n.T("準備中", "Starting"),
                 L10n.T("選択した設定で変換エンジンを起動しています…", "Starting real-time audio engine with current settings…"), "waiting");
             UpdateEnabled();
             try
             {
-                engine.Start(preferences, pid);
+                string predspPath = DspPresetStore.WriteEngineConfig(dspSettings);
+                engine.Start(preferences, pid, muted, predspPath);
                 log.Write("START", "Args: " + engine.LastArguments);
             }
             catch (Exception e)
@@ -1127,19 +1541,36 @@ namespace AurallisCore.Desktop
 
         private void CloseWindow(object sender, FormClosingEventArgs e)
         {
+            if (preferences.MinimizeToTray && !exitRequested && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                HideToTray(true);
+                return;
+            }
             if (active)
             {
                 e.Cancel = true;
+                exitRequested = true;
                 closePending = true;
                 if (!stopping) StopSession();
                 return;
             }
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             saveTimer.Stop();
             healthTimer.Stop();
             Save();
+            try { DspPresetStore.Write(dspSettings); } catch { }
+            trayIcon.Visible = false;
+            trayIcon.Dispose();
+            trayMenu.Dispose();
             engine.Dispose();
             saveTimer.Dispose();
             healthTimer.Dispose();
+            if (!String.IsNullOrEmpty(pendingUpdateZip))
+            {
+                try { GitHubUpdater.LaunchSelfUpdateScript(pendingUpdateZip, directory, Process.GetCurrentProcess().Id); }
+                catch (Exception ex) { log.Write("UPDATE_ERR", ex.ToString()); }
+            }
         }
 
         private void ParseTelemetryLine(string line)
@@ -1173,7 +1604,7 @@ namespace AurallisCore.Desktop
             }
             if (line.StartsWith("FIR ", StringComparison.Ordinal))
             {
-                liveFirInfo = line.Replace(" | look-ahead ", " · ");
+                liveFirInfo = line.Substring(4).Replace(" | look-ahead ", " · ");
                 UpdateDisplay();
                 return;
             }
@@ -1226,6 +1657,26 @@ namespace AurallisCore.Desktop
                 if (active && !stopping) ParseSpectrumLine(line);
                 return;
             }
+            if (!String.IsNullOrWhiteSpace(line) && line.StartsWith("@predsp\t", StringComparison.Ordinal))
+            {
+                livePreDspInfo = line.Substring(8).Trim();
+                UpdateDisplay();
+                return;
+            }
+            if (!String.IsNullOrWhiteSpace(line) && line.StartsWith("@speed\t", StringComparison.Ordinal))
+            {
+                double spd;
+                if (active && !stopping && Double.TryParse(line.Substring(7).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out spd) && spd > 0.0)
+                {
+                    liveSpeedX = spd;
+                    if (currentStateKind == "playing")
+                    {
+                        statusDisplay.LiveSpeedX = liveSpeedX;
+                        statusDisplay.Invalidate();
+                    }
+                }
+                return;
+            }
             if (!String.IsNullOrWhiteSpace(line)) log.Write("OUT", line.TrimEnd());
             if (!active) return;
             if (line.StartsWith("@bridge\t", StringComparison.Ordinal))
@@ -1237,6 +1688,7 @@ namespace AurallisCore.Desktop
                         liveInputText = "";
                         liveOutputHeadline = "";
                         liveOutputSubline = "";
+                        liveSpeedX = 0.0;
                         spectrumDisplay.Reset();
                         SetStatus(L10n.T("入力待機", "Standby"), preferences.Input == "asio"
                             ? L10n.T("プレーヤーの出力先で「Aurallis Core」を選び、再生してください。", "Select \"Aurallis Core\" ASIO output in your music player and start playback.")
@@ -1249,6 +1701,16 @@ namespace AurallisCore.Desktop
                     case "playing":
                         SetStatus(L10n.T("出力中", "Playing"),
                             L10n.T("リアルタイム高精細変換が稼働しています。", "Real-time high-precision audio processing is active."), "playing");
+                        break;
+                    case "reconnecting":
+                        liveInputText = "";
+                        liveOutputHeadline = "";
+                        liveOutputSubline = "";
+                        liveSpeedX = 0.0;
+                        spectrumDisplay.Reset();
+                        SetStatus(L10n.T("再接続待機", "Reconnecting"),
+                            L10n.T("DAC の電源オンまたは USB 再接続を待機しています…（復帰すると自動で再開します）",
+                                   "Waiting for DAC power-on or USB reconnection… (will resume automatically)"), "reconnecting");
                         break;
                 }
                 return;
@@ -1329,6 +1791,7 @@ namespace AurallisCore.Desktop
             liveOutputSubline = "";
             liveBackend = "";
             liveFirInfo = "";
+            liveSpeedX = 0.0;
             spectrumDisplay.Reset();
             if (closePending) { Close(); return; }
             showIdle = code == 0;

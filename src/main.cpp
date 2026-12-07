@@ -1,5 +1,6 @@
 #include "audio.hpp"
 #include "cuda_fir.hpp"
+#include "pre_dsp.hpp"
 #include "profiles.hpp"
 #include "realtime_qos.hpp"
 #include "spectrum.hpp"
@@ -9,12 +10,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -77,9 +80,6 @@ std::filesystem::path executable_directory() {
     return std::filesystem::path(name).parent_path();
 }
 
-Filter filter(const std::wstring& name) {
-    return filter_from(std::string(name.begin(),name.end()));
-}
 void print_profiles(bool include_experimental=false) {
     for (const auto& f:filter_presets)
         std::cout<<"FILTER\t"<<f.name<<"\t"<<f.settings.fft_taps<<'\n';
@@ -126,15 +126,17 @@ unsigned integer(const std::wstring& s,unsigned min,unsigned max) {
 
 struct Settings {
     std::wstring dac=L"generic",mode=L"dsd",input=L"asio",output=L"native",family=L"44";
-    std::wstring asio,playback,capture=L"default",stop_name,gpu_device;
+    std::wstring asio,playback,capture=L"default",stop_name,gpu_device,predsp_file;
     unsigned ratio=0,latency_ms=750,pid=0,bench_rate=44100,bench_seconds=3,bench_block=2048;
     unsigned pcm_max_rate=768000,pcm_bits=32;
     bool pcm_integer_multiple=true;
     PcmShaper pcm_shaper=PcmShaper::shaper15;
     std::string pcm_shaper_name="shaper-15";
     Filter one=reference_fir(ReferenceDesign::apod),nx=reference_fir(ReferenceDesign::hires,Phase::intermediate);
+    std::string one_name="aura-apod-minimax-Linear",nx_name="aura-hires-clean-Inter",modulator_name="sdm7-balanced";
     NoiseShaper noise;
     double volume_db=-3.;
+    bool muted=false,live_control=false,auto_reconnect=false;
     bool noise_selected=false,safe_headroom=true,audit=false;
     bool parallel_modulation=true,cuda_test=false,prefer_pcores=true;
     unsigned modulator_limit=512;
@@ -191,6 +193,10 @@ Settings arguments(int argc,wchar_t** argv) {
         else if (key==L"--test-cuda-fdl" || key==L"--test-gpu-fdl") s.cuda_test=true;
         else if (key==L"--audit" || key==L"--dsp-test-full") s.audit=true;
         else if (key==L"--headroom-off") s.safe_headroom=false;
+        else if (key==L"--muted") s.muted=true;
+        else if (key==L"--live-control") s.live_control=true;
+        else if (key==L"--auto-reconnect") s.auto_reconnect=true;
+        else if (key==L"--predsp-file") s.predsp_file=value();
         else if (key==L"--serial-modulation") s.parallel_modulation=false;
         else if (key==L"--no-pcore-pin") s.prefer_pcores=false;
         else if (key==L"--cuda" || key==L"--gpu") s.gpu=true;
@@ -219,11 +225,20 @@ Settings arguments(int argc,wchar_t** argv) {
         else if (key==L"--output-device") s.playback=value();
         else if (key==L"--asio-driver") { s.asio=value(); s.asio_specified=true; }
         else if (key==L"--stop-event") s.stop_name=value();
-        else if (key==L"--1x") s.one=filter(value());
-        else if (key==L"--nx") s.nx=filter(value());
+        else if (key==L"--1x") {
+            const auto id=value();
+            s.one_name=std::string(id.begin(),id.end());
+            s.one=filter_from(s.one_name);
+        }
+        else if (key==L"--nx") {
+            const auto id=value();
+            s.nx_name=std::string(id.begin(),id.end());
+            s.nx=filter_from(s.nx_name);
+        }
         else if (key==L"--modulator") {
             const auto id=value();
-            const auto& preset=modulator_preset(std::string(id.begin(),id.end()));
+            s.modulator_name=std::string(id.begin(),id.end());
+            const auto& preset=modulator_preset(s.modulator_name);
             s.noise=preset.settings;
             s.modulator_limit=preset.playback_limit[trellis_avx512_available()];
             s.noise_selected=true;
@@ -270,7 +285,10 @@ Settings arguments(int argc,wchar_t** argv) {
             throw std::runtime_error("Use --rate 64, 128, 256 or 512");
         if (s.ratio>256 && s.output==L"dop" && !s.bench)
             throw std::runtime_error("This output combination does not support DSD512");
-        if (!s.noise_selected) s.noise=modulator_from(s.ratio>=512?"sdm7-balanced-512":"sdm7-balanced");
+        if (!s.noise_selected) {
+            s.modulator_name=s.ratio>=512?"sdm7-balanced-512":"sdm7-balanced";
+            s.noise=modulator_from(s.modulator_name);
+        }
         if (s.noise.high_rate && s.ratio<512)
             throw std::runtime_error("512x modulator requires a DSD512 output.");
         if (s.noise.beam && !s.bench && !s.help && !s.profiles && s.ratio>s.modulator_limit) {
@@ -288,7 +306,7 @@ Settings arguments(int argc,wchar_t** argv) {
 }
 
 void usage() {
-    std::cout<<R"help(Aurallis Core 1.0.1 (Windows x64)
+    std::cout<<R"help(Aurallis Core 1.1.0 (Windows x64)
   --list                    List ASIO drivers, WASAPI endpoints and FP64 GPUs
   --profiles                List filter, modulator and PCM shaper IDs
   --probe                   Check selected ASIO DSD/PCM rate without streaming
@@ -313,6 +331,10 @@ void usage() {
   --nx aura-hires-clean-Inter    Filter for 88.2 kHz+ input
   --modulator               Default sdm7-balanced, or sdm7-balanced-512 at DSD512
   --volume-db -3.0          Digital attenuation, -30.0 to 0.0 dB
+  --muted                   Start muted (0.0 digital gain)
+  --live-control            Accept live volume/mute/filter/modulator/predsp commands on stdin
+  --auto-reconnect          Automatically wait and reconnect when DAC disconnects or resets
+  --predsp-file "path"      Load 64-bit Pre-DSP config (PEQ, WAV convolution, crossfeed, balance)
   --headroom-off            Disable the stereo-linked true-peak protection
   --serial-modulation       Measure without overlapping interpolation and modulation
   --no-pcore-pin            Do not restrict DSP threads to P-cores on hybrid CPUs
@@ -395,7 +417,7 @@ void benchmark(const Settings& s) {
             <<((options.filter.fft_taps || options.filter.reference!=ReferenceDesign::none)?" (time-domain prototype)":" per phase")
             <<", FIR look-ahead "<<engine.fir_delay_seconds()<<" s"
             <<" | "<<(engine.parallel_modulation()?"pipelined":"serial")<<" modulation"
-            <<(options.noise.beam?(trellis_avx512_available()?" (AVX-512 Aurallis7)":" (AVX2 Aurallis7)"):"")
+            <<(options.noise.beam?(options.noise.avx2_hybrid?" (AVX2 Hybrid Aurallis7)":(trellis_avx512_available()?" (AVX-512 Aurallis7)":" (AVX2 Aurallis7)")):"")
             <<"\nPreparation "<<std::chrono::duration<double>(prepared-started).count()
             <<" s, conversion "<<elapsed<<" s, "<<s.bench_seconds/elapsed<<"x real time"
             <<"\nBytes/channel "<<produced<<"/"<<expected<<" | ";
@@ -405,26 +427,207 @@ void benchmark(const Settings& s) {
     if (produced!=expected || engine.resets()) throw std::runtime_error("Benchmark stream integrity check failed");
 }
 
+struct LiveControlState {
+    std::mutex lock;
+    uint64_t vol_gen=0;
+    double volume_db=-3.;
+    bool muted=false;
+    uint64_t dsp_gen=0;
+    Filter one{},nx{};
+    std::string one_name,nx_name,mod_name,pcm_shaper_name;
+    NoiseShaper noise{};
+    PcmShaper pcm_shaper=PcmShaper::shaper15;
+    bool one_dirty=false,nx_dirty=false,mod_dirty=false,shaper_dirty=false;
+    uint64_t power_gen=0;
+    bool suspended=false;
+    uint64_t predsp_gen=0;
+    PreDspConfig predsp{};
+
+    explicit LiveControlState(const Settings& s)
+        : volume_db(s.volume_db),muted(s.muted),one(s.one),nx(s.nx),
+          one_name(s.one_name),nx_name(s.nx_name),mod_name(s.modulator_name),
+          pcm_shaper_name(s.pcm_shaper_name),noise(s.noise),pcm_shaper(s.pcm_shaper) {
+        if (!s.predsp_file.empty()) predsp=PreDspConfig::load_file(s.predsp_file);
+    }
+};
+
+bool is_transient_dac_error(const std::string& raw) {
+    std::string lower=raw;
+    for (auto& c:lower) c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    // Configuration / capability errors must still report immediately to the user.
+    const auto has=[&](std::string_view sub){ return lower.find(sub)!=std::string::npos; };
+    if (has("at requested dsd rate") || has("at requested pcm rate") ||
+        has("different dsd rate") || has("different pcm rate") ||
+        has("set native dsd mode") || has("unsupported asio") ||
+        has("dop carrier") || has("driver not found") ||
+        has("select a hardware asio") || has("use separate loopback"))
+        return false;
+    return has("asio init failed") || has("no device") || has("no stereo output") ||
+           has("output stopped") || has("requested reset") ||
+           has("dac stopped consuming") || has("wasapi endpoint not found") ||
+           has("0x88890004") || has("0x8889000f") || has("0x80070490") || has("0x88890017") ||
+           has("load hardware asio") || has("start native") || has("create asio") ||
+           has("get asio");
+}
+
+class LiveStdinReader {
+public:
+    explicit LiveStdinReader(bool enabled) : enabled_(enabled) {
+        if (!enabled_) return;
+        handle_=GetStdHandle(STD_INPUT_HANDLE);
+        if (!handle_ || handle_==INVALID_HANDLE_VALUE) enabled_=false;
+    }
+
+    template<class Handler> void poll(Handler&& on_line) {
+        if (!enabled_) return;
+        DWORD avail=0;
+        if (!PeekNamedPipe(handle_,nullptr,0,nullptr,&avail,nullptr)) {
+            const auto err=GetLastError();
+            if (err==ERROR_BROKEN_PIPE || err==ERROR_INVALID_HANDLE) enabled_=false;
+            return;
+        }
+        while (avail>0) {
+            char chunk[512];
+            DWORD got=0;
+            const DWORD want=std::min<DWORD>(static_cast<DWORD>(sizeof(chunk)),avail);
+            if (!ReadFile(handle_,chunk,want,&got,nullptr) || got==0) {
+                enabled_=false;
+                break;
+            }
+            buffer_.append(chunk,got);
+            avail-=got;
+        }
+        for (;;) {
+            const auto nl=buffer_.find('\n');
+            if (nl==std::string::npos) break;
+            std::string line=buffer_.substr(0,nl);
+            buffer_.erase(0,nl+1);
+            if (!line.empty() && line.back()=='\r') line.pop_back();
+            if (!line.empty()) on_line(line);
+        }
+    }
+private:
+    bool enabled_=false;
+    HANDLE handle_=nullptr;
+    std::string buffer_;
+};
+
 class Playback {
 public:
-    explicit Playback(const Settings& settings,const std::atomic<bool>& stop):s_(settings),stop_(stop) {}
+    explicit Playback(const Settings& settings,const std::atomic<bool>& stop,LiveControlState& live)
+        : s_(settings),stop_(stop),live_(live),live_muted_(settings.muted) {
+        std::lock_guard guard(live_.lock);
+        predsp_cfg_=live_.predsp;
+    }
     bool running() const { return !stopping() && !stop_.load(); }
     bool has_converter() const { return converter_!=nullptr; }
+    bool is_reconnecting() const { return reconnecting_; }
+    bool is_suspended() const { return suspended_; }
     unsigned pcm_rate() const { return pcm_; }
     size_t queued() const { return pcm_queue_?pcm_queue_->available():queue_?queue_->available():0; }
+    size_t free_space() const { return pcm_queue_?pcm_queue_->free():queue_?queue_->free():0; }
     size_t target() const { return target_; }
     bool clock_running() const { return output_started_; }
-    bool needs_pcm() const { return (!queue_ && !pcm_queue_) || queued()<target_; }
+    bool needs_pcm() const {
+        if (suspended_ || reconnecting_) return true;
+        return (!queue_ && !pcm_queue_) || queued()<target_;
+    }
+
+    void apply_live_updates(double trim) {
+        bool do_suspend=false,do_resume=false,vol_changed=false,dsp_changed=false,predsp_changed=false;
+        double new_vol=s_.volume_db;
+        bool new_muted=live_muted_;
+        Filter new_one=s_.one,new_nx=s_.nx;
+        std::string new_one_name=s_.one_name,new_nx_name=s_.nx_name;
+        NoiseShaper new_noise=s_.noise;
+        std::string new_mod_name=s_.modulator_name;
+        PcmShaper new_shaper=s_.pcm_shaper;
+        std::string new_shaper_name=s_.pcm_shaper_name;
+        bool one_d=false,nx_d=false,mod_d=false,shaper_d=false;
+        PreDspConfig new_predsp{};
+        {
+            std::lock_guard guard(live_.lock);
+            if (live_.power_gen!=applied_power_gen_) {
+                applied_power_gen_=live_.power_gen;
+                if (live_.suspended && !suspended_) do_suspend=true;
+                else if (!live_.suspended && suspended_) do_resume=true;
+            }
+            if (live_.vol_gen!=applied_vol_gen_) {
+                applied_vol_gen_=live_.vol_gen;
+                new_vol=live_.volume_db;
+                new_muted=live_.muted;
+                vol_changed=true;
+            }
+            if (live_.dsp_gen!=applied_dsp_gen_) {
+                applied_dsp_gen_=live_.dsp_gen;
+                one_d=live_.one_dirty;
+                nx_d=live_.nx_dirty;
+                mod_d=live_.mod_dirty;
+                shaper_d=live_.shaper_dirty;
+                new_one=live_.one; new_one_name=live_.one_name;
+                new_nx=live_.nx; new_nx_name=live_.nx_name;
+                new_noise=live_.noise; new_mod_name=live_.mod_name;
+                new_shaper=live_.pcm_shaper; new_shaper_name=live_.pcm_shaper_name;
+                live_.one_dirty=live_.nx_dirty=live_.mod_dirty=live_.shaper_dirty=false;
+                dsp_changed=one_d || nx_d || mod_d || shaper_d;
+            }
+            if (live_.predsp_gen!=applied_predsp_gen_) {
+                applied_predsp_gen_=live_.predsp_gen;
+                new_predsp=live_.predsp;
+                predsp_changed=true;
+            }
+        }
+        if (do_suspend) enter_suspend();
+        if (do_resume) exit_suspend();
+        if (vol_changed) {
+            s_.volume_db=new_vol;
+            live_muted_=new_muted;
+            if (converter_) converter_->set_volume(s_.volume_db,live_muted_);
+        }
+        if (predsp_changed) {
+            predsp_cfg_=new_predsp;
+            if (pcm_) {
+                predsp_.configure(predsp_cfg_,pcm_,true);
+                const auto sum=predsp_.summary();
+                std::cout<<"@predsp\t"<<sum<<"\n";
+                if (!sum.empty()) std::cout<<"Pre-DSP live updated: "<<sum<<"\n";
+                else std::cout<<"Pre-DSP live updated: Bypass\n";
+            }
+        }
+        if (dsp_changed) {
+            if (one_d) { s_.one=new_one; s_.one_name=new_one_name; }
+            if (nx_d) { s_.nx=new_nx; s_.nx_name=new_nx_name; }
+            if (mod_d) { s_.noise=new_noise; s_.modulator_name=new_mod_name; }
+            if (shaper_d) { s_.pcm_shaper=new_shaper; s_.pcm_shaper_name=new_shaper_name; }
+            const bool active_filter_changed=converter_ && ((pcm_<=48000 && one_d) || (pcm_>48000 && nx_d));
+            const bool active_mod_changed=converter_ && ((s_.mode==L"dsd" && mod_d) || (s_.mode==L"pcm" && shaper_d));
+            if ((active_filter_changed || active_mod_changed) && !suspended_ && !reconnecting_) {
+                hot_swap_converter(trim);
+            }
+        }
+    }
 
     void feed(unsigned rate,std::span<const Frame> frames,double trim) {
         if (frames.empty() || !running()) return;
+        if (suspended_) return;
+        if (reconnecting_) {
+            if (Clock::now()<next_retry_) return;
+            next_retry_=Clock::now()+2s;
+            if (!start_format(rate)) return;
+            reconnecting_=false;
+            std::cout<<"DAC reconnected and resumed streaming.\n";
+        }
         if (!converter_ || pcm_!=rate) {
             finish();
             if (!running() || !start_format(rate)) return;
         }
-        last_frame_=frames.back();
-        if (s_.mode==L"pcm") put_pcm(converter_->process_pcm(frames,trim));
-        else put(converter_->process(frames,trim));
+        const auto t0=Clock::now();
+        const auto processed=predsp_.process(frames);
+        last_frame_=processed.back();
+        if (s_.mode==L"pcm") put_pcm(converter_->process_pcm(processed,trim));
+        else put(converter_->process(processed,trim));
+        const auto t1=Clock::now();
+        report_speed(frames.size(),std::chrono::duration<double>(t1-t0).count(),t1);
         report_backend_change();
         start_when_ready();
     }
@@ -504,19 +707,40 @@ public:
         std::cout<<"\n";
         converter_.reset();
         last_frame_={};
+        reset_speed_meter();
         if (queued()) start_when_ready(true);
     }
 
     void check() {
+        if (suspended_) return;
+        if (reconnecting_) {
+            if (Clock::now()>=next_retry_) {
+                next_retry_=Clock::now()+2s;
+                const bool avail=(s_.output==L"native")
+                    ?native_available(s_.asio)
+                    :wasapi_available(s_.playback);
+                if (avail) {
+                    reconnecting_=false;
+                    std::cout<<"DAC reconnected and ready.\n";
+                    state("waiting");
+                }
+            }
+            return;
+        }
         if (output_ && output_->failed()) {
             if (!converter_ && !queued()) {
                 std::cout<<"Output requested reset while idle; releasing hardware output for next stream.\n";
-                output_.reset();
-                queue_.reset();
-                pcm_queue_.reset();
-                output_started_=false;
-                out_rate_=0;
-                base_=0;
+                release_output();
+                if (s_.auto_reconnect) {
+                    const bool avail=(s_.output==L"native")
+                        ?native_available(s_.asio)
+                        :wasapi_available(s_.playback);
+                    if (!avail) enter_reconnect("DAC disconnected while idle");
+                }
+                return;
+            }
+            if (s_.auto_reconnect) {
+                enter_reconnect("Output stopped or requested reset");
                 return;
             }
             throw std::runtime_error("Output stopped or requested reset. Check the DAC and restart Aurallis Core.");
@@ -525,7 +749,13 @@ public:
         const auto consumed=pcm_queue_?pcm_queue_->consumed():queue_->consumed();
         const auto now=Clock::now();
         if (consumed!=last_consumed_ || !queued()) last_progress_=now;
-        else if (now-last_progress_>2s) throw std::runtime_error("DAC stopped consuming audio");
+        else if (now-last_progress_>2s) {
+            if (s_.auto_reconnect) {
+                enter_reconnect("DAC stopped consuming audio");
+                return;
+            }
+            throw std::runtime_error("DAC stopped consuming audio");
+        }
         last_consumed_=consumed;
     }
     void summary() const {
@@ -537,8 +767,9 @@ public:
                               <<" (includes idle periods)\n";
     }
 private:
-    const Settings& s_;
+    Settings s_;
     const std::atomic<bool>& stop_;
+    LiveControlState& live_;
     std::unique_ptr<DsdQueue> queue_;
     std::unique_ptr<PcmQueue> pcm_queue_;
     std::unique_ptr<AudioOut> output_;
@@ -547,10 +778,149 @@ private:
     size_t target_=0;
     uint64_t format_bytes_=0;
     uint64_t last_consumed_=0;
+    uint64_t applied_vol_gen_=0,applied_dsp_gen_=0,applied_power_gen_=0,applied_predsp_gen_=0;
+    PreDspConfig predsp_cfg_{};
+    PreDspProcessor predsp_{};
     Clock::time_point last_progress_=Clock::now();
+    Clock::time_point next_retry_=Clock::now();
+    Clock::time_point last_speed_emit_=Clock::now();
+    double speed_audio_sec_=0.,speed_proc_sec_=0.,speed_ema_=0.;
     bool output_started_=false;
+    bool live_muted_=false;
+    bool reconnecting_=false;
+    bool suspended_=false;
     Frame last_frame_{};
     std::string backend_;
+
+    void reset_speed_meter() {
+        speed_audio_sec_=0.;
+        speed_proc_sec_=0.;
+        speed_ema_=0.;
+        last_speed_emit_=Clock::now();
+    }
+
+    void report_speed(size_t frame_count,double proc_sec,Clock::time_point now) {
+        if (!pcm_ || !frame_count || proc_sec<=1e-7) return;
+        speed_audio_sec_+=double(frame_count)/double(pcm_);
+        speed_proc_sec_+=proc_sec;
+        if (now-last_speed_emit_>=400ms && speed_proc_sec_>1e-6) {
+            const double inst=std::clamp(speed_audio_sec_/speed_proc_sec_,0.01,999.9);
+            speed_ema_=speed_ema_>0.?(0.4*inst+0.6*speed_ema_):inst;
+            char buf[32];
+            std::snprintf(buf,sizeof(buf),"%.2f",speed_ema_);
+            std::cout<<"@speed\t"<<buf<<"\n";
+            speed_audio_sec_=0.;
+            speed_proc_sec_=0.;
+            last_speed_emit_=now;
+        }
+    }
+
+    void release_output() {
+        converter_.reset();
+        output_.reset();
+        queue_.reset();
+        pcm_queue_.reset();
+        output_started_=false;
+        out_rate_=0;
+        base_=0;
+        pcm_=0;
+        last_frame_={};
+        reset_speed_meter();
+    }
+
+    void enter_reconnect(const std::string& reason) {
+        release_output();
+        if (!reconnecting_) {
+            std::cout<<"DAC unavailable ("<<reason<<"); waiting for automatic reconnection...\n";
+            reconnecting_=true;
+            state("reconnecting");
+        }
+        next_retry_=Clock::now()+2s;
+    }
+
+    void enter_suspend() {
+        release_output();
+        suspended_=true;
+        reconnecting_=false;
+        std::cout<<"System suspending; released hardware DAC output.\n";
+        state("reconnecting");
+    }
+
+    void exit_suspend() {
+        suspended_=false;
+        reconnecting_=true;
+        next_retry_=Clock::now()+1s;
+        std::cout<<"System resumed; reconnecting to DAC...\n";
+        state("reconnecting");
+    }
+
+    void wait_queue_space(size_t need) {
+        for (int tries=0;tries<250 && running() && free_space()<need;++tries) {
+            dispatch_messages();
+            if (output_ && output_->failed()) break;
+            std::this_thread::sleep_for(2ms);
+        }
+    }
+
+    void hot_swap_converter(double trim) {
+        if (!converter_ || !pcm_) return;
+        const auto next_opts=s_.dsp(pcm_);
+        std::unique_ptr<Converter> next;
+        try {
+            next=std::make_unique<Converter>(next_opts);
+        } catch (const std::exception& ex) {
+            std::cout<<"Hot-swap skipped: "<<ex.what()<<"\n";
+            return;
+        }
+        if (live_muted_) next->set_volume(s_.volume_db,true);
+        else next->begin_fade_in(0.015);
+
+        // Smoothly fade out the outgoing converter over ~12 ms without blocking on long FIR tails.
+        if (!live_muted_ && output_ && !output_->failed()) {
+            converter_->begin_fade_out(0.012);
+            const size_t ramp_n=std::clamp<size_t>(pcm_/55,256,3072);
+            std::vector<Frame> ramp(ramp_n,last_frame_);
+            const size_t est_out=(s_.mode==L"pcm")
+                ?(ramp_n*out_rate_/pcm_+512)
+                :(ramp_n*out_rate_/(8*pcm_)+512);
+            wait_queue_space(est_out);
+            if (running() && free_space()>=est_out) {
+                if (s_.mode==L"pcm") put_pcm(converter_->process_pcm(ramp,trim));
+                else {
+                    put(converter_->process(ramp,trim));
+                    if (converter_->parallel_modulation()) {
+                        std::array<Frame,128> flush{};
+                        const size_t est_f=flush.size()*out_rate_/(8*pcm_)+256;
+                        wait_queue_space(est_f);
+                        if (running() && free_space()>=est_f)
+                            put(converter_->process(flush,trim));
+                    }
+                }
+            }
+        }
+        converter_=std::move(next);
+        backend_=fir_backend(*converter_);
+        reset_speed_meter();
+        emit_route_telemetry(next_opts);
+        std::cout<<"Hot-swapped DSP converter seamlessly.\n";
+    }
+
+    void emit_route_telemetry(const DspOptions& settings) {
+        const bool is_pcm=s_.mode==L"pcm";
+        if (is_pcm) {
+            std::cout<<"PCM "<<pcm_<<" Hz -> PCM "<<out_rate_<<" Hz / "<<s_.pcm_bits
+                     <<"-bit ("<<s_.pcm_shaper_name<<") | "<<backend_<<"\n";
+        } else {
+            std::cout<<"PCM "<<pcm_<<" Hz -> DSD"<<s_.ratio<<" / "<<base_<<" Hz family | "
+                     <<backend_<<"\n";
+        }
+        const std::string& active_filter=pcm_<=48000?s_.one_name:s_.nx_name;
+        if (settings.filter.fft_taps || settings.filter.reference!=ReferenceDesign::none)
+            std::cout<<"FIR "<<active_filter<<" ("<<converter_->fir_taps()<<" taps) | look-ahead "
+                     <<converter_->fir_delay_seconds()<<" s\n";
+        else
+            std::cout<<"FIR "<<active_filter<<" ("<<converter_->fir_taps()<<" taps/phase)\n";
+    }
 
     void report_backend_change() {
         const auto backend=fir_backend(*converter_);
@@ -581,6 +951,7 @@ private:
         }
     }
     bool start_format(unsigned rate) {
+        reset_speed_meter();
         const auto settings=s_.dsp(rate);
         auto next=std::make_unique<Converter>(settings);
         const bool is_pcm=s_.mode==L"pcm";
@@ -612,31 +983,41 @@ private:
                 target_=static_cast<size_t>(s_.latency_ms)*out_rate_/1000;
                 const auto tail_reserve=(s_.one.fft_taps || s_.nx.fft_taps)?size_t(out_rate_)*5:0;
                 pcm_queue_=std::make_unique<PcmQueue>(target_+out_rate_/2+tail_reserve);
-                output_=s_.output==L"native"
-                    ?open_native_pcm(s_.asio,out_rate_,*pcm_queue_)
-                    :open_wasapi_pcm(s_.playback,out_rate_,s_.pcm_bits,*pcm_queue_);
+                try {
+                    output_=s_.output==L"native"
+                        ?open_native_pcm(s_.asio,out_rate_,*pcm_queue_)
+                        :open_wasapi_pcm(s_.playback,out_rate_,s_.pcm_bits,*pcm_queue_);
+                } catch (const std::exception& ex) {
+                    if (s_.auto_reconnect && is_transient_dac_error(ex.what())) {
+                        enter_reconnect(ex.what());
+                        return false;
+                    }
+                    throw;
+                }
             } else {
                 target_=static_cast<size_t>(s_.latency_ms)*out_rate_/8000;
                 const auto tail_reserve=(s_.one.fft_taps || s_.nx.fft_taps)?size_t(out_rate_)*5/8:0;
                 queue_=std::make_unique<DsdQueue>(target_+out_rate_/4+tail_reserve);
-                output_=s_.output==L"native"?open_native(s_.asio,out_rate_,*queue_,s_.asio_bytes)
-                                             :open_dop(s_.playback,out_rate_,*queue_);
+                try {
+                    output_=s_.output==L"native"?open_native(s_.asio,out_rate_,*queue_,s_.asio_bytes)
+                                                 :open_dop(s_.playback,out_rate_,*queue_);
+                } catch (const std::exception& ex) {
+                    if (s_.auto_reconnect && is_transient_dac_error(ex.what())) {
+                        enter_reconnect(ex.what());
+                        return false;
+                    }
+                    throw;
+                }
             }
         }
         pcm_=rate;
         format_bytes_=0;
+        predsp_.configure(predsp_cfg_,pcm_,false);
+        std::cout<<"@predsp\t"<<predsp_.summary()<<"\n";
+        if (live_muted_) next->set_volume(s_.volume_db,true);
         converter_=std::move(next);
         backend_=fir_backend(*converter_);
-        if (is_pcm) {
-            std::cout<<"PCM "<<pcm_<<" Hz -> PCM "<<out_rate_<<" Hz / "<<s_.pcm_bits
-                     <<"-bit ("<<s_.pcm_shaper_name<<") | "<<backend_<<"\n";
-        } else {
-            std::cout<<"PCM "<<pcm_<<" Hz -> DSD"<<s_.ratio<<" / "<<base_<<" Hz family | "
-                     <<backend_<<"\n";
-        }
-        if (settings.filter.fft_taps || settings.filter.reference!=ReferenceDesign::none)
-            std::cout<<"FIR "<<converter_->fir_taps()<<" taps | look-ahead "
-                     <<converter_->fir_delay_seconds()<<" s\n";
+        emit_route_telemetry(settings);
         state(output_started_?"playing":"buffering");
         return true;
     }
@@ -644,16 +1025,32 @@ private:
 
 class DspWorker {
 public:
-    explicit DspWorker(const Settings& settings):asio_(settings.input==L"asio"),
-        thread_([this,&settings]{run(settings);}) {}
+    explicit DspWorker(const Settings& settings,LiveControlState& live)
+        : asio_(settings.input==L"asio"),live_(live),
+          thread_([this,&settings]{run(settings);}) {}
     ~DspWorker() { close(); }
     DspWorker(const DspWorker&)=delete;
     DspWorker& operator=(const DspWorker&)=delete;
+
+    bool is_holding_input() const { return hold_input_.load(std::memory_order_relaxed); }
+
+    void wake() { changed_.notify_one(); }
 
     void push(unsigned rate,std::span<const Frame> frames) {
         if (frames.empty()) return;
         std::lock_guard guard(mutex_);
         const auto duration=double(frames.size())/rate;
+        if (hold_input_.load(std::memory_order_relaxed)) {
+            // While waiting for DAC reconnection or system suspend, discard backlog so player stays healthy.
+            while (!blocks_.empty() && queued_seconds_+duration>0.25) {
+                queued_seconds_=std::max(0.,queued_seconds_-double(blocks_.front().frames.size())/blocks_.front().rate);
+                blocks_.pop_front();
+            }
+            blocks_.push_back({rate,{frames.begin(),frames.end()}});
+            queued_seconds_+=duration;
+            changed_.notify_one();
+            return;
+        }
         if (queued_seconds_+duration>8) throw std::runtime_error("PCM backlog exceeded 8 seconds");
         blocks_.push_back({rate,{frames.begin(),frames.end()}});
         queued_seconds_+=duration;
@@ -694,7 +1091,8 @@ public:
 private:
     struct Block { unsigned rate=0; std::vector<Frame> frames; };
     bool asio_;
-    std::atomic<bool> stop_{false},clock_ready_{false};
+    LiveControlState& live_;
+    std::atomic<bool> stop_{false},clock_ready_{false},hold_input_{false};
     std::atomic<double> fill_{0.},trim_{0.};
     std::atomic<int> latency_ms_{0};
     std::mutex mutex_;
@@ -710,16 +1108,19 @@ private:
             // Hardware ASIO objects and GPU contexts stay on this thread.
             const RealtimeDspThread thread_qos(settings.prefer_pcores);
             ComSession session;
-            Playback playback(settings,stop_);
+            Playback playback(settings,stop_,live_);
             const auto idle_drain_ms=std::chrono::milliseconds(std::clamp<int>(settings.latency_ms/3,120,260));
             auto last=Clock::now();
             bool waiting=true;
             while (playback.running()) {
                 dispatch_messages();
+                playback.apply_live_updates(asio_?0.:trim_.load());
                 playback.check();
+                hold_input_.store(playback.is_reconnecting() || playback.is_suspended(),std::memory_order_relaxed);
                 const auto target=playback.target();
                 fill_.store(target?double(playback.queued())/target:0.);
-                clock_ready_.store(target && playback.clock_running() && playback.has_converter());
+                clock_ready_.store(target && playback.clock_running() && playback.has_converter() &&
+                                   !playback.is_reconnecting() && !playback.is_suspended());
                 const bool accept=playback.needs_pcm();
                 Block next;
                 bool input_pending=false;
@@ -740,8 +1141,14 @@ private:
                 if (!playback.running()) break;
                 if (next.rate) {
                     playback.feed(next.rate,next.frames,asio_?0.:trim_.load());
-                    last=Clock::now();
-                    waiting=false;
+                    if (!playback.is_reconnecting() && !playback.is_suspended()) {
+                        last=Clock::now();
+                        waiting=false;
+                    }
+                    continue;
+                }
+                if (playback.is_reconnecting() || playback.is_suspended()) {
+                    waiting=true;
                     continue;
                 }
                 if (input_pending || Clock::now()-last<idle_drain_ms) continue;
@@ -797,11 +1204,94 @@ int stream(const Settings& s) {
                      <<" P-cores selected of "<<topo.total_logical<<" logical CPUs)\n";
     }
     state("waiting");
-    DspWorker worker(s);
+    LiveControlState live(s);
+    DspWorker worker(s,live);
+    LiveStdinReader stdin_reader(s.live_control);
+    const auto handle_live_command=[&](const std::string& line) {
+        const auto sp=line.find(' ');
+        const std::string cmd=sp==std::string::npos?line:line.substr(0,sp);
+        const std::string arg=sp==std::string::npos?std::string{}:line.substr(sp+1);
+        try {
+            if (cmd=="vol" && !arg.empty()) {
+                double db=0.;
+                const auto end=arg.data()+arg.size();
+                const auto begin=arg.data()+(arg.starts_with('+') && !arg.starts_with("+-")?1:0);
+                const auto res=std::from_chars(begin,end,db);
+                if (res.ec==std::errc{} && res.ptr==end && db>=-30. && db<=0.) {
+                    std::lock_guard guard(live.lock);
+                    live.volume_db=db;
+                    ++live.vol_gen;
+                    worker.wake();
+                }
+            } else if (cmd=="mute" && !arg.empty()) {
+                const bool m=(arg=="1" || arg=="true" || arg=="on");
+                std::lock_guard guard(live.lock);
+                live.muted=m;
+                ++live.vol_gen;
+                worker.wake();
+            } else if (cmd=="1x" && !arg.empty()) {
+                const auto f=filter_from(arg);
+                std::lock_guard guard(live.lock);
+                live.one=f;
+                live.one_name=arg;
+                live.one_dirty=true;
+                ++live.dsp_gen;
+                worker.wake();
+            } else if (cmd=="nx" && !arg.empty()) {
+                const auto f=filter_from(arg);
+                std::lock_guard guard(live.lock);
+                live.nx=f;
+                live.nx_name=arg;
+                live.nx_dirty=true;
+                ++live.dsp_gen;
+                worker.wake();
+            } else if (cmd=="mod" && !arg.empty()) {
+                const auto& preset=modulator_preset(arg);
+                const auto limit=preset.playback_limit[trellis_avx512_available()];
+                if (preset.settings.high_rate && s.ratio<512) return;
+                if (preset.settings.beam && s.ratio>limit) return;
+                std::lock_guard guard(live.lock);
+                live.noise=preset.settings;
+                live.mod_name=arg;
+                live.mod_dirty=true;
+                ++live.dsp_gen;
+                worker.wake();
+            } else if (cmd=="shaper" && !arg.empty()) {
+                const auto ps=pcm_shaper_from(arg);
+                std::lock_guard guard(live.lock);
+                live.pcm_shaper=ps;
+                live.pcm_shaper_name=arg;
+                live.shaper_dirty=true;
+                ++live.dsp_gen;
+                worker.wake();
+            } else if (cmd=="suspend") {
+                std::lock_guard guard(live.lock);
+                live.suspended=true;
+                ++live.power_gen;
+                worker.wake();
+            } else if (cmd=="resume") {
+                std::lock_guard guard(live.lock);
+                live.suspended=false;
+                ++live.power_gen;
+                worker.wake();
+            } else if (cmd=="predsp" && !arg.empty()) {
+                const auto* u8b=reinterpret_cast<const char8_t*>(arg.data());
+                const std::filesystem::path p(u8b,u8b+arg.size());
+                auto cfg=PreDspConfig::load_file(p);
+                std::lock_guard guard(live.lock);
+                live.predsp=std::move(cfg);
+                ++live.predsp_gen;
+                worker.wake();
+            }
+        } catch (const std::exception& ex) {
+            std::cout<<"Live command ignored ("<<cmd<<"): "<<ex.what()<<"\n";
+        }
+    };
     dsd::RealtimeSpectrum spectrum;
     unsigned last_rate=0;
     while (!stopping()) {
         dispatch_messages();
+        stdin_reader.poll(handle_live_command);
         worker.rethrow_error();
         pending.clear();
         if (capture) {
@@ -813,7 +1303,10 @@ int stream(const Settings& s) {
             worker.update_trim(nullptr,capture->rate());
         } else {
             auto* shared=map.get();
-            if (shared->dropped.load()) throw std::runtime_error("ASIO input ring overflow");
+            if (shared->dropped.load()) {
+                if (worker.is_holding_input()) shared->dropped.store(0,std::memory_order_relaxed);
+                else throw std::runtime_error("ASIO input ring overflow");
+            }
             for (unsigned batch=0;batch<16 && shared->front();++batch) {
                 pending.clear();
                 last_rate=shared->front()->rate;
@@ -861,7 +1354,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         if (s.diagnose) {
             std::cout<<"=== Engine Environment ===\n"
-                     <<"Version : 1.0.1\n"
+                     <<"Version : 1.1.0\n"
                      <<"AVX-512 : "<<(trellis_avx512_available()?"available":"not available")<<"\n";
             print_gpus(false);
             std::cout<<"\n=== Audio Devices ===\n";

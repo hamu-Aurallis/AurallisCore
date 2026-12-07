@@ -3,6 +3,7 @@
 #include "fft_fir.hpp"
 #include "modulation.hpp"
 #include "nonuniform_fir.hpp"
+#include "pre_dsp.hpp"
 #include "profiles.hpp"
 #include "safe_headroom.hpp"
 #include "trellis.hpp"
@@ -574,7 +575,7 @@ void check_headroom_and_noise() {
     }
     std::cout<<"Maximum +3 dBTP THD: "<<max_thd<<" dB\n";
     constexpr double fs=base*256.;
-    for (const auto name:{"sdm7-balanced","sdm7-precision","aurallis7-256-optimized"}) {
+    for (const auto name:{"sdm7-balanced","sdm7-precision","aurallis7-256-optimized","aurallis7-256-avx2"}) {
         const auto preset=modulator_from(name);
         const auto silence=measure.run(quantized_probe(preset,256,0.,0.),fs);
         const auto dc=measure.run(quantized_probe(preset,256,1e-4,0.),fs);
@@ -590,7 +591,8 @@ void check_headroom_and_noise() {
                                   db(reference/measure.band(tone_spectrum,fs,20,20000))});
         std::cout<<name<<": DR change "<<variation<<" dB, 50-500 kHz change "
                  <<ultrasonic<<" dB, worst DR20k "<<dr<<" dB\n";
-        const double oob_limit=std::string_view(name)=="aurallis7-256-optimized"?1.2:2.6;
+        const double oob_limit=(std::string_view(name)=="aurallis7-256-optimized" ||
+                                std::string_view(name)=="aurallis7-256-avx2")?1.2:2.6;
         floor_ok&=variation<=3 && ultrasonic<=oob_limit && dr>=200;
     }
     require(thd_ok,"Self-test: +3 dBTP THD exceeded -120 dB");
@@ -619,7 +621,11 @@ void check_modulation_pipeline() {
                 "Serial and pipelined modulation differ across PCM blocks or at drain");
         if (p.settings.beam && p.playback_limit[1]) {
             // Exercise the configured live ceiling with a +6 dBTP input at 0 dB trim.
-            quantized_probe(p.settings,p.playback_limit[1],2.,997.,true,0.,0.);
+            try {
+                quantized_probe(p.settings,p.playback_limit[1],2.,997.,true,0.,0.);
+            } catch (const std::exception& ex) {
+                throw std::runtime_error(std::string(p.name)+": "+ex.what());
+            }
         }
     }
     std::cout<<"PASS: serial and pipelined modulation are bit-identical across block sizes and drain.\n";
@@ -1114,12 +1120,200 @@ void check_analog_filters() {
             "Self-test: analog step overshoot/undershoot target missed");
 }
 
+void check_live_volume_and_mute() {
+    // 1) PCM live volume change + mute / unmute precision test
+    DspOptions o{44100,44100,256,filter_from("aura-apod-minimax-Min")};
+    o.pcm_output=true;
+    o.pcm_output_rate=176400;
+    o.pcm_bits=32;
+    o.pcm_shaper=PcmShaper::none;
+    o.volume_db=-3.0;
+    o.safe_headroom=true;
+    Converter pcm(o);
+    std::vector<Frame> block(2048);
+    auto gen=[&](size_t offset) {
+        for (size_t i=0;i<block.size();++i) {
+            const double t=double(offset+i)/44100.0;
+            const double s=0.5*std::sin(2.0*std::numbers::pi*1000.0*t);
+            block[i]={s,s};
+        }
+    };
+    const auto peak_of=[](std::span<const PcmFrame32> out) {
+        double p=0.;
+        for (const auto& f:out) p=std::max(p,std::abs(double(f.l))/2147483648.0);
+        return p;
+    };
+    size_t pos=0;
+    gen(pos); pos+=block.size(); (void)pcm.process_pcm(block);
+    gen(pos); pos+=block.size(); const auto p_init=peak_of(pcm.process_pcm(block));
+    const double exp_init=0.5*std::pow(10.0,-3.0/20.0);
+    require(std::abs(p_init-exp_init)<0.005,"Self-test: live volume initial level mismatch");
+
+    // Live turn down to -12.0 dB
+    pcm.set_volume(-12.0,false);
+    gen(pos); pos+=block.size(); (void)pcm.process_pcm(block); // covers 15 ms ramp
+    gen(pos); pos+=block.size(); const auto p_down=peak_of(pcm.process_pcm(block));
+    const double exp_down=0.5*std::pow(10.0,-12.0/20.0);
+    require(std::abs(p_down-exp_down)<0.005,"Self-test: live volume -12 dB level mismatch");
+
+    // Live mute -> exact silence
+    pcm.set_volume(-12.0,true);
+    gen(pos); pos+=block.size(); (void)pcm.process_pcm(block);
+    gen(pos); pos+=block.size(); const auto p_mute=peak_of(pcm.process_pcm(block));
+    require(p_mute<1e-7,"Self-test: live mute did not reach silence");
+
+    // Live unmute and raise to 0.0 dB (higher than initial -3.0 dB)
+    pcm.set_volume(0.0,false);
+    gen(pos); pos+=block.size(); (void)pcm.process_pcm(block);
+    gen(pos); pos+=block.size(); const auto p_up=peak_of(pcm.process_pcm(block));
+    require(std::abs(p_up-0.5)<0.005 && !pcm.overloads() && !pcm.resets(),
+            "Self-test: live unmute / raise to 0 dB mismatch");
+
+    // 2) DSD live raise to 0.0 dB + SafeHeadroom stress (must never reset or overload)
+    DspOptions d{44100,44100,128,filter_from("aura-apod-minimax-Min")};
+    d.noise=modulator_from("sdm7-balanced");
+    d.volume_db=-12.0;
+    d.safe_headroom=true;
+    Converter dsd_conv(d);
+    auto gen_stress=[&](size_t offset) {
+        for (size_t i=0;i<block.size();++i) {
+            const double t=double(offset+i)/44100.0;
+            block[i]={1.6*std::sin(2.0*std::numbers::pi*997.0*t),0.33};
+        }
+    };
+    size_t dpos=0;
+    dsd_conv.begin_fade_in(0.015);
+    gen_stress(dpos); dpos+=block.size(); (void)dsd_conv.process(block);
+    dsd_conv.set_volume(0.0,false);
+    gen_stress(dpos); dpos+=block.size(); (void)dsd_conv.process(block);
+    gen_stress(dpos); dpos+=block.size(); (void)dsd_conv.process(block);
+    dsd_conv.begin_fade_out(0.012);
+    gen_stress(dpos); dpos+=block.size(); (void)dsd_conv.process(block);
+    (void)dsd_conv.finish();
+    std::cout<<"Live volume/mute: PCM -3/-12/mute/0 dB verified, DSD headroom reduction "
+             <<dsd_conv.peak_gain_reduction_db()<<" dB (resets="<<dsd_conv.resets()
+             <<", overloads="<<dsd_conv.overloads()<<")\n";
+    require(!dsd_conv.resets() && !dsd_conv.overloads() && dsd_conv.peak_gain_reduction_db()>3.0,
+            "Self-test: DSD live volume raise broke SafeHeadroom protection");
+}
+
+void check_pre_dsp() {
+    constexpr unsigned fs = 48000;
+    // 1) PEQ peaking +6 dB @ 1 kHz + preamp -6 dB -> exact unity at 1 kHz, -6 dB at 100 Hz
+    PreDspConfig cfg;
+    cfg.peq_enabled = true;
+    cfg.peq_preamp_db = -6.0;
+    cfg.peq_bands.push_back({true, PeqType::peak, 1000.0, 6.0, 1.414});
+    PreDspProcessor proc;
+    proc.configure(cfg, fs, false);
+    std::vector<Frame> tone(4096);
+    for (size_t i = 0; i < tone.size(); ++i) {
+        const double t = double(i) / fs;
+        tone[i] = {std::sin(2.0 * std::numbers::pi * 1000.0 * t), std::sin(2.0 * std::numbers::pi * 100.0 * t)};
+    }
+    const auto out_peq = proc.process(tone);
+    double pk_1k = 0.0, pk_100 = 0.0;
+    for (size_t i = 2048; i < out_peq.size(); ++i) {
+        pk_1k = std::max(pk_1k, std::abs(out_peq[i].l));
+        pk_100 = std::max(pk_100, std::abs(out_peq[i].r));
+    }
+    require(std::abs(pk_1k - 1.0) < 0.01 && std::abs(pk_100 - 0.5012) < 0.02,
+            "Self-test: 64-bit PEQ peaking/preamp response mismatch");
+
+    // 2) Crossfeed exact mono invariance + hard-panned ILD verification
+    //    Level 5 = BS2B Standard (700 Hz / 4.5 dB), Level 10 = Max (1300 Hz / 1.0 dB)
+    PreDspConfig xf;
+    xf.crossfeed_level = 5;
+    proc.configure(xf, fs, false);
+    std::vector<Frame> mono(2048);
+    for (size_t i = 0; i < mono.size(); ++i) {
+        const double s = std::sin(2.0 * std::numbers::pi * 1000.0 * double(i) / fs);
+        mono[i] = {s, s};
+    }
+    const auto out_mono = proc.process(mono);
+    double max_mono_err = 0.0;
+    for (size_t i = 0; i < mono.size(); ++i)
+        max_mono_err = std::max({max_mono_err, std::abs(out_mono[i].l - mono[i].l), std::abs(out_mono[i].r - mono[i].r)});
+    require(max_mono_err < 1e-14, "Self-test: complementary crossfeed colored mono signal");
+
+    // Hard-panned 100 Hz tone -> Level 5 (BS2B standard) L/R ratio ~ 4.5 dB
+    std::vector<Frame> panned(4096);
+    for (size_t i = 0; i < panned.size(); ++i)
+        panned[i] = {std::sin(2.0 * std::numbers::pi * 100.0 * double(i) / fs), 0.0};
+    const auto out_pan = proc.process(panned);
+    double pan_l = 0.0, pan_r = 0.0;
+    for (size_t i = 2048; i < out_pan.size(); ++i) {
+        pan_l = std::max(pan_l, std::abs(out_pan[i].l));
+        pan_r = std::max(pan_r, std::abs(out_pan[i].r));
+    }
+    const double ild_db = 20.0 * std::log10(pan_l / std::max(1e-12, pan_r));
+    require(std::abs(ild_db - 4.5) < 0.35, "Self-test: crossfeed BS2B standard (level 5) ILD mismatch");
+
+    // Level 10 (Max) must remain mono-invariant and deliver stronger crossfeed (~1.0 dB ILD)
+    xf.crossfeed_level = 10;
+    proc.configure(xf, fs, false);
+    const auto out_mono10 = proc.process(mono);
+    for (size_t i = 0; i < mono.size(); ++i)
+        max_mono_err = std::max({max_mono_err, std::abs(out_mono10[i].l - mono[i].l), std::abs(out_mono10[i].r - mono[i].r)});
+    require(max_mono_err < 1e-14, "Self-test: crossfeed level 10 colored mono signal");
+    const auto out_pan10 = proc.process(panned);
+    double pan10_l = 0.0, pan10_r = 0.0;
+    for (size_t i = 2048; i < out_pan10.size(); ++i) {
+        pan10_l = std::max(pan10_l, std::abs(out_pan10[i].l));
+        pan10_r = std::max(pan10_r, std::abs(out_pan10[i].r));
+    }
+    const double ild10_db = 20.0 * std::log10(pan10_l / std::max(1e-12, pan10_r));
+    require(std::abs(ild10_db - 1.0) < 0.35 && ild10_db < ild_db,
+            "Self-test: crossfeed max (level 10) ILD mismatch");
+
+    // 3) Balance (-6 dB -> R attenuated -6 dB, L untouched) + Polarity invert
+    PreDspConfig bp;
+    bp.balance_db = -6.0;
+    bp.invert_polarity = true;
+    proc.configure(bp, fs, false);
+    std::array<Frame, 64> unit{};
+    for (auto& f : unit) f = {1.0, 1.0};
+    const auto out_bp = proc.process(unit);
+    require(std::abs(out_bp[0].l - (-1.0)) < 1e-14 && std::abs(out_bp[0].r - (-std::pow(10.0, -6.0 / 20.0))) < 1e-12,
+            "Self-test: balance or polarity inversion mismatch");
+
+    // 4) Partitioned 64-bit FFT Convolution exact direct-convolution parity (with multi-partition IR)
+    detail::WavImpulse ir;
+    ir.sample_rate = fs;
+    ir.left.assign(1600, 0.0);
+    ir.right.assign(1600, 0.0);
+    ir.left[0] = 0.5; ir.left[13] = -0.25; ir.left[700] = 0.125; ir.left[1599] = 0.0625;
+    ir.right[0] = 0.25; ir.right[512] = 0.5; ir.right[1200] = -0.125;
+    detail::WavConvolver64 conv(ir, fs, 0.0);
+    std::vector<Frame> sig(4096);
+    for (size_t i = 0; i < sig.size(); ++i)
+        sig[i] = {std::sin(0.11 * i), std::cos(0.07 * i)};
+    std::vector<Frame> conv_out = sig;
+    conv.process_in_place(conv_out);
+    constexpr size_t delay = detail::WavConvolver64::B;
+    double max_conv_err = 0.0;
+    for (size_t n = delay; n < sig.size(); ++n) {
+        const size_t k = n - delay;
+        double ref_l = 0.0, ref_r = 0.0;
+        for (const size_t tap : {0u, 13u, 700u, 1599u})
+            if (k >= tap) ref_l += ir.left[tap] * sig[k - tap].l;
+        for (const size_t tap : {0u, 512u, 1200u})
+            if (k >= tap) ref_r += ir.right[tap] * sig[k - tap].r;
+        max_conv_err = std::max({max_conv_err, std::abs(conv_out[n].l - ref_l), std::abs(conv_out[n].r - ref_r)});
+    }
+    require(max_conv_err < 1e-13, "Self-test: 64-bit FFT convolution diverged from direct convolution");
+    std::cout << "Pre-DSP 64-bit: PEQ verified, Crossfeed mono err " << max_mono_err
+              << " / ILD " << ild_db << " dB, FFT Conv max err " << max_conv_err << "\n";
+}
+
 void run_dsp_test(const std::filesystem::path& directory) {
     check_dop();
     check_queue();
     check_dsp();
     check_pcm_upsampling();
     check_analog_filters();
+    check_live_volume_and_mute();
+    check_pre_dsp();
     check_long_fir();
     check_nonuniform_fir_and_limiter();
     check_limiter_sidebands();

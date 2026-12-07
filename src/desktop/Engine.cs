@@ -41,6 +41,10 @@ namespace AurallisCore.Desktop
         public string GpuDevice = "auto";
         public bool SafeHeadroom = true;
         public bool AutoStart;
+        public bool AutoReconnect = true;
+        public bool MinimizeToTray;
+        public bool LaunchAtStartup;
+        public bool CheckUpdatesOnStartup = true;
         public string Language = "auto";
 
         internal void Migrate()
@@ -96,7 +100,7 @@ namespace AurallisCore.Desktop
             set { if (Rate >= 512) Modulator512 = value; else Modulator = value; }
         }
 
-        internal string Arguments(string stop, int pid)
+        internal string Arguments(string stop, int pid, bool muted, string predspPath)
         {
             string engineOutput = IsPcm ? (Output == "native" ? "native" : "wasapi")
                                         : (Output == "native" ? "native" : "dop");
@@ -105,8 +109,13 @@ namespace AurallisCore.Desktop
                 "--input", Input, "--output", engineOutput,
                 "--family", Family, "--1x", One, "--nx", Nx,
                 "--latency-ms", Buffer.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                "--volume-db", VolumeDb.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)
+                "--volume-db", VolumeDb.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
+                "--live-control"
             };
+            if (AutoReconnect) parts.Add("--auto-reconnect");
+            if (muted) parts.Add("--muted");
+            if (!String.IsNullOrWhiteSpace(predspPath))
+                parts.AddRange(new[] { "--predsp-file", predspPath });
             if (IsPcm)
             {
                 parts.AddRange(new[] {
@@ -209,6 +218,8 @@ namespace AurallisCore.Desktop
         internal string LastArguments = "";
         private Process child;
         private EventWaitHandle stop;
+        private StreamWriter stdinWriter;
+        private readonly object stdinLock = new object();
         internal event Action<string, bool> Line;
         internal event Action<int> Done;
 
@@ -217,22 +228,22 @@ namespace AurallisCore.Desktop
             PathToExe = Path.Combine(directory, "bin", "AurallisCoreEngine.exe");
         }
 
-        private ProcessStartInfo StartInfo(string args)
+        private ProcessStartInfo StartInfo(string args, bool redirectInput = false)
         {
             return new ProcessStartInfo {
                 FileName = PathToExe, Arguments = args, WorkingDirectory = Path.GetDirectoryName(PathToExe),
-                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
-                RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = redirectInput,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
             };
         }
 
-        internal void Start(Preferences settings, int pid)
+        internal void Start(Preferences settings, int pid, bool muted, string predspPath)
         {
             string name = @"Local\AurallisCore.Gui.Stop." + Guid.NewGuid().ToString("N");
             stop = new EventWaitHandle(false, EventResetMode.ManualReset, name);
-            LastArguments = settings.Arguments(name, pid);
-            var process = new Process { StartInfo = StartInfo(LastArguments) };
+            LastArguments = settings.Arguments(name, pid, muted, predspPath);
+            var process = new Process { StartInfo = StartInfo(LastArguments, true) };
             try
             {
                 process.OutputDataReceived += (sender, e) => Emit(e.Data, false);
@@ -241,6 +252,10 @@ namespace AurallisCore.Desktop
                 try { process.PriorityClass = ProcessPriorityClass.High; }
                 catch (Exception) { }
                 child = process;
+                lock (stdinLock)
+                {
+                    stdinWriter = new StreamWriter(process.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true };
+                }
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
                 var completed = Done;
@@ -251,6 +266,7 @@ namespace AurallisCore.Desktop
             }
             catch
             {
+                CloseStdin();
                 stop.Set();
                 process.Dispose();
                 child = null;
@@ -260,7 +276,41 @@ namespace AurallisCore.Desktop
             }
         }
 
-        internal void RequestStop() { if (stop != null) stop.Set(); }
+        internal void SendCommand(string command)
+        {
+            if (String.IsNullOrWhiteSpace(command)) return;
+            lock (stdinLock)
+            {
+                if (stdinWriter == null) return;
+                try
+                {
+                    stdinWriter.WriteLine(command);
+                    stdinWriter.Flush();
+                }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+            }
+        }
+
+        private void CloseStdin()
+        {
+            lock (stdinLock)
+            {
+                if (stdinWriter != null)
+                {
+                    try { stdinWriter.Dispose(); }
+                    catch (Exception) { }
+                    stdinWriter = null;
+                }
+            }
+        }
+
+        internal void RequestStop()
+        {
+            CloseStdin();
+            if (stop != null) stop.Set();
+        }
         internal void ForceStop()
         {
             if (child == null) return;
@@ -410,8 +460,33 @@ namespace AurallisCore.Desktop
             return result.Append('"').ToString();
         }
 
+        internal static void SyncStartupRegistration(bool enabled, bool minimized)
+        {
+            const string runKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+            const string valueName = "AurallisCore";
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(runKeyPath, true))
+                {
+                    if (key == null) return;
+                    if (enabled)
+                    {
+                        string exe = System.Windows.Forms.Application.ExecutablePath;
+                        string cmd = minimized ? ("\"" + exe + "\" --minimized") : ("\"" + exe + "\"");
+                        key.SetValue(valueName, cmd, RegistryValueKind.String);
+                    }
+                    else
+                    {
+                        if (key.GetValue(valueName) != null) key.DeleteValue(valueName, false);
+                    }
+                }
+            }
+            catch (Exception) { }
+        }
+
         public void Dispose()
         {
+            CloseStdin();
             if (child != null) { child.Dispose(); child = null; }
             if (stop != null) { stop.Dispose(); stop = null; }
         }

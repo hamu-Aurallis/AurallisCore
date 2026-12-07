@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -277,6 +279,7 @@ namespace AurallisCore.Desktop
     internal sealed class DarkButton : Control
     {
         private bool primary;
+        private bool alertActive;
         private bool hovered;
         private bool pressed;
 
@@ -300,6 +303,12 @@ namespace AurallisCore.Desktop
         {
             get { return primary; }
             set { primary = value; Invalidate(); }
+        }
+
+        internal bool IsAlert
+        {
+            get { return alertActive; }
+            set { if (alertActive != value) { alertActive = value; Invalidate(); } }
         }
 
         protected override void OnTextChanged(EventArgs e)
@@ -365,6 +374,13 @@ namespace AurallisCore.Desktop
                 bgBot = pressed ? Color.FromArgb(156, 124, 68) : (hovered ? Color.FromArgb(208, 174, 108) : Color.FromArgb(188, 152, 86));
                 borderCol = hovered ? AurallisTheme.GoldBright : AurallisTheme.Gold;
                 fg = Color.FromArgb(14, 17, 22);
+            }
+            else if (alertActive)
+            {
+                bgTop = pressed ? Color.FromArgb(88, 48, 22) : (hovered ? Color.FromArgb(116, 66, 30) : Color.FromArgb(96, 54, 24));
+                bgBot = pressed ? Color.FromArgb(64, 34, 16) : (hovered ? Color.FromArgb(84, 46, 20) : Color.FromArgb(70, 38, 18));
+                borderCol = AurallisTheme.Amber;
+                fg = AurallisTheme.Amber;
             }
             else
             {
@@ -725,12 +741,14 @@ namespace AurallisCore.Desktop
         private const double PixelsPerTenthDb = 4.5;
 
         private double valueDb = -3.0;
+        private bool muted;
         private bool hovered;
         private bool dragging;
         private int dragStartY;
         private double dragStartValue;
 
         internal event EventHandler ValueChanged;
+        internal event EventHandler MuteToggled;
 
         internal RotaryVolumeDial()
         {
@@ -758,6 +776,12 @@ namespace AurallisCore.Desktop
                 var handler = ValueChanged;
                 if (handler != null) handler(this, EventArgs.Empty);
             }
+        }
+
+        internal bool Muted
+        {
+            get { return muted; }
+            set { if (muted != value) { muted = value; Invalidate(); } }
         }
 
         internal void SetValueSilent(double value)
@@ -793,7 +817,14 @@ namespace AurallisCore.Desktop
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (!Enabled || e.Button != MouseButtons.Left) return;
+            if (!Enabled) return;
+            if (e.Button == MouseButtons.Middle)
+            {
+                var mh = MuteToggled;
+                if (mh != null) mh(this, EventArgs.Empty);
+                return;
+            }
+            if (e.Button != MouseButtons.Left) return;
             Focus();
             dragging = true;
             dragStartY = e.Y;
@@ -856,6 +887,12 @@ namespace AurallisCore.Desktop
             else if (e.KeyCode == Keys.Down || e.KeyCode == Keys.Left) { ValueDb = valueDb - 0.1; e.Handled = true; }
             else if (e.KeyCode == Keys.PageUp) { ValueDb = valueDb + 1.0; e.Handled = true; }
             else if (e.KeyCode == Keys.PageDown) { ValueDb = valueDb - 1.0; e.Handled = true; }
+            else if (e.KeyCode == Keys.M)
+            {
+                var mh = MuteToggled;
+                if (mh != null) mh(this, EventArgs.Empty);
+                e.Handled = true;
+            }
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -887,6 +924,7 @@ namespace AurallisCore.Desktop
                 float r0 = outerR - (major ? 4.5f : 2.5f);
                 float r1 = outerR + (major ? 3.5f : 0.8f);
                 Color tc = !Enabled ? Color.FromArgb(44, 52, 66)
+                         : (muted && activeTick) ? Color.FromArgb(148, 102, 54)
                          : activeTick ? (major ? AurallisTheme.GoldBright : AurallisTheme.Gold)
                          : (major ? Color.FromArgb(88, 102, 126) : Color.FromArgb(46, 56, 74));
                 using (var pen = new Pen(tc, major ? 1.5f : 1f))
@@ -910,9 +948,10 @@ namespace AurallisCore.Desktop
             float activeSweep = (float)(fraction * SweepAngleDeg);
             if (activeSweep > 0.5f)
             {
+                Color glowBase = muted ? AurallisTheme.Amber : AurallisTheme.Gold;
                 if (Enabled)
                 {
-                    using (var glowPen = new Pen(Color.FromArgb(hovered || dragging ? 70 : 42, AurallisTheme.Gold), 10f))
+                    using (var glowPen = new Pen(Color.FromArgb(hovered || dragging ? 70 : (muted ? 34 : 42), glowBase), 10f))
                     {
                         glowPen.StartCap = LineCap.Round;
                         glowPen.EndCap = LineCap.Round;
@@ -920,6 +959,7 @@ namespace AurallisCore.Desktop
                     }
                 }
                 Color arcCol = !Enabled ? AurallisTheme.GoldDim
+                             : muted ? AurallisTheme.Amber
                              : (dragging || hovered) ? AurallisTheme.GoldBright
                              : AurallisTheme.Gold;
                 using (var activePen = new Pen(arcCol, 4.5f))
@@ -965,6 +1005,7 @@ namespace AurallisCore.Desktop
             float p0 = faceR * 0.36f;
             float p1 = faceR * 0.84f;
             Color ptrColor = !Enabled ? AurallisTheme.GoldDim
+                           : muted ? AurallisTheme.Amber
                            : (dragging || hovered) ? AurallisTheme.GoldBright
                            : AurallisTheme.Gold;
             using (var ptrPen = new Pen(ptrColor, 3.0f))
@@ -1007,6 +1048,7 @@ namespace AurallisCore.Desktop
         internal string EngineBackend = "CPU FP64 FIR";
         internal string FilterInfo = "aura-apod-minimax-Linear";
         internal string ProtectionInfo = "SafeHeadroom ON";
+        internal double LiveSpeedX;
 
         internal StatusDisplayPanel()
         {
@@ -1019,7 +1061,7 @@ namespace AurallisCore.Desktop
         private Color AccentForState()
         {
             if (StateKind == "playing") return AurallisTheme.Emerald;
-            if (StateKind == "error") return AurallisTheme.Amber;
+            if (StateKind == "error" || StateKind == "reconnecting") return AurallisTheme.Amber;
             if (StateKind == "waiting" || StateKind == "buffering") return AurallisTheme.IceBlue;
             return AurallisTheme.Gold;
         }
@@ -1076,15 +1118,54 @@ namespace AurallisCore.Desktop
                 int row1H = Math.Max(microH, detailH);
                 int microW = TextRenderer.MeasureText(g, "SIGNAL PATH", micro, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + AurallisTheme.S(10f, s);
 
-                // Row 1: Signal path caption + status detail
+                // Row 1: Signal path caption + status detail (or real-time conversion speed pill while playing)
                 TextRenderer.DrawText(g, "SIGNAL PATH", micro, new Rectangle(padX, padTop, microW, row1H),
                     AurallisTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
-                Color detailColor = StateKind == "error" ? AurallisTheme.Amber : AurallisTheme.TextSecondary;
-                int detX = padX + microW;
-                int detW = Math.Max(40, Width - padX - detX);
-                TextRenderer.DrawText(g, StatusDetail, detailFont, new Rectangle(detX, padTop, detW, row1H), detailColor,
-                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                if (StateKind == "playing" && LiveSpeedX > 0.0)
+                {
+                    string numStr = LiveSpeedX >= 100.0
+                        ? LiveSpeedX.ToString("0.0", CultureInfo.InvariantCulture) + "x"
+                        : LiveSpeedX.ToString("0.00", CultureInfo.InvariantCulture) + "x";
+                    string speedText = L10n.T("変換速度 ", "SPEED ") + numStr;
+                    Color spdColor = LiveSpeedX >= 1.25
+                        ? AurallisTheme.Emerald
+                        : (LiveSpeedX >= 1.05 ? AurallisTheme.GoldBright : AurallisTheme.Amber);
+                    Color spdBg = LiveSpeedX >= 1.25
+                        ? AurallisTheme.EmeraldBg
+                        : (LiveSpeedX >= 1.05 ? AurallisTheme.GoldDarkBg : AurallisTheme.AmberBg);
+                    using (var spdFont = AurallisTheme.MonoFont(8.1f, FontStyle.Bold))
+                    {
+                        var spdSz = TextRenderer.MeasureText(g, speedText, spdFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
+                        int dotSz = Math.Max(4, AurallisTheme.S(5f, s));
+                        int padH = AurallisTheme.S(9f, s);
+                        int pillW = padH + dotSz + AurallisTheme.S(6f, s) + spdSz.Width + padH;
+                        int pillH = Math.Max(row1H + AurallisTheme.S(2f, s), spdSz.Height + AurallisTheme.S(4f, s));
+                        int pillX = Width - padX - pillW;
+                        int pillY = padTop + (row1H - pillH) / 2;
+                        var pillRect = new RectangleF(pillX, pillY, pillW, pillH);
+                        using (var pPath = AurallisTheme.RoundedRect(pillRect, pillH / 2f))
+                        using (var pFill = new SolidBrush(spdBg))
+                        using (var pPen = new Pen(Color.FromArgb(120, spdColor), 1f))
+                        {
+                            g.FillPath(pFill, pPath);
+                            g.DrawPath(pPen, pPath);
+                        }
+                        using (var dBrush = new SolidBrush(spdColor))
+                            g.FillEllipse(dBrush, pillX + padH, pillY + (pillH - dotSz) / 2f, dotSz, dotSz);
+                        int tx = pillX + padH + dotSz + AurallisTheme.S(6f, s);
+                        TextRenderer.DrawText(g, speedText, spdFont, new Rectangle(tx, pillY, spdSz.Width + 4, pillH),
+                            spdColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+                    }
+                }
+                else
+                {
+                    Color detailColor = StateKind == "error" ? AurallisTheme.Amber : AurallisTheme.TextSecondary;
+                    int detX = padX + microW;
+                    int detW = Math.Max(40, Width - padX - detX);
+                    TextRenderer.DrawText(g, StatusDetail, detailFont, new Rectangle(detX, padTop, detW, row1H), detailColor,
+                        TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                }
 
                 // Compute bottom telemetry 2x2 grid height dynamically first so hero area centers cleanly
                 int lblH = AurallisTheme.LineHeight(g, lblFont);
@@ -1624,7 +1705,7 @@ namespace AurallisCore.Desktop
                 bg = AurallisTheme.EmeraldBg; border = AurallisTheme.EmeraldBorder;
                 dot = AurallisTheme.Emerald; fg = AurallisTheme.Emerald;
             }
-            else if (stateKind == "error")
+            else if (stateKind == "error" || stateKind == "reconnecting")
             {
                 bg = AurallisTheme.AmberBg; border = AurallisTheme.AmberBorder;
                 dot = AurallisTheme.Amber; fg = AurallisTheme.Amber;
@@ -1663,6 +1744,789 @@ namespace AurallisCore.Desktop
             int textX = AurallisTheme.S(24f, s);
             TextRenderer.DrawText(g, Text, Font, new Rectangle(textX, 0, Math.Max(10, Width - textX - AurallisTheme.S(6f, s)), Height), fg,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    // ADI-2 Remote-inspired compact rotary dial with exact RotaryVolumeDial ergonomics:
+    // - Smooth mouse wheel (Shift for coarse) + gentle vertical drag + double-click reset + right-click exact entry
+    // - Supports linear, bipolar (centered at 0), logarithmic (Freq/Q), and discrete integer (Crossfeed 0..5)
+    internal sealed class MiniRotaryDial : Control
+    {
+        private const float StartAngleDeg = 135f;
+        private const float SweepAngleDeg = 270f;
+
+        private double minVal;
+        private double maxVal;
+        private double defaultVal;
+        private double stepVal;
+        private double currentVal;
+        private bool bipolar;
+        private bool logScale;
+        private bool integerSnap;
+        private bool activeAccent;
+        private Color accentColor = AurallisTheme.Gold;
+        private Func<double, string> formatter;
+
+        private bool hovered;
+        private bool dragging;
+        private int dragStartY;
+        private double dragStartNorm;
+
+        internal event EventHandler ValueChanged;
+        internal event EventHandler Interacted;
+
+        internal MiniRotaryDial(string name, double min, double max, double defVal, double step,
+                                bool isBipolar = false, bool isLog = false, bool isInt = false,
+                                Func<double, string> valueFormatter = null)
+        {
+            Name = name;
+            minVal = min;
+            maxVal = max;
+            defaultVal = defVal;
+            stepVal = step;
+            currentVal = defVal;
+            bipolar = isBipolar;
+            logScale = isLog && min > 0 && max > min;
+            integerSnap = isInt;
+            formatter = valueFormatter;
+
+            DoubleBuffered = true;
+            Cursor = Cursors.Hand;
+            TabStop = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
+                     ControlStyles.Selectable | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+        }
+
+        internal double Value
+        {
+            get { return currentVal; }
+            set
+            {
+                double v = ClampAndSnap(value);
+                if (Math.Abs(currentVal - v) < 1e-9) return;
+                currentVal = v;
+                Invalidate();
+                var h = ValueChanged;
+                if (h != null) h(this, EventArgs.Empty);
+            }
+        }
+
+        internal bool ActiveAccent
+        {
+            get { return activeAccent; }
+            set { if (activeAccent != value) { activeAccent = value; Invalidate(); } }
+        }
+
+        internal Color AccentColor
+        {
+            get { return accentColor; }
+            set { if (accentColor != value) { accentColor = value; Invalidate(); } }
+        }
+
+        internal void SetValueSilent(double value)
+        {
+            double v = ClampAndSnap(value);
+            if (Math.Abs(currentVal - v) < 1e-9) return;
+            currentVal = v;
+            Invalidate();
+        }
+
+        private double ClampAndSnap(double v)
+        {
+            if (Double.IsNaN(v) || Double.IsInfinity(v)) v = defaultVal;
+            if (v < minVal) v = minVal;
+            if (v > maxVal) v = maxVal;
+            if (integerSnap)
+            {
+                v = Math.Round(v);
+            }
+            else if (logScale)
+            {
+                if (maxVal >= 1000.0)
+                {
+                    // Frequency rounding: 0.1 Hz below 100, 1 Hz below 1000, 10 Hz above 1000
+                    if (v < 100.0) v = Math.Round(v * 10.0) / 10.0;
+                    else if (v < 1000.0) v = Math.Round(v);
+                    else v = Math.Round(v / 10.0) * 10.0;
+                }
+                else
+                {
+                    v = Math.Round(v * 100.0) / 100.0;
+                }
+            }
+            else if (stepVal > 0)
+            {
+                v = Math.Round(v / stepVal) * stepVal;
+                v = Math.Round(v * 1000.0) / 1000.0;
+            }
+            if (Math.Abs(v) < 1e-6 && minVal <= 0 && maxVal >= 0) v = 0.0;
+            if (v < minVal) v = minVal;
+            if (v > maxVal) v = maxVal;
+            return v;
+        }
+
+        private double ValueToNorm(double v)
+        {
+            if (maxVal <= minVal) return 0.0;
+            double clamped = Math.Max(minVal, Math.Min(maxVal, v));
+            if (logScale)
+                return Math.Log(clamped / minVal) / Math.Log(maxVal / minVal);
+            return (clamped - minVal) / (maxVal - minVal);
+        }
+
+        private double NormToValue(double n)
+        {
+            if (n < 0.0) n = 0.0;
+            if (n > 1.0) n = 1.0;
+            if (logScale)
+                return minVal * Math.Pow(maxVal / minVal, n);
+            return minVal + n * (maxVal - minVal);
+        }
+
+        private void NotifyInteracted()
+        {
+            var h = Interacted;
+            if (h != null) h(this, EventArgs.Empty);
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            if (!Enabled) dragging = false;
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (!Enabled) return;
+            Focus();
+            NotifyInteracted();
+            if (e.Button == MouseButtons.Right)
+            {
+                PromptExactValue();
+                return;
+            }
+            if (e.Button != MouseButtons.Left) return;
+            dragging = true;
+            dragStartY = e.Y;
+            dragStartNorm = ValueToNorm(currentVal);
+            Capture = true;
+            Cursor = Cursors.SizeNS;
+            Invalidate();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (!dragging || !Enabled) return;
+            int dy = dragStartY - e.Y;
+            // Gentle vertical drag matching RotaryVolumeDial feel (~170 px full sweep, Shift = ultra-fine 450 px)
+            double sweepPx = integerSnap ? 140.0 : ((ModifierKeys & Keys.Shift) != 0 ? 460.0 : 185.0);
+            double norm = dragStartNorm + dy / sweepPx;
+            Value = NormToValue(norm);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (dragging)
+            {
+                dragging = false;
+                Capture = false;
+                Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+            }
+        }
+
+        protected override void OnDoubleClick(EventArgs e)
+        {
+            base.OnDoubleClick(e);
+            if (!Enabled) return;
+            NotifyInteracted();
+            Value = defaultVal;
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (!Enabled || e.Delta == 0) return;
+            NotifyInteracted();
+            int notches = e.Delta / 120;
+            if (notches == 0) notches = e.Delta > 0 ? 1 : -1;
+            bool coarse = (ModifierKeys & Keys.Shift) != 0;
+            if (integerSnap)
+            {
+                Value = currentVal + notches;
+            }
+            else if (logScale)
+            {
+                double factor = coarse ? 1.05 : 1.015;
+                Value = currentVal * Math.Pow(factor, notches);
+            }
+            else
+            {
+                double delta = stepVal * (coarse ? 5.0 : 1.0);
+                Value = currentVal + notches * delta;
+            }
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            if (keyData == Keys.Up || keyData == Keys.Down || keyData == Keys.Left || keyData == Keys.Right)
+                return true;
+            return base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (!Enabled) return;
+            int dir = (e.KeyCode == Keys.Up || e.KeyCode == Keys.Right) ? 1
+                    : (e.KeyCode == Keys.Down || e.KeyCode == Keys.Left) ? -1 : 0;
+            if (dir == 0) return;
+            NotifyInteracted();
+            if (integerSnap) Value = currentVal + dir;
+            else if (logScale) Value = currentVal * Math.Pow(1.015, dir);
+            else Value = currentVal + dir * stepVal;
+            e.Handled = true;
+        }
+
+        private void PromptExactValue()
+        {
+            using (var dlg = new Form())
+            {
+                dlg.Text = L10n.T("数値を直接入力", "Enter Exact Value");
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.ShowInTaskbar = false;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.BackColor = AurallisTheme.BgChassis;
+                dlg.ForeColor = AurallisTheme.TextPrimary;
+                dlg.Font = AurallisTheme.UiFont(9.2f);
+                dlg.ClientSize = new Size(240, 102);
+                dlg.HandleCreated += (s, e) => AurallisTheme.EnableDarkTitleBar(dlg.Handle);
+
+                var tb = new TextBox {
+                    Text = currentVal.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture),
+                    BackColor = AurallisTheme.BgControl,
+                    ForeColor = AurallisTheme.TextPrimary,
+                    BorderStyle = BorderStyle.FixedSingle,
+                    Location = new Point(14, 16),
+                    Width = 212
+                };
+                var ok = new DarkButton("ExactOk", L10n.T("決定", "OK"), true) { Location = new Point(144, 54), Size = new Size(82, 32) };
+                var cancel = new DarkButton("ExactCancel", L10n.T("キャンセル", "Cancel"), false) { Location = new Point(54, 54), Size = new Size(82, 32) };
+                ok.Click += (s, e) => { dlg.DialogResult = DialogResult.OK; dlg.Close(); };
+                cancel.Click += (s, e) => { dlg.DialogResult = DialogResult.Cancel; dlg.Close(); };
+                tb.KeyDown += (s, e) => {
+                    if (e.KeyCode == Keys.Enter) { dlg.DialogResult = DialogResult.OK; dlg.Close(); e.Handled = true; }
+                    else if (e.KeyCode == Keys.Escape) { dlg.DialogResult = DialogResult.Cancel; dlg.Close(); e.Handled = true; }
+                };
+                dlg.Controls.Add(tb);
+                dlg.Controls.Add(cancel);
+                dlg.Controls.Add(ok);
+                if (dlg.ShowDialog(FindForm()) == DialogResult.OK)
+                {
+                    double parsed;
+                    if (Double.TryParse(tb.Text.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out parsed))
+                        Value = parsed;
+                }
+            }
+        }
+
+        private string FormatReadout()
+        {
+            if (formatter != null) return formatter(currentVal);
+            if (integerSnap) return ((int)Math.Round(currentVal)).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return currentVal.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            float s = AurallisTheme.DpiScale(g);
+
+            Color parentBg = Parent != null && Parent.BackColor != Color.Transparent ? Parent.BackColor : AurallisTheme.BgCard;
+            g.Clear(parentBg);
+
+            using (var valFont = AurallisTheme.MonoFont(8.4f, FontStyle.Regular))
+            {
+                int textH = AurallisTheme.LineHeight(g, valFont) + AurallisTheme.S(2f, s);
+                int availH = Math.Max(22, Height - textH);
+                float side = Math.Min(Width - 4f * s, availH - 2f * s);
+                float cx = Width / 2f;
+                float cy = (availH / 2f) + 1f * s;
+                float arcR = Math.Max(10f * s, side * 0.44f);
+                float knobR = Math.Max(7f * s, arcR - 4.2f * s);
+                float trackW = Math.Max(2.2f, 2.8f * s);
+
+                double norm = ValueToNorm(currentVal);
+                float curAngle = StartAngleDeg + (float)(norm * SweepAngleDeg);
+
+                // Recessed arc track
+                var arcRect = new RectangleF(cx - arcR, cy - arcR, arcR * 2f, arcR * 2f);
+                using (var trackPen = new Pen(Color.FromArgb(30, 38, 52), trackW))
+                {
+                    trackPen.StartCap = LineCap.Round;
+                    trackPen.EndCap = LineCap.Round;
+                    g.DrawArc(trackPen, arcRect, StartAngleDeg, SweepAngleDeg);
+                }
+
+                // Active arc (bipolar centered at 0, or unipolar from min)
+                Color activeCol = !Enabled ? Color.FromArgb(62, 72, 88)
+                                : (dragging || hovered) ? AurallisTheme.GoldBright
+                                : (activeAccent ? accentColor : Color.FromArgb(142, 156, 178));
+
+                if (bipolar && minVal < 0 && maxVal > 0)
+                {
+                    float zeroAngle = StartAngleDeg + (float)(ValueToNorm(0.0) * SweepAngleDeg);
+                    float sweep = curAngle - zeroAngle;
+                    if (Math.Abs(sweep) > 0.6f)
+                    {
+                        using (var actPen = new Pen(activeCol, trackW))
+                        {
+                            actPen.StartCap = LineCap.Round;
+                            actPen.EndCap = LineCap.Round;
+                            g.DrawArc(actPen, arcRect, zeroAngle, sweep);
+                        }
+                    }
+                }
+                else
+                {
+                    float sweep = (float)(norm * SweepAngleDeg);
+                    if (sweep > 0.6f)
+                    {
+                        using (var actPen = new Pen(activeCol, trackW))
+                        {
+                            actPen.StartCap = LineCap.Round;
+                            actPen.EndCap = LineCap.Round;
+                            g.DrawArc(actPen, arcRect, StartAngleDeg, sweep);
+                        }
+                    }
+                }
+
+                // Machined knob body
+                var knobRect = new RectangleF(cx - knobR, cy - knobR, knobR * 2f, knobR * 2f);
+                using (var bodyGrad = new LinearGradientBrush(knobRect,
+                    dragging ? Color.FromArgb(44, 52, 70) : (hovered ? Color.FromArgb(38, 46, 62) : Color.FromArgb(28, 35, 48)),
+                    Color.FromArgb(12, 16, 24), 55f))
+                    g.FillEllipse(bodyGrad, knobRect);
+
+                Color rimCol = !Enabled ? Color.FromArgb(36, 44, 58)
+                             : (dragging || hovered || Focused) ? AurallisTheme.Gold
+                             : Color.FromArgb(56, 68, 90);
+                using (var rimPen = new Pen(rimCol, Math.Max(1f, 1.1f * s)))
+                    g.DrawEllipse(rimPen, knobRect);
+
+                // Crisp ADI-2 style indicator ring/dot near rim
+                double rad = curAngle * Math.PI / 180.0;
+                float dotDist = knobR * 0.60f;
+                float dotR = Math.Max(2.2f, 2.5f * s);
+                float dx = cx + (float)(Math.Cos(rad) * dotDist);
+                float dy = cy + (float)(Math.Sin(rad) * dotDist);
+                using (var dp = new Pen(activeCol, Math.Max(1.4f, 1.6f * s)))
+                    g.DrawEllipse(dp, dx - dotR, dy - dotR, dotR * 2f, dotR * 2f);
+
+                // Numeric readout below knob
+                Color fg = !Enabled ? AurallisTheme.TextDisabled
+                         : (dragging || hovered) ? AurallisTheme.GoldBright
+                         : (activeAccent ? AurallisTheme.TextPrimary : AurallisTheme.TextSecondary);
+                TextRenderer.DrawText(g, FormatReadout(), valFont,
+                    new Rectangle(0, availH - 1, Width, textH + 1), fg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
+        }
+    }
+
+    // OLED Logarithmic Parametric EQ Frequency Response Graph (20 Hz .. 20 kHz, -12 .. +12 dB with ±10 dB ticks)
+    internal sealed class EqGraphPanel : Control
+    {
+        private const double MinFreq = 20.0;
+        private const double MaxFreq = 20000.0;
+        private const double MaxDb = 12.0;
+
+        private PreDspSettings settings;
+        private int selectedBand = 0;
+
+        internal EqGraphPanel()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        }
+
+        internal void BindSettings(PreDspSettings s, int selectedBandIndex)
+        {
+            settings = s;
+            selectedBand = selectedBandIndex;
+            Invalidate();
+        }
+
+        internal int SelectedBand
+        {
+            get { return selectedBand; }
+            set { if (selectedBand != value) { selectedBand = value; Invalidate(); } }
+        }
+
+        private static float FreqToX(double hz, float left, float width)
+        {
+            double norm = Math.Log10(Math.Max(MinFreq, Math.Min(MaxFreq, hz)) / MinFreq) / Math.Log10(MaxFreq / MinFreq);
+            return left + (float)(norm * width);
+        }
+
+        private static float DbToY(double db, float top, float height)
+        {
+            double clamped = Math.Max(-MaxDb, Math.Min(MaxDb, db));
+            double norm = (MaxDb - clamped) / (2.0 * MaxDb);
+            return top + (float)(norm * height);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            float s = AurallisTheme.DpiScale(g);
+
+            Color parentBg = Parent != null && Parent.BackColor != Color.Transparent ? Parent.BackColor : AurallisTheme.BgCard;
+            g.Clear(parentBg);
+
+            var outer = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (var path = AurallisTheme.RoundedRect(outer, 8f * s))
+            using (var bg = new LinearGradientBrush(outer, Color.FromArgb(8, 12, 18), AurallisTheme.BgOled, LinearGradientMode.Vertical))
+            using (var border = new Pen(AurallisTheme.BorderOled, 1.1f))
+            {
+                g.FillPath(bg, path);
+                g.DrawPath(border, path);
+            }
+
+            float padL = 34f * s;
+            float padR = 14f * s;
+            float padT = 10f * s;
+            float padB = 20f * s;
+            float plotW = Math.Max(40f, Width - padL - padR);
+            float plotH = Math.Max(30f, Height - padT - padB);
+
+            using (var gridFont = AurallisTheme.MonoFont(7.4f))
+            using (var minorPen = new Pen(Color.FromArgb(20, 27, 40), 1f))
+            using (var majorPen = new Pen(Color.FromArgb(36, 46, 66), 1f))
+            using (var zeroPen = new Pen(Color.FromArgb(66, 82, 110), 1.1f))
+            {
+                // Logarithmic frequency grid lines (20 Hz .. 20 kHz)
+                double[] decades = new[] { 10.0, 100.0, 1000.0, 10000.0 };
+                for (int d = 0; d < decades.Length; d++)
+                {
+                    for (int m = 1; m <= 9; m++)
+                    {
+                        double f = decades[d] * m;
+                        if (f < MinFreq || f > MaxFreq) continue;
+                        float x = FreqToX(f, padL, plotW);
+                        g.DrawLine((m == 1 || f == MinFreq) ? majorPen : minorPen, x, padT, x, padT + plotH);
+                    }
+                }
+                float x20k = FreqToX(20000.0, padL, plotW);
+                g.DrawLine(majorPen, x20k, padT, x20k, padT + plotH);
+
+                // Horizontal dB lines (+10, +5, 0, -5, -10 dB)
+                int[] dbTicks = new[] { 10, 5, 0, -5, -10 };
+                for (int i = 0; i < dbTicks.Length; i++)
+                {
+                    float y = DbToY(dbTicks[i], padT, plotH);
+                    g.DrawLine(dbTicks[i] == 0 ? zeroPen : minorPen, padL, y, padL + plotW, y);
+                    string lbl = dbTicks[i] > 0 ? ("+" + dbTicks[i]) : dbTicks[i].ToString();
+                    TextRenderer.DrawText(g, lbl, gridFont,
+                        new Rectangle(2, (int)Math.Round(y - 7f * s), (int)Math.Round(padL - 5f * s), (int)Math.Round(14f * s)),
+                        AurallisTheme.TextMuted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                }
+
+                // Frequency axis labels (shifted left for generous midrange visibility)
+                var freqLabels = new[] {
+                    new KeyValuePair<double, string>(20.0, "20"),
+                    new KeyValuePair<double, string>(50.0, "50"),
+                    new KeyValuePair<double, string>(100.0, "100"),
+                    new KeyValuePair<double, string>(200.0, "200"),
+                    new KeyValuePair<double, string>(500.0, "500"),
+                    new KeyValuePair<double, string>(1000.0, "1k"),
+                    new KeyValuePair<double, string>(2000.0, "2k"),
+                    new KeyValuePair<double, string>(5000.0, "5k"),
+                    new KeyValuePair<double, string>(10000.0, "10k"),
+                    new KeyValuePair<double, string>(20000.0, "20k")
+                };
+                int lblY = (int)Math.Round(padT + plotH + 2f * s);
+                int lblH = Math.Max(12, Height - lblY - 1);
+                for (int i = 0; i < freqLabels.Length; i++)
+                {
+                    float x = FreqToX(freqLabels[i].Key, padL, plotW);
+                    int w = AurallisTheme.S(34f, s);
+                    TextRenderer.DrawText(g, freqLabels[i].Value, gridFont,
+                        new Rectangle((int)Math.Round(x - w / 2f), lblY, w, lblH),
+                        AurallisTheme.TextMuted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                }
+            }
+
+            if (settings == null) return;
+            var slot = settings.ActiveSlot();
+            bool enabled = settings.PeqEnabled;
+
+            int samples = Math.Max(140, Math.Min(360, (int)plotW));
+            var freqs = new double[samples];
+            var totalDb = new double[samples];
+            var selDb = new double[samples];
+            for (int i = 0; i < samples; i++)
+            {
+                double t = (double)i / (samples - 1);
+                freqs[i] = MinFreq * Math.Pow(MaxFreq / MinFreq, t);
+            }
+            slot.EvaluateResponseDb(freqs, totalDb, selDb, selectedBand);
+
+            var clipState = g.Save();
+            g.SetClip(new RectangleF(padL, padT, plotW, plotH));
+
+            float zeroY = DbToY(0.0, padT, plotH);
+
+            // Subtle selected-band highlight curve
+            if (enabled && selectedBand >= 0 && selectedBand < slot.Bands.Count && slot.Bands[selectedBand].Enabled)
+            {
+                var selPts = new PointF[samples];
+                for (int i = 0; i < samples; i++)
+                    selPts[i] = new PointF(FreqToX(freqs[i], padL, plotW), DbToY(selDb[i], padT, plotH));
+                using (var selPen = new Pen(Color.FromArgb(110, AurallisTheme.IceBlue), Math.Max(1.2f, 1.3f * s)))
+                    g.DrawLines(selPen, selPts);
+            }
+
+            // Combined EQ response curve + soft champagne-gold translucent fill
+            var pts = new PointF[samples];
+            for (int i = 0; i < samples; i++)
+                pts[i] = new PointF(FreqToX(freqs[i], padL, plotW), DbToY(totalDb[i], padT, plotH));
+
+            Color curveCol = enabled ? AurallisTheme.GoldBright : Color.FromArgb(92, 104, 124);
+            using (var fillPath = new GraphicsPath())
+            {
+                fillPath.AddLine(pts[0].X, zeroY, pts[0].X, pts[0].Y);
+                fillPath.AddLines(pts);
+                fillPath.AddLine(pts[samples - 1].X, pts[samples - 1].Y, pts[samples - 1].X, zeroY);
+                fillPath.CloseFigure();
+                using (var fillBrush = new SolidBrush(Color.FromArgb(enabled ? 36 : 16, curveCol)))
+                    g.FillPath(fillBrush, fillPath);
+            }
+            if (enabled)
+            {
+                using (var glowPen = new Pen(Color.FromArgb(48, AurallisTheme.Gold), Math.Max(4.0f, 4.5f * s)))
+                {
+                    glowPen.LineJoin = LineJoin.Round;
+                    g.DrawLines(glowPen, pts);
+                }
+            }
+            using (var curvePen = new Pen(curveCol, Math.Max(1.8f, 2.0f * s)))
+            {
+                curvePen.LineJoin = LineJoin.Round;
+                g.DrawLines(curvePen, pts);
+            }
+
+            // Numbered band nodes on the curve
+            using (var nodeFont = AurallisTheme.MonoFont(7.0f, FontStyle.Bold))
+            {
+                for (int i = 0; i < slot.Bands.Count; i++)
+                {
+                    var b = slot.Bands[i];
+                    if (!b.Enabled) continue;
+                    float nx = FreqToX(b.FreqHz, padL, plotW);
+                    double yDb = (b.Type == "LP" || b.Type == "HP") ? 0.0 : b.GainDb;
+                    float ny = DbToY(yDb, padT, plotH);
+                    bool isSel = (i == selectedBand);
+                    float nr = (isSel ? 7.0f : 5.5f) * s;
+                    Color nodeBg = !enabled ? Color.FromArgb(46, 54, 68)
+                                 : isSel ? AurallisTheme.IceBlue : AurallisTheme.Gold;
+                    using (var nb = new SolidBrush(Color.FromArgb(220, nodeBg)))
+                        g.FillEllipse(nb, nx - nr, ny - nr, nr * 2f, nr * 2f);
+                    using (var np = new Pen(AurallisTheme.BgOled, 1.2f))
+                        g.DrawEllipse(np, nx - nr, ny - nr, nr * 2f, nr * 2f);
+                    TextRenderer.DrawText(g, (i + 1).ToString(), nodeFont,
+                        new Rectangle((int)Math.Round(nx - nr), (int)Math.Round(ny - nr), (int)Math.Round(nr * 2f), (int)Math.Round(nr * 2f)),
+                        Color.FromArgb(10, 14, 20), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                }
+            }
+
+            g.Restore(clipState);
+        }
+    }
+
+    internal enum NavIconKind { Gear, Waveform, Home }
+
+    // Smartphone-style bottom navigation tab button with crisp custom vector icons
+    internal sealed class NavTabButton : Control
+    {
+        private readonly NavIconKind iconKind;
+        private bool activeTab;
+        private bool hovered;
+        private bool pressed;
+
+        internal NavTabButton(string name, string text, NavIconKind icon)
+        {
+            Name = name;
+            Text = text;
+            iconKind = icon;
+            DoubleBuffered = true;
+            Cursor = Cursors.Hand;
+            Font = AurallisTheme.UiBoldFont(9.0f);
+            TabStop = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
+                     ControlStyles.Selectable | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+        }
+
+        internal bool Active
+        {
+            get { return activeTab; }
+            set { if (activeTab != value) { activeTab = value; Invalidate(); } }
+        }
+
+        protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; pressed = false; Invalidate(); }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left && Enabled) { Focus(); pressed = true; Invalidate(); }
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (pressed) { pressed = false; Invalidate(); }
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (Enabled && (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter))
+            {
+                OnClick(EventArgs.Empty);
+                e.Handled = true;
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            float s = AurallisTheme.DpiScale(g);
+
+            Color parentBg = Parent != null && Parent.BackColor != Color.Transparent ? Parent.BackColor : AurallisTheme.BgHeader;
+            g.Clear(parentBg);
+
+            Color bg = activeTab ? Color.FromArgb(28, 35, 50)
+                     : pressed ? Color.FromArgb(18, 24, 35)
+                     : hovered ? Color.FromArgb(24, 30, 44)
+                     : Color.FromArgb(17, 22, 32);
+            Color border = activeTab ? Color.FromArgb(115, AurallisTheme.Gold)
+                         : hovered ? Color.FromArgb(72, 88, 114)
+                         : AurallisTheme.BorderSubtle;
+            Color fg = activeTab ? AurallisTheme.GoldBright
+                     : hovered ? AurallisTheme.TextPrimary
+                     : AurallisTheme.TextSecondary;
+
+            var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (var path = AurallisTheme.RoundedRect(rect, 8f * s))
+            using (var fill = new SolidBrush(bg))
+            using (var pen = new Pen(border, 1f))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(pen, path);
+            }
+
+            if (activeTab)
+            {
+                int barPad = AurallisTheme.S(14f, s);
+                float barH = Math.Max(2f, 2.2f * s);
+                using (var gp = new SolidBrush(AurallisTheme.Gold))
+                    g.FillRectangle(gp, barPad, 1f, Math.Max(10, Width - barPad * 2), barH);
+            }
+
+            float iconSz = 16f * s;
+            var txtSz = TextRenderer.MeasureText(g, Text, Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            float gap = 7f * s;
+            float totalW = iconSz + gap + txtSz.Width;
+            float startX = Math.Max(8f * s, (Width - totalW) / 2f);
+            float iconCy = Height / 2f;
+            float iconCx = startX + iconSz / 2f;
+
+            DrawIcon(g, iconCx, iconCy, iconSz, fg, s);
+
+            int textX = (int)Math.Round(startX + iconSz + gap);
+            TextRenderer.DrawText(g, Text, Font,
+                new Rectangle(textX, 0, Math.Max(10, Width - textX - AurallisTheme.S(6f, s)), Height),
+                fg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        private void DrawIcon(Graphics g, float cx, float cy, float sz, Color col, float s)
+        {
+            using (var pen = new Pen(col, Math.Max(1.4f, 1.6f * s)))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+
+                if (iconKind == NavIconKind.Gear)
+                {
+                    float rOut = sz * 0.44f;
+                    float rIn = sz * 0.30f;
+                    float rHole = sz * 0.16f;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        double a = i * Math.PI / 4.0;
+                        g.DrawLine(pen,
+                            cx + (float)(Math.Cos(a) * rIn), cy + (float)(Math.Sin(a) * rIn),
+                            cx + (float)(Math.Cos(a) * rOut), cy + (float)(Math.Sin(a) * rOut));
+                    }
+                    g.DrawEllipse(pen, cx - rIn, cy - rIn, rIn * 2f, rIn * 2f);
+                    g.DrawEllipse(pen, cx - rHole, cy - rHole, rHole * 2f, rHole * 2f);
+                }
+                else if (iconKind == NavIconKind.Waveform)
+                {
+                    float half = sz * 0.46f;
+                    var pts = new[] {
+                        new PointF(cx - half, cy + sz * 0.06f),
+                        new PointF(cx - half * 0.62f, cy + sz * 0.06f),
+                        new PointF(cx - half * 0.34f, cy - sz * 0.36f),
+                        new PointF(cx + half * 0.02f, cy + sz * 0.36f),
+                        new PointF(cx + half * 0.36f, cy - sz * 0.24f),
+                        new PointF(cx + half * 0.64f, cy + sz * 0.06f),
+                        new PointF(cx + half, cy + sz * 0.06f)
+                    };
+                    g.DrawLines(pen, pts);
+                }
+                else // Home
+                {
+                    float w = sz * 0.44f;
+                    float h = sz * 0.40f;
+                    // Roof
+                    g.DrawLines(pen, new[] {
+                        new PointF(cx - w, cy - h * 0.05f),
+                        new PointF(cx, cy - h),
+                        new PointF(cx + w, cy - h * 0.05f)
+                    });
+                    // Walls & floor
+                    float bw = w * 0.72f;
+                    g.DrawLines(pen, new[] {
+                        new PointF(cx - bw, cy - h * 0.18f),
+                        new PointF(cx - bw, cy + h),
+                        new PointF(cx + bw, cy + h),
+                        new PointF(cx + bw, cy - h * 0.18f)
+                    });
+                }
+            }
         }
     }
 }
