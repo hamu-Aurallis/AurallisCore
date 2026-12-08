@@ -228,9 +228,16 @@ namespace AurallisCore.Desktop
         public double ConvGainDb = 0.0;
 
         public string Crossfeed = ""; // legacy migration field
-        public int CrossfeedLevel;    // 0 (OFF) .. 10 (Max), 5 = BS2B Standard
+        public int CrossfeedLevel;    // 0 (OFF) .. 10 (Max), 5 = Standard
+        public int CrossfeedMode;     // 0 = BS2B Standard, 1 = Advanced ITD
+        public bool NosSincComp;      // NOS DAC linear-phase inverse-sinc roll-off compensation
         public double BalanceDb = 0.0;   // -6.0 .. +6.0
         public bool InvertPolarity;
+
+        public bool LoudnessEnabled;
+        public double LoudnessBassDb = 6.0;    // 0.0 .. 10.0
+        public double LoudnessTrebleDb = 4.0;  // 0.0 .. 10.0
+        public double LoudnessVolRefDb = -5.0; // -60.0 .. 0.0
 
         internal void Normalize()
         {
@@ -262,8 +269,23 @@ namespace AurallisCore.Desktop
             }
             if (CrossfeedLevel < 0) CrossfeedLevel = 0;
             if (CrossfeedLevel > 10) CrossfeedLevel = 10;
+            CrossfeedMode = (CrossfeedMode == 1) ? 1 : 0;
             if (Double.IsNaN(BalanceDb) || Double.IsInfinity(BalanceDb)) BalanceDb = 0.0;
             BalanceDb = Math.Round(Math.Max(-6.0, Math.Min(6.0, BalanceDb)) * 10.0) / 10.0;
+            if (Double.IsNaN(LoudnessBassDb) || Double.IsInfinity(LoudnessBassDb)) LoudnessBassDb = 6.0;
+            LoudnessBassDb = Math.Round(Math.Max(0.0, Math.Min(10.0, LoudnessBassDb)) * 10.0) / 10.0;
+            if (Double.IsNaN(LoudnessTrebleDb) || Double.IsInfinity(LoudnessTrebleDb)) LoudnessTrebleDb = 4.0;
+            LoudnessTrebleDb = Math.Round(Math.Max(0.0, Math.Min(10.0, LoudnessTrebleDb)) * 10.0) / 10.0;
+            if (Double.IsNaN(LoudnessVolRefDb) || Double.IsInfinity(LoudnessVolRefDb)) LoudnessVolRefDb = -5.0;
+            LoudnessVolRefDb = Math.Round(Math.Max(-60.0, Math.Min(0.0, LoudnessVolRefDb)) * 10.0) / 10.0;
+        }
+
+        internal double ComputeLoudnessFactor(double volumeDb)
+        {
+            if (!LoudnessEnabled) return 0.0;
+            double drop = LoudnessVolRefDb - volumeDb;
+            if (drop <= 0.0) return 0.0;
+            return Math.Max(0.0, Math.Min(1.0, drop / 20.0));
         }
 
         internal PeqPresetSlot ActiveSlot()
@@ -291,7 +313,10 @@ namespace AurallisCore.Desktop
             var tags = new List<string>();
             if (HasActivePeq()) tags.Add("PEQ");
             if (ConvEnabled && !String.IsNullOrWhiteSpace(ConvPath)) tags.Add("Conv");
-            if (CrossfeedLevel > 0) tags.Add("XFeed " + CrossfeedLevel.ToString(CultureInfo.InvariantCulture));
+            if (LoudnessEnabled) tags.Add("Loud");
+            if (CrossfeedLevel > 0)
+                tags.Add((CrossfeedMode == 1 ? "XFeed-ITD " : "XFeed ") + CrossfeedLevel.ToString(CultureInfo.InvariantCulture));
+            if (NosSincComp) tags.Add("NOS-Sinc");
             if (Math.Abs(BalanceDb) > 1e-6) tags.Add("Bal");
             if (InvertPolarity) tags.Add("Inv180");
             return String.Join(" · ", tags.ToArray());
@@ -308,8 +333,14 @@ namespace AurallisCore.Desktop
                 ConvPath = ConvPath,
                 ConvGainDb = ConvGainDb,
                 CrossfeedLevel = CrossfeedLevel,
+                CrossfeedMode = CrossfeedMode,
+                NosSincComp = NosSincComp,
                 BalanceDb = BalanceDb,
-                InvertPolarity = InvertPolarity
+                InvertPolarity = InvertPolarity,
+                LoudnessEnabled = LoudnessEnabled,
+                LoudnessBassDb = LoudnessBassDb,
+                LoudnessTrebleDb = LoudnessTrebleDb,
+                LoudnessVolRefDb = LoudnessVolRefDb
             };
             for (int i = 0; i < PeqSlots.Count; i++)
                 copy.PeqSlots.Add(PeqSlots[i].Clone());
@@ -384,8 +415,14 @@ namespace AurallisCore.Desktop
             sb.AppendLine("conv_path=" + (settings.ConvPath ?? "").Replace("\r", "").Replace("\n", ""));
             sb.AppendLine("conv_gain_db=" + settings.ConvGainDb.ToString("0.0", inv));
             sb.AppendLine("crossfeed=" + settings.CrossfeedLevel.ToString(inv));
+            sb.AppendLine("crossfeed_mode=" + (settings.CrossfeedMode == 1 ? "itd" : "bs2b"));
+            sb.AppendLine("nos_sinc_comp=" + (settings.NosSincComp ? "1" : "0"));
             sb.AppendLine("balance_db=" + settings.BalanceDb.ToString("0.0", inv));
             sb.AppendLine("invert_polarity=" + (settings.InvertPolarity ? "1" : "0"));
+            sb.AppendLine("loudness_enabled=" + (settings.LoudnessEnabled ? "1" : "0"));
+            sb.AppendLine("loudness_bass_db=" + settings.LoudnessBassDb.ToString("0.0", inv));
+            sb.AppendLine("loudness_treble_db=" + settings.LoudnessTrebleDb.ToString("0.0", inv));
+            sb.AppendLine("loudness_vol_ref_db=" + settings.LoudnessVolRefDb.ToString("0.0", inv));
 
             string temp = EngineCfgPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try

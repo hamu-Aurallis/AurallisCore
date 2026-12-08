@@ -2,7 +2,7 @@
 
 **English** | **[日本語 (Japanese)](README.ja.md)**
 
-[![Version](https://img.shields.io/badge/release-v1.1.0-d4b06c?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v1.2.0-d4b06c?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1b2434?style=flat-square)](#system-requirements)
 [![License](https://img.shields.io/badge/license-GPLv3-34d399?style=flat-square)](LICENSE)
 [![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64-7ab2f5?style=flat-square)](#why-aurallis-core)
@@ -12,7 +12,7 @@
 
 **Aurallis Core** is an open-source (GPLv3) Windows real-time audio DSP engine and bit-perfect virtual ASIO driver. It receives stereo PCM from music players such as Qobuz, foobar2000, or Roon, performs studio-grade **1-bit DSD modulation (up to DSD512)** or **high-precision PCM upsampling (up to 705.6 / 768 kHz)** entirely in 64-bit double precision (`FP64`), and streams directly to your USB DAC via Native ASIO or WASAPI Exclusive.
 
-![Aurallis Core 1.1.0 Main Interface](docs/images/aurallis-main-en.png)
+![Aurallis Core 1.2.0 Main Interface](docs/images/aurallis-main-en.png)
 
 ---
 
@@ -26,11 +26,12 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
   - **Non-LTI Adaptive Transient Hybrid (`aura-analog-adaptive-transient`)**: Combines `-220 dB` DPSS precision on steady tones with zero-phase, ultra-low-overshoot (`5.47%`) non-ringing Gaussian response on musical transients — zero CCIF distortion on steady signals, razor-sharp realism on percussion and plucked strings.
   - **4.19-Million-Tap NUPOLS (`aura-sinc-4m-nupols`)**: Non-uniform partitioned FFT convolution reaching **`-252.1 dB`** stopband rejection with optional GPU acceleration.
 - **`Aurallis7` Look-Ahead Trellis DSD Modulator (AVX-512 & Hybrid `Aurallis7-*-AVX2`)**: Unlike conventional 1-step greedy delta-sigma modulators, `Aurallis7` tracks up to **8 parallel beam candidates** and looks **48–64 bits into the future** to pick the optimal 1-bit stream — achieving **> 229 dB audible-band dynamic range**, **< 1 dB noise floor modulation (NFM)**, and **zero overload resets** in real time. New in v1.1.0, **`Aurallis7-256-AVX2` (`2.91x`)** and **`Aurallis7-512-AVX2` (`1.39x`)** bring real-time DSD256/DSD512 trellis modulation to pure AVX2 CPUs.
-- **64-Bit FP64 Pre-DSP Suite (ADI-2-Style Workspace)**: Live 12-band Parametric EQ (10 renameable preset slots, Auto-Preamp, Equalizer APO / AutoEQ `.txt` & XML import/export), 64-bit partitioned FFT WAV convolution, 10-step complementary BS2B headphone crossfeed (`0..10`, `5 = BS2B Standard`), L/R balance, and `180°` polarity invert — all hot-swappable with 12 ms crossfade.
+- **64-Bit FP64 Pre-DSP Suite (ADI-2-Style Workspace)**: Live 12-band Parametric EQ (10 renameable preset slots, Auto-Preamp, Equalizer APO / AutoEQ `.txt` & XML import/export), **ISO 226 Dynamic Loudness** (volume-coupled bass/treble compensation), 64-bit partitioned FFT WAV convolution, selectable 10-step **BS2B Standard / Advanced ITD** headphone crossfeed, **NOS DAC linear-phase Sinc roll-off compensation**, L/R balance, and `180°` polarity invert — all hot-swappable with 12 ms crossfade.
+- **Built-In Direct FP64 Music Player (`Aurallis Core Player`, `PLAYER` tab)**: Plays WAV, AIFF, DSF (DSD64–DSD512), FLAC, MP3, M4A (ALAC/AAC), WMA, and OGG directly through the FP64 Pre-DSP -> FIR -> Modulator -> DAC pipeline without the virtual ASIO driver — featuring cover-art album grid, large-jacket album detail view (with mouse Back navigation), album-grouped track list, Qobuz-style playlist view with `⋮` menus and drag-to-reorder editing, and automatic multi-encoding tag/artwork detection.
 - **High-Precision PCM Upsampling (Up to 768 kHz)**: Reuse every filter with 24-bit or 32-bit output and a **15th-order multi-bit noise shaper** (`shaper-15`, **225.7 dB DR20** at 24-bit / 705.6 kHz).
 - **Multi-Vendor FP64 GPU Offload**: Supports both **NVIDIA CUDA** and **OpenCL FP64 (`cl_khr_fp64`)** for AMD Radeon (RDNA2+), Intel Arc B-Series, and legacy GeForce GPUs, with seamless automatic CPU fallback.
 - **Windows 11 Hybrid CPU Real-Time QoS**: Prevents EcoQoS throttling on Intel Core Ultra 200S / 12th–14th Gen hybrid CPUs using `HighQoS`, dynamic `EfficiencyClass` P-core CPU Set pinning (untouched on homogeneous Ryzen CPUs), MMCSS `"Pro Audio"` thread priority, and a 1.0 ms high-resolution waitable timer.
-- **Hardware-Inspired 3-View Dark UI (English & Japanese)**: Integrated bottom navigation (`Settings` · `PEQ / DSP` · `HOME`), front-panel OLED signal path with live conversion speed readout (`SPEED x.xx`), latency-synchronized **32-band real-time FFT spectrum analyzer**, live `0.1 dB` FP64 rotary volume & mute, live filter/modulator hot-swap, system tray & auto-reconnect, and serverless GitHub Releases self-update.
+- **Hardware-Inspired 4-View Dark UI (English & Japanese)**: Integrated bottom navigation (`Settings` · `PEQ / DSP` · `HOME` · `PLAYER`), front-panel OLED signal path with live conversion speed readout (`SPEED x.xx`), latency-synchronized **32-band real-time FFT spectrum analyzer with ADI-2-style 2 s peak-hold L/R dB & `OVR` clip alert**, `-99.0..0.0 dB` FP64 Precision Digital Volume rotary dial, live filter/modulator hot-swap, system tray & auto-reconnect, and serverless GitHub Releases self-update.
 
 ### Documentation
 
@@ -40,7 +41,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 | **[FILTER_AND_MODULATOR_GUIDE.md](FILTER_AND_MODULATOR_GUIDE.md)** | Full Japanese filter, modulator & PCM shaper guide (日本語) |
 | **[REFERENCE_DSP.md](REFERENCE_DSP.md)** | Technical specifications & digital audit measurements (`aura-*`, `Aurallis7`, GPU FP64, QoS, FFT) |
 | **[FILTERS.md](FILTERS.md)** | Specifications for cascaded polyphase Sinc (`casc-sinc-*`), long FFT Sinc (`sinc-64k..4m`), and 1-loop ΔΣ modulators |
-| **[CHANGELOG.md](CHANGELOG.md)** | Release history & v1.1.0 release notes |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history & v1.2.0 release notes |
 
 ---
 
@@ -58,7 +59,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 ## Quick Start (4 Steps)
 
 ### Step 1: Download & Extract to a Permanent Folder
-1. Download `AurallisCore-1.1.0-win-x64.zip` from the **Releases** page.
+1. Download `AurallisCore-1.2.0-win-x64.zip` from the **Releases** page.
 2. Right-click the ZIP → **Properties** → check **Unblock** (if shown) → **OK**.
 3. Extract to a permanent location such as `C:\Tools\AurallisCore`.
    > *Note*: Registering the virtual ASIO driver records the absolute path to `bin\AurallisCoreDriver.dll`. If you move the folder later, simply re-run Step 3.

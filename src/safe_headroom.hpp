@@ -26,6 +26,7 @@ public:
 
             const auto peak=peak_of(tail.frames);
             peak_=std::max(peak_,peak);
+            live_peak_=std::max(live_peak_,peak);
             tail.ceiling=peak>threshold_?threshold_/peak:1.;
             used_=0;
             if (++queued_>attack_) publish(emit);
@@ -33,12 +34,19 @@ public:
     }
     double peak() const { return peak_; }
     double reduction_db() const { return minimum_<1.?-20.*std::log10(minimum_):0.; }
+    void take_live(double& out_peak,double& out_gr_db) {
+        out_peak=live_peak_;
+        out_gr_db=live_min_gain_<1.?-20.*std::log10(live_min_gain_):0.;
+        live_peak_=0.;
+        live_min_gain_=1.;
+    }
 
 private:
     static constexpr size_t block=512;
     struct Slot { std::array<Frame,block> frames; double ceiling=1.; };
     unsigned attack_,hold_limit_,hold_=0;
     double release_,threshold_,gain_=1.,minimum_=1.,peak_=0.;
+    double live_peak_=0.,live_min_gain_=1.;
     size_t read_=0,queued_=0,used_=0;
     std::vector<Slot> queue_;
     Slot pending_;
@@ -78,6 +86,7 @@ private:
         const double planned=slope<0?start+slope:hold_?start:start+(1.-start)*release_;
         const double end=std::min({front.ceiling,next.ceiling,planned});
         minimum_=std::min({minimum_,start,end});
+        live_min_gain_=std::min({live_min_gain_,start,end});
 
         const double delta=pending_end_-pending_start_;
         const double slope_at_knot=tangent(delta,end-start);

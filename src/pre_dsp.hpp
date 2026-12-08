@@ -41,9 +41,29 @@ struct PreDspConfig {
     std::string conv_path; // UTF-8 path to WAV impulse response
     double conv_gain_db = 0.0;
 
-    int crossfeed_level = 0; // 0 (OFF) .. 10 (Max), 5 = BS2B Standard (700 Hz / 4.5 dB)
+    int crossfeed_level = 0; // 0 (OFF) .. 10 (Max), 5 = Standard
+    int crossfeed_mode = 0;  // 0 = BS2B Standard, 1 = Advanced ITD (head-shadow + fractional interaural time delay)
+    bool nos_sinc_comp = false; // Linear-phase FP64 inverse-sinc roll-off compensation for NOS DACs
     double balance_db = 0.0; // -6.0 .. +6.0 dB (<0 shifts left by attenuating R, >0 shifts right by attenuating L)
     bool invert_polarity = false;
+
+    // ISO 226 Dynamic Loudness Compensation (coupled to main FP64 volume dial over a 20 dB ramp below vol_ref_db)
+    bool loudness_enabled = false;
+    double loudness_bass_db = 6.0;    // 0.0 .. 10.0 dB max bass boost at vol_ref - 20 dB (95 Hz low-shelf, Q=0.55)
+    double loudness_treble_db = 4.0;  // 0.0 .. 10.0 dB max treble boost at vol_ref - 20 dB (9.5 kHz high-shelf, Q=0.55)
+    double loudness_vol_ref_db = -5.0; // -60.0 .. 0.0 dB reference level where loudness boost is 0 dB
+
+    double loudness_factor(double volume_db) const {
+        if (!loudness_enabled) return 0.0;
+        const double drop = loudness_vol_ref_db - volume_db;
+        if (drop <= 0.0) return 0.0;
+        return std::clamp(drop / 20.0, 0.0, 1.0);
+    }
+
+    bool has_active_loudness(double volume_db) const {
+        const double f = loudness_factor(volume_db);
+        return f > 1e-4 && (loudness_bass_db * f > 0.01 || loudness_treble_db * f > 0.01);
+    }
 
     bool has_active_peq() const {
         if (!peq_enabled) return false;
@@ -60,14 +80,16 @@ struct PreDspConfig {
         return conv_enabled && !conv_path.empty();
     }
 
-    bool is_bypass() const {
+    bool is_bypass(double volume_db = -3.0) const {
         return !has_active_peq() && !has_active_conv() &&
+               !has_active_loudness(volume_db) &&
                crossfeed_level <= 0 &&
+               !nos_sinc_comp &&
                std::abs(balance_db) <= 1e-6 &&
                !invert_polarity;
     }
 
-    std::string summary() const {
+    std::string summary(double volume_db = -3.0) const {
         std::string s;
         const auto add = [&](const std::string& tag) {
             if (!s.empty()) s += " · ";
@@ -75,7 +97,10 @@ struct PreDspConfig {
         };
         if (has_active_peq()) add("PEQ");
         if (has_active_conv()) add("Conv");
-        if (crossfeed_level > 0) add("XFeed " + std::to_string(crossfeed_level));
+        if (loudness_enabled) add(has_active_loudness(volume_db) ? "Loud" : "Loud(0dB)");
+        if (crossfeed_level > 0)
+            add((crossfeed_mode == 1 ? "XFeed-ITD " : "XFeed ") + std::to_string(crossfeed_level));
+        if (nos_sinc_comp) add("NOS-Sinc");
         if (std::abs(balance_db) > 1e-6) add("Bal");
         if (invert_polarity) add("Inv180");
         return s;
@@ -112,8 +137,16 @@ struct PreDspConfig {
                     else if (val == "warm") cfg.crossfeed_level = 1;
                     else if (val == "off") cfg.crossfeed_level = 0;
                     else cfg.crossfeed_level = std::clamp(std::stoi(val), 0, 10);
+                } else if (key == "crossfeed_mode") {
+                    cfg.crossfeed_mode = (val == "itd" || val == "1") ? 1 : 0;
+                } else if (key == "nos_sinc_comp") {
+                    cfg.nos_sinc_comp = (val == "1" || val == "true");
                 } else if (key == "balance_db") cfg.balance_db = std::clamp(std::stod(val), -6.0, 6.0);
                 else if (key == "invert_polarity") cfg.invert_polarity = (val == "1" || val == "true");
+                else if (key == "loudness_enabled") cfg.loudness_enabled = (val == "1" || val == "true");
+                else if (key == "loudness_bass_db") cfg.loudness_bass_db = std::clamp(std::stod(val), 0.0, 10.0);
+                else if (key == "loudness_treble_db") cfg.loudness_treble_db = std::clamp(std::stod(val), 0.0, 10.0);
+                else if (key == "loudness_vol_ref_db") cfg.loudness_vol_ref_db = std::clamp(std::stod(val), -60.0, 0.0);
                 else if (key == "band") {
                     // Format: enabled,type,freq,gain,q
                     std::array<std::string, 5> parts{};
@@ -236,28 +269,45 @@ struct Biquad64 {
     }
 };
 
-// Exact complementary Bauer / Meier stereophonic-to-binaural 64-bit crossfeed (Levels 0..10):
-// - Level 0: OFF
-// - Level 1..4: subtle to natural crossfeed (9.5 / 8.0 / 6.7 / 5.5 dB ILD @ 700 Hz)
-// - Level 5: BS2B Standard (700 Hz / 4.5 dB ILD)
-// - Level 6..10: progressively stronger near-field / studio speaker crossfeed (3.6..1.0 dB ILD, 750..1300 Hz)
-// - Mono / center-panned signals sum to H_direct(z) + H_cross(z) == 1.0 at ALL frequencies (zero vocal coloration).
+// Dual-mode 64-bit Crossfeed (Levels 0..10):
+// - Mode 0 (BS2B Standard): exact complementary 1st-order Bauer/BS2B shelf crossfeed (zero mono coloration at all frequencies).
+// - Mode 1 (Advanced ITD): 2-pole acoustic head-shadow low-pass + exact sub-sample fractional Interaural Time Delay
+//   (180..315 us, 250 us at level 5) via 4-point cubic Hermite interpolation, with DC/bass mono energy preserved at 0.0 dB.
 class Crossfeed64 {
 public:
-    Crossfeed64(int level, unsigned fs) : level_(std::clamp(level, 0, 10)) {
+    Crossfeed64(int level, unsigned fs, int mode = 0)
+        : level_(std::clamp(level, 0, 10)), mode_(mode == 1 ? 1 : 0) {
         if (level_ == 0 || fs < 8000) return;
-        constexpr std::array<double, 11> fcut_tbl = {
+        constexpr std::array<double, 11> fcut_bs2b = {
             0.0, 700.0, 700.0, 700.0, 700.0, 700.0, 750.0, 850.0, 950.0, 1100.0, 1300.0
+        };
+        constexpr std::array<double, 11> fcut_itd = {
+            0.0, 650.0, 670.0, 690.0, 710.0, 730.0, 800.0, 900.0, 1020.0, 1180.0, 1380.0
         };
         constexpr std::array<double, 11> feed_tbl = {
             0.0, 9.5, 8.0, 6.7, 5.5, 4.5, 3.6, 2.8, 2.1, 1.5, 1.0
         };
-        const double fcut = fcut_tbl[static_cast<size_t>(level_)];
+        constexpr std::array<double, 11> itd_us_tbl = {
+            0.0, 180.0, 200.0, 220.0, 235.0, 250.0, 265.0, 280.0, 295.0, 305.0, 315.0
+        };
+        const double fcut = (mode_ == 1 ? fcut_itd : fcut_bs2b)[static_cast<size_t>(level_)];
         const double feed_db = feed_tbl[static_cast<size_t>(level_)];
         const double a_feed = std::pow(10.0, feed_db / 20.0);
         g_cross_ = 1.0 / (a_feed + 1.0);
         x_pole_ = std::exp(-2.0 * std::numbers::pi * fcut / double(fs));
         b_lp_ = 1.0 - x_pole_;
+
+        if (mode_ == 1) {
+            const double delay_s = itd_us_tbl[static_cast<size_t>(level_)] * 1e-6 * double(fs);
+            delay_int_ = static_cast<size_t>(std::floor(delay_s));
+            delay_frac_ = delay_s - double(delay_int_);
+            size_t ring_sz = 16;
+            while (ring_sz < delay_int_ + 8) ring_sz <<= 1;
+            delay_mask_ = ring_sz - 1;
+            delay_l_.assign(ring_sz, 0.0);
+            delay_r_.assign(ring_sz, 0.0);
+            delay_pos_ = 0;
+        }
     }
 
     bool active() const { return level_ > 0; }
@@ -266,16 +316,122 @@ public:
         if (level_ == 0) return in;
         lp_l_ = b_lp_ * in.l + x_pole_ * lp_l_;
         lp_r_ = b_lp_ * in.r + x_pole_ * lp_r_;
-        const double out_l = in.l + g_cross_ * (lp_r_ - lp_l_);
-        const double out_r = in.r + g_cross_ * (lp_l_ - lp_r_);
+        if (mode_ == 0) {
+            const double out_l = in.l + g_cross_ * (lp_r_ - lp_l_);
+            const double out_r = in.r + g_cross_ * (lp_l_ - lp_r_);
+            return {out_l, out_r};
+        }
+        // Mode 1: 2-pole head-shadow low-pass + fractional ITD delay
+        lp2_l_ = b_lp_ * lp_l_ + x_pole_ * lp2_l_;
+        lp2_r_ = b_lp_ * lp_r_ + x_pole_ * lp2_r_;
+        delay_l_[delay_pos_] = lp2_l_;
+        delay_r_[delay_pos_] = lp2_r_;
+        const double del_l = read_hermite(delay_l_);
+        const double del_r = read_hermite(delay_r_);
+        delay_pos_ = (delay_pos_ + 1) & delay_mask_;
+        const double out_l = in.l - g_cross_ * lp2_l_ + g_cross_ * del_r;
+        const double out_r = in.r - g_cross_ * lp2_r_ + g_cross_ * del_l;
         return {out_l, out_r};
     }
 private:
+    double read_hermite(const std::vector<double>& buf) const noexcept {
+        // 4-point cubic Hermite interpolation at exact fractional delay (delay_int_ + delay_frac_)
+        const size_t i0 = (delay_pos_ - delay_int_) & delay_mask_;
+        const size_t im1 = (i0 + 1) & delay_mask_;
+        const size_t i1 = (i0 - 1) & delay_mask_;
+        const size_t i2 = (i0 - 2) & delay_mask_;
+        const double y_m1 = buf[im1], y0 = buf[i0], y1 = buf[i1], y2 = buf[i2];
+        const double t = delay_frac_;
+        const double c0 = y0;
+        const double c1 = 0.5 * (y1 - y_m1);
+        const double c2 = y_m1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+        const double c3 = 0.5 * (y2 - y_m1) + 1.5 * (y0 - y1);
+        return ((c3 * t + c2) * t + c1) * t + c0;
+    }
+
     int level_ = 0;
+    int mode_ = 0;
     double g_cross_ = 0.0;
     double x_pole_ = 0.0;
     double b_lp_ = 1.0;
     double lp_l_ = 0.0, lp_r_ = 0.0;
+    double lp2_l_ = 0.0, lp2_r_ = 0.0;
+    std::vector<double> delay_l_, delay_r_;
+    size_t delay_mask_ = 0, delay_pos_ = 0, delay_int_ = 0;
+    double delay_frac_ = 0.0;
+};
+
+// 65-tap linear-phase FP64 inverse-sinc FIR compensating Zero-Order Hold (NOS DAC) treble roll-off:
+// H(f) = (pi * f / fs) / sin(pi * f / fs) across 0 .. 0.4535*fs (+3.22 dB @ 20 kHz / 44.1 kHz,
+// +2.66 dB @ 20 kHz / 48 kHz, +0.74 dB @ 20 kHz / 88.2 kHz), smoothly tapered near Nyquist.
+class NosSincComp64 {
+public:
+    static constexpr size_t kTaps = 65;
+    static constexpr size_t kHalf = kTaps / 2;
+
+    explicit NosSincComp64(bool enabled, unsigned fs) : enabled_(enabled && fs >= 8000) {
+        if (!enabled_) return;
+        constexpr size_t N = 512;
+        std::array<double, N / 2 + 1> mag{};
+        for (size_t k = 0; k <= N / 2; ++k) {
+            const double fn = double(k) / double(N); // 0 .. 0.5 (f / fs)
+            if (k == 0) {
+                mag[k] = 1.0;
+            } else {
+                // Exact analytical 1 / sinc(f / fs) all the way to Nyquist (pi/2 = +3.92 dB, smooth & pole-free)
+                const double x = std::numbers::pi * fn;
+                mag[k] = x / std::sin(x);
+            }
+        }
+        // Analytical cosine-sum IDFT for symmetric zero-phase kernel + Kaiser window (beta=6.5)
+        const auto i0 = [](double x) {
+            double s = 1.0, t = 1.0;
+            const double x2 = 0.25 * x * x;
+            for (int m = 1; m <= 25; ++m) { t *= x2 / (double(m) * double(m)); s += t; }
+            return s;
+        };
+        constexpr double beta = 6.5;
+        const double inv_i0 = 1.0 / i0(beta);
+        double sum = 0.0;
+        for (size_t i = 0; i < kTaps; ++i) {
+            const int n = static_cast<int>(i) - static_cast<int>(kHalf);
+            double acc = mag[0] + mag[N / 2] * ((n & 1) ? -1.0 : 1.0);
+            for (size_t k = 1; k < N / 2; ++k) {
+                acc += 2.0 * mag[k] * std::cos(2.0 * std::numbers::pi * double(k) * double(n) / double(N));
+            }
+            const double r = double(n) / double(kHalf);
+            const double win = i0(beta * std::sqrt(std::max(0.0, 1.0 - r * r))) * inv_i0;
+            taps_[i] = (acc / double(N)) * win;
+            sum += taps_[i];
+        }
+        const double norm = (sum > 0.0) ? (1.0 / sum) : 1.0;
+        for (double& c : taps_) c *= norm;
+        hist_.fill({0.0, 0.0});
+        pos_ = 0;
+    }
+
+    bool active() const { return enabled_; }
+
+    Frame process(Frame in) noexcept {
+        if (!enabled_) return in;
+        hist_[pos_] = in;
+        double acc_l = 0.0, acc_r = 0.0;
+        size_t idx = pos_;
+        for (size_t k = 0; k < kTaps; ++k) {
+            const double c = taps_[k];
+            acc_l += hist_[idx].l * c;
+            acc_r += hist_[idx].r * c;
+            idx = (idx == 0) ? (kTaps - 1) : (idx - 1);
+        }
+        pos_ = (pos_ + 1 == kTaps) ? 0 : (pos_ + 1);
+        return {acc_l, acc_r};
+    }
+
+private:
+    bool enabled_ = false;
+    std::array<double, kTaps> taps_{};
+    std::array<Frame, kTaps> hist_{};
+    size_t pos_ = 0;
 };
 
 struct WavImpulse {
@@ -523,18 +679,26 @@ private:
 
 class PreDspInstance {
 public:
-    PreDspInstance(const PreDspConfig& cfg, unsigned fs)
-        : bypass_(cfg.is_bypass()),
-          peq_active_(cfg.has_active_peq()),
+    PreDspInstance(const PreDspConfig& cfg, unsigned fs, double volume_db = -3.0)
+        : bypass_(cfg.is_bypass(volume_db)),
+          peq_active_(cfg.has_active_peq() || cfg.has_active_loudness(volume_db)),
           peq_preamp_(cfg.has_active_peq() ? std::pow(10.0, cfg.peq_preamp_db / 20.0) : 1.0),
-          crossfeed_(cfg.crossfeed_level, fs) {
-        if (peq_active_) {
+          crossfeed_(cfg.crossfeed_level, fs, cfg.crossfeed_mode),
+          nos_comp_(cfg.nos_sinc_comp, fs) {
+        if (cfg.has_active_peq()) {
             for (const auto& b : cfg.peq_bands) {
                 if (!b.enabled) continue;
                 if (b.type != PeqType::low_pass && b.type != PeqType::high_pass && std::abs(b.gain_db) < 1e-6)
                     continue;
                 biquads_.push_back(Biquad64::design(b, fs));
             }
+        }
+        if (cfg.has_active_loudness(volume_db)) {
+            const double f = cfg.loudness_factor(volume_db);
+            const double bass = cfg.loudness_bass_db * f;
+            const double treb = cfg.loudness_treble_db * f;
+            if (bass > 0.01) biquads_.push_back(Biquad64::design({true, PeqType::low_shelf, 95.0, bass, 0.55}, fs));
+            if (treb > 0.01) biquads_.push_back(Biquad64::design({true, PeqType::high_shelf, 9500.0, treb, 0.55}, fs));
         }
         if (cfg.has_active_conv()) {
             try {
@@ -553,7 +717,7 @@ public:
             gain_l_ = -gain_l_;
             gain_r_ = -gain_r_;
         }
-        if (!peq_active_ && !convolver_ && !crossfeed_.active() && gain_l_ == 1.0 && gain_r_ == 1.0)
+        if (!peq_active_ && !convolver_ && !crossfeed_.active() && !nos_comp_.active() && gain_l_ == 1.0 && gain_r_ == 1.0)
             bypass_ = true;
     }
 
@@ -574,10 +738,12 @@ public:
             convolver_->process_in_place(frames);
         }
         const bool do_xf = crossfeed_.active();
+        const bool do_nos = nos_comp_.active();
         const bool do_bal = (gain_l_ != 1.0 || gain_r_ != 1.0);
-        if (do_xf || do_bal) {
+        if (do_xf || do_nos || do_bal) {
             for (auto& f : frames) {
                 if (do_xf) f = crossfeed_.process(f);
+                if (do_nos) f = nos_comp_.process(f);
                 if (do_bal) {
                     f.l *= gain_l_;
                     f.r *= gain_r_;
@@ -595,6 +761,7 @@ private:
     size_t conv_taps_ = 0;
     std::string conv_error_;
     Crossfeed64 crossfeed_;
+    NosSincComp64 nos_comp_;
     double gain_l_ = 1.0, gain_r_ = 1.0;
 };
 
@@ -603,11 +770,12 @@ private:
 // Full 64-bit FP64 Pre-DSP pipeline with smooth 12 ms crossfade on live updates.
 class PreDspProcessor {
 public:
-    void configure(const PreDspConfig& cfg, unsigned sample_rate, bool smooth_transition) {
+    void configure(const PreDspConfig& cfg, unsigned sample_rate, bool smooth_transition, double volume_db = -3.0) {
         cfg_ = cfg;
         rate_ = sample_rate;
+        volume_db_ = volume_db;
         if (!rate_) return;
-        auto next = std::make_unique<detail::PreDspInstance>(cfg_, rate_);
+        auto next = std::make_unique<detail::PreDspInstance>(cfg_, rate_, volume_db_);
         if (!next->conv_error().empty())
             std::cout << "Convolution WAV skipped: " << next->conv_error() << "\n";
         if (smooth_transition && active_) {
@@ -623,16 +791,23 @@ public:
         }
     }
 
+    void update_volume(double volume_db) {
+        if (std::abs(volume_db - volume_db_) < 0.02) return;
+        volume_db_ = volume_db;
+        if (cfg_.loudness_enabled && rate_)
+            configure(cfg_, rate_, true, volume_db_);
+    }
+
     void reset_for_rate(unsigned sample_rate) {
         if (rate_ == sample_rate && active_) return;
-        configure(cfg_, sample_rate, false);
+        configure(cfg_, sample_rate, false, volume_db_);
     }
 
     bool bypass() const {
         return (!active_ || active_->bypass()) && !outgoing_;
     }
 
-    std::string summary() const { return cfg_.summary(); }
+    std::string summary() const { return cfg_.summary(volume_db_); }
     size_t conv_taps() const { return active_ ? active_->conv_taps() : 0; }
 
     std::span<const Frame> process(std::span<const Frame> input) {
@@ -666,6 +841,7 @@ public:
 private:
     PreDspConfig cfg_;
     unsigned rate_ = 0;
+    double volume_db_ = -3.0;
     std::unique_ptr<detail::PreDspInstance> active_, outgoing_;
     size_t xfade_pos_ = 0, xfade_len_ = 0;
     std::vector<Frame> buf_new_, buf_old_;

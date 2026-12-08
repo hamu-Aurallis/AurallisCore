@@ -82,6 +82,9 @@ public:
     uint64_t resets() const;
     double peak_linear() const;
     double peak_gain_reduction_db() const;
+    void take_live_meters(double& peak_dbtp, double& gr_db);
+    double fir_busy_seconds() const;
+    double mod_busy_seconds() const;
     bool parallel_modulation() const;
     unsigned pcm_active_shaper_order() const;
 private:

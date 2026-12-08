@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -162,10 +163,14 @@ struct ModulationPipeline::Impl {
     std::array<std::vector<uint8_t>,2> mono_output;
     ModulationStats published;
     bool in_flight=false;
+    std::array<double,2> last_sec_{0.,0.};
+    double total_mod_sec_=0.;
     std::unique_ptr<BlockWorker> worker,right_worker;
 
     template<unsigned Channel> void render_channel() {
+        const auto t0=std::chrono::steady_clock::now();
         trellis[Channel]->render(input,mono_output[Channel]);
+        last_sec_[Channel]=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
     }
 
     void publish_trellis(std::vector<BytePair>& out) {
@@ -184,6 +189,7 @@ struct ModulationPipeline::Impl {
     }
 
     void render() {
+        const auto t0=std::chrono::steady_clock::now();
         const auto skip=std::min<size_t>(discard,input.size());
         for (size_t i=0;i<skip;++i) stereo.bit(input[i]);
         discard-=static_cast<unsigned>(skip);
@@ -217,6 +223,7 @@ struct ModulationPipeline::Impl {
             partial.l|=(bits&1)<<used;
             partial.r|=(bits>>1)<<used++;
         }
+        last_sec_[0]=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
     }
 };
 
@@ -245,8 +252,11 @@ void ModulationPipeline::collect(std::vector<BytePair>& out) {
     if (!s.in_flight) return;
     if (s.worker) s.worker->wait();
     if (s.right_worker) s.right_worker->wait();
-    if (s.trellis[0]) s.publish_trellis(out);
-    else {
+    if (s.trellis[0]) {
+        s.total_mod_sec_+=s.right_worker?std::max(s.last_sec_[0],s.last_sec_[1]):(s.last_sec_[0]+s.last_sec_[1]);
+        s.publish_trellis(out);
+    } else {
+        s.total_mod_sec_+=s.last_sec_[0];
         out.swap(s.output);
         s.published={s.stereo.overloads,s.stereo.resets,s.stereo.peak()};
     }
@@ -254,4 +264,5 @@ void ModulationPipeline::collect(std::vector<BytePair>& out) {
 }
 const ModulationStats& ModulationPipeline::stats() const { return impl_->published; }
 bool ModulationPipeline::parallel() const { return impl_->worker!=nullptr; }
+double ModulationPipeline::busy_seconds() const { return impl_->total_mod_sec_; }
 }

@@ -2,6 +2,43 @@
 
 All notable changes to **Aurallis Core** are documented here.
 
+## [1.2.0] — Built-In Direct FP64 Music Player (`Aurallis Core Player`), Advanced ITD Crossfeed, NOS Sinc Compensation, ISO 226 Loudness & ADI-2-Style L/R dB / OVR Meter
+
+### English
+- **Built-In Direct FP64 Music Player (`Aurallis Core Player`, `PLAYER` tab)**:
+  - **Engine Direct File Playback (`--input player`)**: Bypasses the virtual ASIO driver to stream audio files directly into the end-to-end FP64 Pre-DSP -> FIR -> Modulator -> DAC pipeline, with native C++ bit-perfect decoders for **WAV** (8/16/24/32-bit PCM & 32/64-bit IEEE float), **AIFF/AIFC**, and **DSF** (1-bit DSD64–DSD512), plus Windows Media Foundation native-rate float decoding for **FLAC**, **MP3**, **M4A/ALAC/AAC**, **WMA**, and **OGG**.
+  - **Strict Mode Separation**: `Aurallis Core Player` operates strictly when the external virtual driver / loopback session is stopped, with clear amber notice banners and one-click stop actions on both `HOME` and `PLAYER`.
+  - **Smart Multi-Encoding Tag & Artwork Reader**: Automatic UTF-8 / Shift-JIS (CP932) / EUC-JP / UTF-16 / Windows-1252 detection across FLAC, WAV (`LIST/INFO` + `id3`), AIFF, DSF, MP3 (`ID3v2.2/2.3/2.4` + `ID3v1`), and M4A/MP4, plus embedded & folder cover art loading.
+  - **Modern Two-Pane Player UI & Enlarged Default Window (`1280 x 850`)**:
+    - Left pane with **Folders / Playlists** switcher (hierarchical folder browser + saved playlists with per-playlist `⋮` menu & M3U/M3U8 import/export).
+    - Right pane puts Now Playing / transport, live Spectrum Analyzer, and the live-synced FP64 rotary volume knob in a compact top deck, giving the spacious lower browser to a **Cover-Art Album Tile Grid** (with `Hi-Res` badges, per-album `⋮` menu, and drill-in **Large-Jacket Album Detail View** supporting `Back` button and **mouse Back button `XButton1`**), **Album-Grouped Track View** (TuneBrowser-style cover headers + per-row `⋮` menu), **Artists** split view, and a **Qobuz-style Playlist View** (left cover thumbnails, Title/Artist/Album/Format/Time columns, per-track `⋮` menu) with opt-in **Edit Mode** (`⋮ -> Edit Tracks & Order`, enabling right-edge **`＝` drag-to-reorder handles** and a `Done` button).
+- **ISO 226 Dynamic Loudness Compensation (`PEQ / DSP`)**: Coupled directly to the main FP64 digital volume dial over a smooth 20 dB ramp below `Vol-Ref` (`-60..0 dB`) with configurable `Bass` (`95 Hz` low-shelf, `0..+10 dB`) and `Treble` (`9.5 kHz` high-shelf, `0..+10 dB`) max boosts — bit-exact bypass at or above `Vol-Ref` and live 12 ms crossfade updates as you turn the volume knob.
+- **Advanced ITD Crossfeed & NOS DAC Sinc Roll-Off Compensation (`PEQ / DSP`)**:
+  - Selectable crossfeed mode (`BS2B Standard` vs `Advanced ITD` with 2-pole head-shadowing and sub-sample cubic Hermite fractional Interaural Time Delay `180–315 µs`, `250 µs` at level 5, preserving exact DC/bass mono unity).
+  - Linear-phase 65-tap FP64 inverse-sinc FIR compensating Zero-Order Hold treble droop on NOS R-2R DACs (`+3.22 dB @ 20 kHz / 44.1 kHz`, `+2.66 dB @ 20 kHz / 48 kHz`).
+- **Expanded FP64 Precision Digital Volume (`-99.0 .. 0.0 dB`) & Unified Rotary Knob UI**: Widened the digital attenuator from `-30..0 dB` to `-99.0..0.0 dB` across engine, HOME rotary dial, and Player's compact EQ-style rotary knob (both titled **FP64 Precision Digital Volume** / **`FP64高精度デジタルボリューム`**, unified at `0.5 dB` per wheel notch / `0.1 dB` with Shift).
+- **ADI-2-Style L/R 2-Second Peak-Hold dB & Red `OVR` Indicator (`SPECTRUM ANALYZER`)**: Replaced technical `GR / dBTP` text in `SIGNAL PATH` (now `PRE-DSP / SAFETY` showing clear Pre-DSP & `SafeHeadroom` status) with an intuitive RME ADI-2-style stereo meter on the Spectrum Analyzer — 2-second peak-hold caps, per-channel post-volume peak dB (`-5.0`, `-∞`), and bold red **`OVR`** clip alert for 2 seconds whenever either channel hits `0.0 dBFS`.
+- **Accurate Pipelined Real-Time Speed & Maximized Layout Fix**: Measures both FIR/Pre-DSP and parallel L/R modulation worker render times (`max(FIR+PreDSP, Mod)`), and keeps HOME proportions balanced when maximized on high-resolution displays.
+
+### 日本語
+- **内蔵ダイレクト FP64 音楽プレーヤー（`Aurallis Core Player` / `PLAYER` タブ）**：
+  - **エンジン直結ファイル再生（`--input player`）**：仮想 ASIO ドライバを経由せず、ファイルデコードから FP64 Pre-DSP → FIR → モジュレーター → DAC まで単一プロセス直結で再生。**WAV / AIFF / DSF** の独自ネイティブデコーダに加え、Media Foundation 経由で **FLAC / MP3 / M4A (ALAC/AAC) / WMA / OGG** に対応。
+  - **外部ドライバとの厳密な切り分け**：`Aurallis Core Player` は仮想ドライバ停止時のみ利用可能とし、相互に稼働中の場合は `HOME` / `PLAYER` それぞれに分かりやすい案内バナーとワンクリック停止ボタンを表示します。
+  - **Shift-JIS 等マルチ文字コード自動判別タグ＆ジャケット読込**：UTF-8 / Shift-JIS (CP932) / EUC-JP / UTF-16 / Latin-1 を自動判別して文字化けを解消し、WAV/AIFF/FLAC/MP3/DSF/M4A 埋め込みジャケットおよびフォルダ画像を表示。
+  - **ゆとりある初期ウィンドウサイズ（`1280 × 850`）・上部操作デッキ＋下部ライブラリ構成 ＆ 直感的なプレイリスト管理**：
+    - 左ペインに **フォルダ階層ツリー / プレイリスト（各項目 `⋮` メニュー＆M3U/M3U8 対応）**、右ペイン上段に再生操作・ADI-2 メーター付きスペアナ・ロータリーツマミ式 `FP64高精度デジタルボリューム` を集約。
+    - 下段の広い領域へ **ジャケットタイル式アルバム一覧**（各アルバム `⋮` メニュー付き、クリックで **左側大ジャケット付き曲一覧** へ移行、`戻る` ボタンおよび **マウス戻るボタン** 対応）、**アルバム区切り付き曲一覧**（見出し・各曲 `⋮` メニュー付き）、**アーティスト別表示** を配置。
+    - プレイリスト選択時は通常 **左側に小型ジャケットを並べた曲一覧** を表示し、`⋮` →「曲・順序を編集」を押したときだけ **編集モード（各曲右端の `＝` ドラッグで曲順変更＆「完了」ボタン）** が有効になります。
+- **ISO 226 ダイナミック・ラウドネス補正（`PEQ / DSP`）**：メイン画面の FP64 ボリュームと連動し、基準音量（`Vol-Ref`：`-60 〜 0 dB`）から下げるにつれて低域（95 Hz）・高域（9.5 kHz）を 20 dB 区間で滑らかに自動補正（`Vol-Ref` 以上では完全バイパス、12 ms クロスフェードでリアルタイム追従）。
+- **ITD（耳間時間差）付き高度クロスフィード ＆ NOS DAC 用 Sinc ロールオフ補償（`PEQ / DSP`）**：
+  - クロスフィード方式を **`BS2B標準`** と **`ITD付き高度`**（2 次頭部回折ローパス＋4 点エルミート補間によるサブサンプル分数遅延 `180〜315 µs`・レベル 5 で `250 µs`・モノラル低域 0.0 dB 維持）から選択可能。
+  - NOS DAC のゼロ次ホールド高域減衰を補正する 65 タップ直線位相 FP64 逆 Sinc FIR（`NOS補償`：44.1 kHz 時 20 kHz `+3.22 dB` / 48 kHz 時 `+2.66 dB`）を追加。
+- **FP64高精度デジタルボリュームを `-99.0 〜 0.0 dB` へ拡大 ＆ ツマミ統一**：エンジン・HOME ロータリーダイヤル・プレーヤー側ミニロータリーツマミすべてを `-99.0 dB` まで拡張し、名称を **`FP64高精度デジタルボリューム`**、ホイール刻みを **`0.5 dB`（Shift＋ホイール `0.1 dB`）** に統一。
+- **ADI-2 スタイルの 2 秒ピークホールド付き L/R dB ＆ 赤色 `OVR` 表示（スペアナ）**：`SIGNAL PATH` 欄を分かりやすい `PRE-DSP / SAFETY` 表示へ刷新し、スペアナ右上の L/R バーに **2 秒ピークホールド縦線** と左右個別 dB 値、クリップ時の **2 秒間赤文字 `OVR`** 表示を追加。
+- **並列変調時の変換速度計測を厳密化 ＆ 最大化レイアウト修正**：非同期 L/R 変調ワーカーの実稼働時間を計測して `max(FIR+PreDSP, 変調)` で算出し、ウィンドウ最大化時の HOME 比率バランスも改善。
+
+---
+
 ## [1.1.0] — Live Controls, ADI-2-Style 64-Bit PEQ/DSP, Real-Time Speed Meter, Aurallis7-AVX2 & Self-Updater
 
 ### English

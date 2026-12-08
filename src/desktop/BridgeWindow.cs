@@ -15,8 +15,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Aurallis Core")]
 [assembly: AssemblyDescription("Aurallis Core real-time audio upsampling and modulation engine")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace AurallisCore.Desktop
 {
@@ -82,9 +82,13 @@ namespace AurallisCore.Desktop
         // Main panel DSP shaping controls
         private Panel viewHost;
         private TableLayoutPanel homeView;
+        private Panel playerActiveBanner;
+        private readonly Label playerActiveBannerLabel = new Label();
+        private readonly DarkButton stopPlayerBannerBtn = new DarkButton("HomeStopPlayer", "", false);
         private PeqDspPanel peqDspView;
         private SettingsPanel settingsView;
-        private int activeMainView; // 0 = HOME, 1 = PEQ / DSP, 2 = Settings
+        private PlayerPanel playerView;
+        private int activeMainView; // 0 = HOME, 1 = PEQ / DSP, 2 = Settings, 3 = PLAYER
         private DarkCard dspCard;
         private DarkCard volCard;
         private Action layoutFooterAction;
@@ -122,6 +126,7 @@ namespace AurallisCore.Desktop
         private readonly NavTabButton navSettingsBtn = new NavTabButton("NavSettings", "詳細設定", NavIconKind.Gear);
         private readonly NavTabButton navPeqBtn = new NavTabButton("NavPeqDsp", "PEQ / DSP", NavIconKind.Waveform);
         private readonly NavTabButton navHomeBtn = new NavTabButton("NavHome", "HOME", NavIconKind.Home);
+        private readonly NavTabButton navPlayerBtn = new NavTabButton("NavPlayer", "PLAYER", NavIconKind.Player);
         private readonly DarkButton startBtn = new DarkButton("Start", "開始", true);
         private readonly DarkButton stopBtn = new DarkButton("Stop", "停止", false);
         private readonly DarkButton diagBtn = new DarkButton("Diagnose", "診断レポート", false);
@@ -131,6 +136,8 @@ namespace AurallisCore.Desktop
         private readonly System.Windows.Forms.Timer healthTimer = new System.Windows.Forms.Timer { Interval = 500 };
 
         private bool populating, active, stopping, closePending, scanActive, diagActive, registered, busyAsio, muted;
+        private bool activePlayerSession;
+        private string pendingPlayerFile = "";
         private bool showIdle = true;
         private FormWindowState lastWindowState = FormWindowState.Normal;
         private DateTime requestedStop;
@@ -144,12 +151,33 @@ namespace AurallisCore.Desktop
         private string liveOutputSubline = "";
         private string liveBackend = "";
         private string liveFirInfo = "";
-        private string livePeakInfo = "";
         private string livePreDspInfo = "";
         private string lastErrorLine = "";
         private double liveSpeedX;
 
         private TableLayoutPanel mainLayout;
+        private IMessageFilter mouseBackFilter;
+
+        private sealed class MouseBackMessageFilter : IMessageFilter
+        {
+            private readonly Func<bool> onBack;
+            internal MouseBackMessageFilter(Func<bool> onBack) { this.onBack = onBack; }
+            public bool PreFilterMessage(ref Message m)
+            {
+                // WM_XBUTTONUP (0x020C) with XBUTTON1 (hiword == 1) or WM_APPCOMMAND (0x0319) BROWSER_BACKWARD (1)
+                if (m.Msg == 0x020C)
+                {
+                    int xbtn = (int)(((long)m.WParam >> 16) & 0xFFFF);
+                    if (xbtn == 1 && onBack != null && onBack()) return true;
+                }
+                else if (m.Msg == 0x0319)
+                {
+                    int cmd = (int)((((long)m.LParam >> 16) & 0x0FFF));
+                    if (cmd == 1 && onBack != null && onBack()) return true;
+                }
+                return false;
+            }
+        }
 
         internal BridgeWindow(string directory, string configPath, SessionLog log, EventWaitHandle showWindowEvent, bool startMinimized)
         {
@@ -159,7 +187,7 @@ namespace AurallisCore.Desktop
             this.showWindowEvent = showWindowEvent;
             this.startMinimized = startMinimized;
             engine = new Engine(directory);
-            log.Write("APP", "Start Aurallis Core 1.1.0 | OS=" + Environment.OSVersion + " | x64=" + Environment.Is64BitOperatingSystem + " | Dir=" + directory);
+            log.Write("APP", "Start Aurallis Core " + SettingsPanel.VersionString + " | OS=" + Environment.OSVersion + " | x64=" + Environment.Is64BitOperatingSystem + " | Dir=" + directory);
 
             string readError = null;
             try { preferences = PreferenceFile.Read(configPath); }
@@ -173,7 +201,7 @@ namespace AurallisCore.Desktop
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleDimensions = new SizeF(96, 96);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(980, 680);
+            ClientSize = new Size(1280, 850);
             MinimumSize = new Size(860, 620);
             Font = AurallisTheme.UiFont(9.5f);
             ForeColor = AurallisTheme.TextPrimary;
@@ -189,6 +217,11 @@ namespace AurallisCore.Desktop
             Bind();
 
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            mouseBackFilter = new MouseBackMessageFilter(() => {
+                if (IsDisposed || !Visible || activeMainView != 3 || playerView == null) return false;
+                return playerView.NavigateBack();
+            });
+            Application.AddMessageFilter(mouseBackFilter);
 
             if (readError != null) { SetStatus(L10n.T("設定エラー", "Config Error"), readError, "error"); showIdle = false; }
             RefreshEnvironment();
@@ -296,14 +329,14 @@ namespace AurallisCore.Desktop
                 using (var gp = new Pen(goldLine, Math.Max(1.5f, 1.5f * sc)))
                     g.DrawLine(gp, accentX + 2f, header.Height - 1.5f, accentX + accentW, header.Height - 1.5f);
 
-                // Brand wordmark: A U R A L L I S | C O R E [1.1.0] (fully DPI-aware)
+                // Brand wordmark: A U R A L L I S | C O R E [1.2.0] (fully DPI-aware)
                 using (var brandGold = AurallisTheme.DisplayFont(15.0f, FontStyle.Bold))
                 using (var brandWhite = AurallisTheme.DisplayFont(15.0f, FontStyle.Regular))
                 using (var verFont = AurallisTheme.MonoFont(8.0f))
                 {
                     const string leftWord = "A U R A L L I S";
                     const string rightWord = "C O R E";
-                    const string verText = "1.1.0";
+                    string verText = SettingsPanel.VersionString;
 
                     var sz1 = TextRenderer.MeasureText(g, leftWord, brandGold, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
                     var sz2 = TextRenderer.MeasureText(g, rightWord, brandWhite, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
@@ -357,14 +390,65 @@ namespace AurallisCore.Desktop
 
             homeView = new TableLayoutPanel {
                 ColumnCount = 1,
-                RowCount = 2,
+                RowCount = 3,
                 Dock = DockStyle.Fill,
                 BackColor = AurallisTheme.BgChassis,
                 Margin = Padding.Empty
             };
             homeView.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            homeView.RowStyles.Add(new RowStyle(SizeType.Absolute, 212f));  // Front-panel OLED Status + Spectrum Analyzer
-            homeView.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));   // Sound Shaping + Volume Dial
+            homeView.RowStyles.Add(new RowStyle(SizeType.Absolute, 0f));   // Optional Aurallis Core Player active notice banner
+            homeView.RowStyles.Add(new RowStyle(SizeType.Percent, 40f));   // Responsive OLED Status + Spectrum Analyzer
+            homeView.RowStyles.Add(new RowStyle(SizeType.Percent, 60f));   // Sound Shaping + Volume Dial
+
+            playerActiveBanner = new Panel {
+                Dock = DockStyle.Fill,
+                BackColor = AurallisTheme.BgChassis,
+                Margin = new Padding(20, 10, 20, 0),
+                Visible = false
+            };
+            playerActiveBanner.Paint += (s, e) => {
+                var g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                float sc = AurallisTheme.DpiScale(g);
+                var rect = new RectangleF(0.5f, 0.5f, playerActiveBanner.Width - 1.5f, playerActiveBanner.Height - 1.5f);
+                using (var path = AurallisTheme.RoundedRect(rect, 8f * sc))
+                using (var bg = new SolidBrush(AurallisTheme.AmberBg))
+                using (var pen = new Pen(AurallisTheme.AmberBorder, 1.1f))
+                {
+                    g.FillPath(bg, path);
+                    g.DrawPath(pen, path);
+                }
+                float dot = 7f * sc;
+                using (var db = new SolidBrush(AurallisTheme.Amber))
+                    g.FillEllipse(db, 12f * sc, (playerActiveBanner.Height - dot) / 2f, dot, dot);
+            };
+            playerActiveBannerLabel.ForeColor = AurallisTheme.Amber;
+            playerActiveBannerLabel.Font = AurallisTheme.UiBoldFont(8.8f);
+            playerActiveBannerLabel.BackColor = Color.Transparent;
+            playerActiveBannerLabel.TextAlign = ContentAlignment.MiddleLeft;
+            playerActiveBannerLabel.AutoEllipsis = true;
+            stopPlayerBannerBtn.Font = AurallisTheme.UiBoldFont(8.2f);
+            stopPlayerBannerBtn.IsAlert = true;
+            playerActiveBanner.Controls.Add(playerActiveBannerLabel);
+            playerActiveBanner.Controls.Add(stopPlayerBannerBtn);
+            Action layoutHomeBanner = () => {
+                if (playerActiveBanner.ClientSize.Width <= 0) return;
+                using (var g = playerActiveBanner.CreateGraphics())
+                {
+                    float sc = AurallisTheme.DpiScale(g);
+                    int h = playerActiveBanner.ClientSize.Height;
+                    int bw = Math.Max(AurallisTheme.S(126f, sc),
+                        TextRenderer.MeasureText(g, stopPlayerBannerBtn.Text ?? "", stopPlayerBannerBtn.Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + AurallisTheme.S(24f, sc));
+                    int bh = Math.Min(h - AurallisTheme.S(8f, sc), AurallisTheme.S(26f, sc));
+                    int bx = playerActiveBanner.ClientSize.Width - bw - AurallisTheme.S(10f, sc);
+                    stopPlayerBannerBtn.SetBounds(bx, Math.Max(2, (h - bh) / 2), bw, bh);
+                    int lx = AurallisTheme.S(26f, sc);
+                    playerActiveBannerLabel.SetBounds(lx, 0, Math.Max(40, bx - lx - AurallisTheme.S(10f, sc)), h);
+                }
+            };
+            playerActiveBanner.Resize += (s, e) => layoutHomeBanner();
+            playerActiveBanner.Layout += (s, e) => layoutHomeBanner();
+            homeView.Controls.Add(playerActiveBanner, 0, 0);
 
             // Hero Front-Panel OLED Twin Row (Left: Signal Path / Right: Real-Time Spectrum Analyzer)
             var oledRow = new TableLayoutPanel {
@@ -386,7 +470,7 @@ namespace AurallisCore.Desktop
 
             oledRow.Controls.Add(statusDisplay, 0, 0);
             oledRow.Controls.Add(spectrumDisplay, 1, 0);
-            homeView.Controls.Add(oledRow, 0, 0);
+            homeView.Controls.Add(oledRow, 0, 1);
 
             // 3. Center Control Deck (Left: Sound Shaping / Right: Precision Volume Dial)
             var deck = new TableLayoutPanel {
@@ -429,16 +513,30 @@ namespace AurallisCore.Desktop
             AddField(dspGrid, 0, 2, "Nx フィルター（88.2kHz～）", nx, nxLabel, 2);
             AddField(dspGrid, 0, 3, "DSDモジュレーター", modulator, modulatorLabel, 2);
 
-            dspCard.Body.Controls.Add(dspGrid);
+            var dspHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
+            dspGrid.Dock = DockStyle.None;
+            dspHost.Controls.Add(dspGrid);
+            Action layoutDspGrid = () => {
+                if (WindowState == FormWindowState.Minimized || dspHost.ClientSize.Width <= 0 || dspHost.ClientSize.Height <= 0) return;
+                float sc = 1f;
+                using (var g = dspHost.CreateGraphics()) sc = AurallisTheme.DpiScale(g);
+                int maxH = AurallisTheme.S(340f, sc);
+                int gh = Math.Min(dspHost.ClientSize.Height, maxH);
+                int gy = Math.Max(0, (dspHost.ClientSize.Height - gh) / 2);
+                dspGrid.SetBounds(0, gy, dspHost.ClientSize.Width, gh);
+            };
+            dspHost.Resize += (s, e) => layoutDspGrid();
+            dspHost.Layout += (s, e) => layoutDspGrid();
+            dspCard.Body.Controls.Add(dspHost);
             deck.Controls.Add(dspCard, 0, 0);
 
             // Right Card: Precision Rotary Volume Dial
-            volCard = new DarkCard("高精度デジタルボリューム（dB）", "FP64");
+            volCard = new DarkCard("FP64高精度デジタルボリューム", "dB");
             volCard.Dock = DockStyle.Fill;
             volCard.Margin = new Padding(0);
 
             var volPanel = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent };
-            volumeDial.AccessibleName = "高精度デジタルボリューム（dB）";
+            volumeDial.AccessibleName = "FP64高精度デジタルボリューム";
 
             volumeReadout.Font = AurallisTheme.MonoFont(16.5f, FontStyle.Bold);
             volumeReadout.ForeColor = AurallisTheme.GoldBright;
@@ -474,7 +572,8 @@ namespace AurallisCore.Desktop
                 int gap1 = AurallisTheme.S(4f, sc);
                 int gap2 = AurallisTheme.S(5f, sc);
                 int textBlockH = readH + gap1 + btnH + gap2 + hintH;
-                int dialSide = Math.Max(AurallisTheme.S(96f, sc), Math.Min(w - AurallisTheme.S(8f, sc), h - textBlockH - AurallisTheme.S(2f, sc)));
+                int maxDial = AurallisTheme.S(224f, sc);
+                int dialSide = Math.Max(AurallisTheme.S(96f, sc), Math.Min(maxDial, Math.Min(w - AurallisTheme.S(8f, sc), h - textBlockH - AurallisTheme.S(2f, sc))));
                 volumeDial.Size = new Size(dialSide, dialSide);
                 int totalH = dialSide + textBlockH;
                 int topY = Math.Max(0, (h - totalH) / 2);
@@ -491,10 +590,10 @@ namespace AurallisCore.Desktop
             volCard.Body.Controls.Add(volPanel);
             deck.Controls.Add(volCard, 1, 0);
 
-            homeView.Controls.Add(deck, 0, 1);
+            homeView.Controls.Add(deck, 0, 2);
 
             // Full-Screen PEQ / DSP Workspace (ADI-2 Remote Style)
-            peqDspView = new PeqDspPanel(dspSettings, () => OnDspSettingsChanged());
+            peqDspView = new PeqDspPanel(dspSettings, () => preferences.VolumeDb, () => OnDspSettingsChanged());
             peqDspView.Visible = false;
 
             // Integrated Settings & About View (replaces popup dialog)
@@ -522,9 +621,34 @@ namespace AurallisCore.Desktop
                 zipPath => TriggerSelfUpdate(zipPath));
             settingsView.Visible = false;
 
+            // Built-in Direct Audiophile Player View (Folders / Playlists + Albums / Tracks / Artists + Now Playing)
+            playerView = new PlayerPanel(
+                () => preferences.VolumeDb,
+                () => muted,
+                db => {
+                    preferences.VolumeDb = db;
+                    populating = true;
+                    try { volumeDial.ValueDb = db; }
+                    finally { populating = false; }
+                    UpdateVolumeReadout();
+                    if (peqDspView != null) peqDspView.RefreshLoudnessStatus();
+                    if (active && !stopping)
+                        engine.SendCommand("vol " + preferences.VolumeDb.ToString("0.0", CultureInfo.InvariantCulture));
+                    Changed();
+                },
+                () => ToggleMute(),
+                filePath => OnPlayerPlayFile(filePath),
+                () => { if (active && activePlayerSession && !stopping) engine.SendCommand("pause"); },
+                () => { if (active && activePlayerSession && !stopping) engine.SendCommand("resume_play"); },
+                sec => { if (active && activePlayerSession && !stopping) engine.SendCommand("seek " + sec.ToString("0.00", CultureInfo.InvariantCulture)); },
+                () => { if (active && activePlayerSession && !stopping) StopSession(); },
+                () => { if (active && !activePlayerSession && !stopping) StopSession(); });
+            playerView.Visible = false;
+
             viewHost.Controls.Add(homeView);
             viewHost.Controls.Add(peqDspView);
             viewHost.Controls.Add(settingsView);
+            viewHost.Controls.Add(playerView);
             mainLayout.Controls.Add(viewHost, 0, 1);
 
             // 3. Bottom Smartphone-Style Navigation Tab Bar & Transport Controls
@@ -538,9 +662,10 @@ namespace AurallisCore.Desktop
                     e.Graphics.DrawLine(sep, 0, 0, footer.Width, 0);
             };
 
-            navSettingsBtn.Size = new Size(124, 42);
-            navPeqBtn.Size = new Size(134, 42);
-            navHomeBtn.Size = new Size(112, 42);
+            navSettingsBtn.Size = new Size(116, 42);
+            navPeqBtn.Size = new Size(126, 42);
+            navHomeBtn.Size = new Size(102, 42);
+            navPlayerBtn.Size = new Size(112, 42);
             registerBtn.Size = new Size(146, 38);
             diagBtn.Size = new Size(124, 38);
             stopBtn.Size = new Size(94, 38);
@@ -549,6 +674,7 @@ namespace AurallisCore.Desktop
             footer.Controls.Add(navSettingsBtn);
             footer.Controls.Add(navPeqBtn);
             footer.Controls.Add(navHomeBtn);
+            footer.Controls.Add(navPlayerBtn);
             footer.Controls.Add(registerBtn);
             footer.Controls.Add(diagBtn);
             footer.Controls.Add(stopBtn);
@@ -564,15 +690,17 @@ namespace AurallisCore.Desktop
                 int btnH = Math.Min(h - AurallisTheme.S(14f, sc), AurallisTheme.S(38f, sc));
                 int btnY = Math.Max(4, (h - btnH) / 2);
                 int pad = Math.Max(14, footer.Padding.Left);
-                int gap = AurallisTheme.S(8f, sc);
+                int gap = AurallisTheme.S(7f, sc);
 
-                // Left: [Gear Settings] [Waveform PEQ/DSP] [Home HOME]
+                // Left: [Gear Settings] [Waveform PEQ/DSP] [Home HOME] [Play PLAYER]
                 int lx = pad;
                 navSettingsBtn.SetBounds(lx, navY, navSettingsBtn.Width, navH);
                 lx += navSettingsBtn.Width + gap;
                 navPeqBtn.SetBounds(lx, navY, navPeqBtn.Width, navH);
                 lx += navPeqBtn.Width + gap;
                 navHomeBtn.SetBounds(lx, navY, navHomeBtn.Width, navH);
+                lx += navHomeBtn.Width + gap;
+                navPlayerBtn.SetBounds(lx, navY, navPlayerBtn.Width, navH);
 
                 // Right: [Register?] [Diagnostics] [Stop] [Start]
                 int rx = footer.ClientSize.Width - pad;
@@ -717,6 +845,7 @@ namespace AurallisCore.Desktop
             muteBtn.IsAlert = muted;
             UpdateVolumeReadout();
             UpdateMuteButtonText();
+            if (playerView != null) playerView.SyncVolumeFromHost();
             if (active && !stopping)
             {
                 engine.SendCommand(muted ? "mute 1" : "mute 0");
@@ -770,13 +899,15 @@ namespace AurallisCore.Desktop
 
         internal void SwitchMainView(int index)
         {
-            activeMainView = (index == 1 || index == 2) ? index : 0;
+            activeMainView = (index >= 0 && index <= 3) ? index : 0;
             homeView.Visible = (activeMainView == 0);
             peqDspView.Visible = (activeMainView == 1);
             if (settingsView != null) settingsView.Visible = (activeMainView == 2);
+            if (playerView != null) playerView.Visible = (activeMainView == 3);
             navHomeBtn.Active = (activeMainView == 0);
             navPeqBtn.Active = (activeMainView == 1);
             navSettingsBtn.Active = (activeMainView == 2);
+            navPlayerBtn.Active = (activeMainView == 3);
             if (activeMainView == 1)
             {
                 peqDspView.SyncFromSettings();
@@ -786,6 +917,11 @@ namespace AurallisCore.Desktop
             {
                 settingsView.SyncFromPreferences();
                 settingsView.Relayout();
+            }
+            else if (activeMainView == 3 && playerView != null)
+            {
+                playerView.SyncVolumeFromHost();
+                playerView.PerformLayout();
             }
             else
             {
@@ -809,7 +945,7 @@ namespace AurallisCore.Desktop
         private void ApplyLanguage()
         {
             dspCard.SetHeader(L10n.T("サウンドコントロール", "Sound Control"), "FILTER & MODULATOR");
-            volCard.SetHeader(L10n.T("高精度デジタルボリューム（dB）", "Precision Digital Volume (dB)"), "FP64");
+            volCard.SetHeader(L10n.T("FP64高精度デジタルボリューム", "FP64 Precision Digital Volume"), "dB");
 
             modeLabel.Text = L10n.T("出力フォーマット", "Output Format");
             oneLabel.Text = L10n.T("1x フィルター（44.1/48kHz）", "1x Filter (44.1 / 48 kHz)");
@@ -817,8 +953,12 @@ namespace AurallisCore.Desktop
             mode.AccessibleName = modeLabel.Text;
             one.AccessibleName = oneLabel.Text;
             nx.AccessibleName = nxLabel.Text;
-            volumeDial.AccessibleName = L10n.T("高精度デジタルボリューム（dB）", "Precision Digital Volume (dB)");
-            volumeHint.Text = L10n.T("ホイール / 上下ドラッグで 0.1 dB 調整", "Scroll or drag vertically (0.1 dB)");
+            volumeDial.AccessibleName = L10n.T("FP64高精度デジタルボリューム", "FP64 Precision Digital Volume");
+            volumeHint.Text = L10n.T("ホイール 0.5 dB / Shift 0.1 dB 調整", "Scroll 0.5 dB · Shift 0.1 dB");
+            playerActiveBannerLabel.Text = L10n.T(
+                "Aurallis Core Player が再生中です — 外部入力を使うには Aurallis Core Player の再生を停止して下さい",
+                "Aurallis Core Player is active — Stop Aurallis Core Player before starting external input.");
+            stopPlayerBannerBtn.Text = L10n.T("Player を停止", "Stop Player");
             UpdateMuteButtonText();
             UpdateVolumeReadout();
             UpdateTrayMenu();
@@ -826,6 +966,7 @@ namespace AurallisCore.Desktop
             navSettingsBtn.Text = L10n.T("詳細設定", "Settings");
             navPeqBtn.Text = "PEQ / DSP";
             navHomeBtn.Text = "HOME";
+            navPlayerBtn.Text = "PLAYER";
             registerBtn.Text = L10n.T("仮想ドライバ登録", "Register Driver");
             diagBtn.Text = L10n.T("診断レポート", "Diagnostics");
             startBtn.Text = L10n.T("開始", "Start");
@@ -834,16 +975,22 @@ namespace AurallisCore.Desktop
             using (var g = CreateGraphics())
             {
                 float sc = AurallisTheme.DpiScale(g);
-                navSettingsBtn.Width = AurallisTheme.S(118f, sc);
-                navPeqBtn.Width = AurallisTheme.S(130f, sc);
-                navHomeBtn.Width = AurallisTheme.S(106f, sc);
-                registerBtn.Width = AurallisTheme.S(L10n.IsJapanese ? 132f : 138f, sc);
-                diagBtn.Width = AurallisTheme.S(116f, sc);
-                stopBtn.Width = AurallisTheme.S(90f, sc);
-                startBtn.Width = AurallisTheme.S(112f, sc);
+                Func<Control, int, int, int> fitW = (ctrl, extraPx, minPx) => {
+                    int tw = TextRenderer.MeasureText(g, ctrl.Text ?? "", ctrl.Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width;
+                    return Math.Max(AurallisTheme.S(minPx, sc), tw + AurallisTheme.S(extraPx, sc));
+                };
+                navSettingsBtn.Width = fitW(navSettingsBtn, 40, 108);
+                navPeqBtn.Width = fitW(navPeqBtn, 40, 118);
+                navHomeBtn.Width = fitW(navHomeBtn, 40, 96);
+                navPlayerBtn.Width = fitW(navPlayerBtn, 40, 106);
+                registerBtn.Width = fitW(registerBtn, 22, 126);
+                diagBtn.Width = fitW(diagBtn, 22, 108);
+                stopBtn.Width = fitW(stopBtn, 24, 78);
+                startBtn.Width = fitW(startBtn, 26, 98);
             }
             if (peqDspView != null) peqDspView.ApplyLanguage();
             if (settingsView != null) settingsView.ApplyLanguage();
+            if (playerView != null) playerView.ApplyLanguage();
             if (layoutFooterAction != null) layoutFooterAction();
 
             populating = true;
@@ -892,7 +1039,7 @@ namespace AurallisCore.Desktop
                 preferences.One = String.IsNullOrWhiteSpace(preferences.One) ? "aura-apod-minimax-Linear" : preferences.One;
                 preferences.Nx = String.IsNullOrWhiteSpace(preferences.Nx) ? "aura-hires-clean-Inter" : preferences.Nx;
                 RefreshFilters();
-                double vol = preferences.VolumeDb >= -30.0 && preferences.VolumeDb <= 0.0 ? preferences.VolumeDb : -3.0;
+                double vol = preferences.VolumeDb >= -99.0 && preferences.VolumeDb <= 0.0 ? preferences.VolumeDb : -3.0;
                 volumeDial.SetValueSilent(vol);
                 UpdateVolumeReadout();
                 UpdateDependent();
@@ -1072,6 +1219,8 @@ namespace AurallisCore.Desktop
                 if (populating) return;
                 preferences.VolumeDb = volumeDial.ValueDb;
                 UpdateVolumeReadout();
+                if (peqDspView != null) peqDspView.RefreshLoudnessStatus();
+                if (playerView != null) playerView.SyncVolumeFromHost();
                 if (active && !stopping)
                     engine.SendCommand("vol " + preferences.VolumeDb.ToString("0.0", CultureInfo.InvariantCulture));
                 Changed();
@@ -1081,9 +1230,11 @@ namespace AurallisCore.Desktop
 
             startBtn.Click += (s, e) => StartSession();
             stopBtn.Click += (s, e) => StopSession();
+            stopPlayerBannerBtn.Click += (s, e) => { if (active && activePlayerSession) StopSession(); };
             navSettingsBtn.Click += (s, e) => SwitchMainView(2);
             navPeqBtn.Click += (s, e) => SwitchMainView(1);
             navHomeBtn.Click += (s, e) => SwitchMainView(0);
+            navPlayerBtn.Click += (s, e) => SwitchMainView(3);
             diagBtn.Click += async (s, e) => await ExportDiagnostics();
             registerBtn.Click += async (s, e) => await Register();
 
@@ -1210,15 +1361,50 @@ namespace AurallisCore.Desktop
 
         private void UpdateDisplay()
         {
-            statusPill.SetState(currentStatusLabel, currentStateKind);
+            bool playerRunning = active && activePlayerSession;
+            bool extDriverRunning = active && !activePlayerSession;
+
+            string pillLabel = currentStatusLabel;
+            if (playerRunning)
+            {
+                if (currentStateKind == "playing") pillLabel = L10n.T("Player 再生中", "Player Playing");
+                else if (currentStateKind == "buffering") pillLabel = L10n.T("Player 準備中", "Player Buffering");
+                else if (currentStateKind == "waiting") pillLabel = L10n.T("Player 待機中", "Player Ready");
+            }
+            statusPill.SetState(pillLabel, currentStateKind);
             spectrumDisplay.StateKind = currentStateKind;
             spectrumDisplay.SyncDelayMs = Math.Min(preferences.Buffer + 120, 7000);
 
-            statusDisplay.StateKind = currentStateKind;
-            statusDisplay.StatusTitle = currentStatusLabel;
-            statusDisplay.StatusDetail = currentStatusDetail;
+            if (playerActiveBanner != null)
+            {
+                playerActiveBanner.Visible = playerRunning;
+                if (homeView != null)
+                {
+                    float sc = 1f;
+                    try { using (var g = CreateGraphics()) sc = AurallisTheme.DpiScale(g); } catch { }
+                    homeView.RowStyles[0] = new RowStyle(SizeType.Absolute, playerRunning ? AurallisTheme.S(46f, sc) : 0f);
+                }
+            }
+            if (playerView != null)
+            {
+                playerView.SetExternalDriverRunning(extDriverRunning);
+            }
 
-            if (!String.IsNullOrEmpty(liveInputText) && active)
+            statusDisplay.StateKind = currentStateKind;
+            statusDisplay.StatusTitle = pillLabel;
+            statusDisplay.StatusDetail = playerRunning
+                ? L10n.T("Aurallis Core Player の再生を停止して下さい（外部入力を使用する場合）", "Stop Aurallis Core Player before starting external input.")
+                : currentStatusDetail;
+
+            if (playerRunning)
+            {
+                string trk = playerView != null ? playerView.CurrentTrackHeadline() : "";
+                statusDisplay.InputBadge = "AURALLIS CORE PLAYER";
+                statusDisplay.InputDetail = String.IsNullOrEmpty(liveInputText)
+                    ? (String.IsNullOrEmpty(trk) ? L10n.T("FP64 ダイレクト再生", "FP64 Direct Playback") : trk)
+                    : (String.IsNullOrEmpty(trk) ? liveInputText : (liveInputText + " · " + trk));
+            }
+            else if (!String.IsNullOrEmpty(liveInputText) && active)
             {
                 statusDisplay.InputBadge = liveInputText;
                 statusDisplay.InputDetail = preferences.Input == "asio"
@@ -1254,10 +1440,18 @@ namespace AurallisCore.Desktop
                 : preferences.One;
 
             string hr = preferences.SafeHeadroom ? "SafeHeadroom ON" : "SafeHeadroom OFF";
-            string baseProt = !String.IsNullOrEmpty(livePeakInfo) ? livePeakInfo : hr;
             string preSum = (active && !String.IsNullOrEmpty(livePreDspInfo)) ? livePreDspInfo : dspSettings.Summary();
-            statusDisplay.ProtectionInfo = String.IsNullOrEmpty(preSum) ? baseProt : (baseProt + " · " + preSum);
+            statusDisplay.ProtectionInfo = String.IsNullOrEmpty(preSum)
+                ? (hr + " · " + L10n.T("Pre-DSP バイパス", "Pre-DSP Bypass"))
+                : (hr + " · " + preSum);
             statusDisplay.LiveSpeedX = (active && currentStateKind == "playing") ? liveSpeedX : 0.0;
+            statusDisplay.LiveGrActive = false;
+
+            if (playerView != null)
+            {
+                playerView.SpectrumDisplay.SyncDelayMs = Math.Min(preferences.Buffer + 120, 7000);
+                playerView.UpdateOutputSummary(FormatTargetHeadline(), playerRunning ? currentStateKind : "idle", playerRunning ? liveSpeedX : 0.0);
+            }
 
             statusDisplay.Invalidate();
             UpdateTrayMenu();
@@ -1321,7 +1515,7 @@ namespace AurallisCore.Desktop
                 sb.AppendLine("Aurallis Core Diagnostic Report");
                 sb.AppendLine("========================================================================");
                 sb.AppendLine("Generated     : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss zzz"));
-                sb.AppendLine("App Version   : 1.1.0");
+                sb.AppendLine("App Version   : " + SettingsPanel.VersionString);
                 sb.AppendLine("OS            : " + Environment.OSVersion + " (64-bit OS=" + Environment.Is64BitOperatingSystem + ")");
                 sb.AppendLine("App Directory : " + directory);
                 sb.AppendLine("Config Path   : " + configPath);
@@ -1456,12 +1650,29 @@ namespace AurallisCore.Desktop
             }
         }
 
-        private void StartSession()
+        private void OnPlayerPlayFile(string filePath)
+        {
+            if (String.IsNullOrWhiteSpace(filePath) || closePending) return;
+            // Strict separation: Aurallis Core Player can only run when external driver is stopped
+            if (active && !activePlayerSession)
+            {
+                if (playerView != null) playerView.SetExternalDriverRunning(true);
+                return;
+            }
+            if (active && activePlayerSession && !stopping)
+            {
+                engine.SendCommand("play " + filePath);
+                return;
+            }
+            StartSession(true, filePath);
+        }
+
+        private void StartSession(bool playerMode = false, string initialPlayerFile = null)
         {
             if (active || closePending) return;
             showIdle = true;
             RefreshEnvironment();
-            if (preferences.Input == "asio" && (busyAsio || !registered)) return;
+            if (!playerMode && preferences.Input == "asio" && (busyAsio || !registered)) return;
             if (preferences.Output == "native" && String.IsNullOrWhiteSpace(preferences.Driver))
             {
                 SetStatus(L10n.T("開始できません", "Cannot Start"),
@@ -1477,7 +1688,7 @@ namespace AurallisCore.Desktop
                 return;
             }
             int pid = 0;
-            if (preferences.Input == "loopback" && preferences.CaptureProcess)
+            if (!playerMode && preferences.Input == "loopback" && preferences.CaptureProcess)
             {
                 pid = ResolveApp(preferences.CaptureApp);
                 if (pid == 0)
@@ -1491,13 +1702,13 @@ namespace AurallisCore.Desktop
             saveTimer.Stop();
             Save();
             active = true;
+            activePlayerSession = playerMode;
             stopping = false;
             liveInputText = "";
             liveOutputHeadline = "";
             liveOutputSubline = "";
             liveBackend = "";
             liveFirInfo = "";
-            livePeakInfo = "";
             livePreDspInfo = dspSettings.Summary();
             lastErrorLine = "";
             liveSpeedX = 0.0;
@@ -1507,8 +1718,10 @@ namespace AurallisCore.Desktop
             try
             {
                 string predspPath = DspPresetStore.WriteEngineConfig(dspSettings);
-                engine.Start(preferences, pid, muted, predspPath);
+                engine.Start(preferences, pid, muted, predspPath, playerMode);
                 log.Write("START", "Args: " + engine.LastArguments);
+                if (playerMode && !String.IsNullOrWhiteSpace(initialPlayerFile))
+                    engine.SendCommand("play " + initialPlayerFile);
             }
             catch (Exception e)
             {
@@ -1556,6 +1769,7 @@ namespace AurallisCore.Desktop
                 return;
             }
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            if (mouseBackFilter != null) { Application.RemoveMessageFilter(mouseBackFilter); mouseBackFilter = null; }
             saveTimer.Stop();
             healthTimer.Stop();
             Save();
@@ -1608,20 +1822,6 @@ namespace AurallisCore.Desktop
                 UpdateDisplay();
                 return;
             }
-            if (line.StartsWith("Peak dBTP ", StringComparison.Ordinal))
-            {
-                var parts = line.Split('|');
-                if (parts.Length > 0)
-                {
-                    string p = parts[0].Replace("Peak dBTP ", "").Trim();
-                    double peakVal;
-                    if (Double.TryParse(p, NumberStyles.Float, CultureInfo.InvariantCulture, out peakVal))
-                        livePeakInfo = "Peak " + peakVal.ToString("0.00", CultureInfo.InvariantCulture) + " dBTP";
-                    else
-                        livePeakInfo = "Peak " + p + " dBTP";
-                    UpdateDisplay();
-                }
-            }
         }
 
         private static string FormatHz(string text)
@@ -1673,8 +1873,54 @@ namespace AurallisCore.Desktop
                     {
                         statusDisplay.LiveSpeedX = liveSpeedX;
                         statusDisplay.Invalidate();
+                        if (playerView != null) playerView.UpdateOutputSummary(FormatTargetHeadline(), currentStateKind, liveSpeedX);
                     }
                 }
+                return;
+            }
+            if (!String.IsNullOrWhiteSpace(line) && line.StartsWith("@track\t", StringComparison.Ordinal))
+            {
+                if (active && playerView != null)
+                {
+                    var parts = line.Substring(7).Trim().Split(',');
+                    int sr = 0, ch = 0, bits = 0; double dur = 0.0;
+                    if (parts.Length >= 5)
+                    {
+                        Int32.TryParse(parts[0], out sr);
+                        Int32.TryParse(parts[1], out ch);
+                        Int32.TryParse(parts[2], out bits);
+                        Double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out dur);
+                        playerView.OnEngineTrackOpened(sr, ch, bits, dur, parts[4]);
+                    }
+                }
+                return;
+            }
+            if (!String.IsNullOrWhiteSpace(line) && line.StartsWith("@pos\t", StringComparison.Ordinal))
+            {
+                if (active && playerView != null)
+                {
+                    var parts = line.Substring(5).Trim().Split(',');
+                    double pos = 0.0, dur = 0.0; int playing = 0;
+                    if (parts.Length >= 3 &&
+                        Double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out pos) &&
+                        Double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out dur) &&
+                        Int32.TryParse(parts[2], out playing))
+                    {
+                        playerView.OnEnginePosition(pos, dur, playing != 0);
+                    }
+                }
+                return;
+            }
+            if (!String.IsNullOrWhiteSpace(line) && line.StartsWith("@eof\t", StringComparison.Ordinal))
+            {
+                if (active && !stopping && playerView != null) playerView.OnEngineTrackEof();
+                return;
+            }
+            if (!String.IsNullOrWhiteSpace(line) && line.StartsWith("@playerr\t", StringComparison.Ordinal))
+            {
+                string msg = line.Substring(9).Trim();
+                log.Write("PLAY_ERR", msg);
+                if (playerView != null) playerView.OnEnginePlayError(msg);
                 return;
             }
             if (!String.IsNullOrWhiteSpace(line)) log.Write("OUT", line.TrimEnd());
@@ -1690,9 +1936,12 @@ namespace AurallisCore.Desktop
                         liveOutputSubline = "";
                         liveSpeedX = 0.0;
                         spectrumDisplay.Reset();
-                        SetStatus(L10n.T("入力待機", "Standby"), preferences.Input == "asio"
-                            ? L10n.T("プレーヤーの出力先で「Aurallis Core」を選び、再生してください。", "Select \"Aurallis Core\" ASIO output in your music player and start playback.")
-                            : L10n.T("選択した取り込み元で音声を再生してください。", "Start playing audio from the selected capture source."), "waiting");
+                        if (playerView != null) playerView.SpectrumDisplay.Reset();
+                        SetStatus(L10n.T("入力待機", "Standby"), activePlayerSession
+                            ? L10n.T("PLAYER 画面から曲を選んで再生してください。", "Select a track in the PLAYER view to start playback.")
+                            : (preferences.Input == "asio"
+                                ? L10n.T("プレーヤーの出力先で「Aurallis Core」を選び、再生してください。", "Select \"Aurallis Core\" ASIO output in your music player and start playback.")
+                                : L10n.T("選択した取り込み元で音声を再生してください。", "Start playing audio from the selected capture source.")), "waiting");
                         break;
                     case "buffering":
                         SetStatus(L10n.T("バッファ中", "Buffering"),
@@ -1708,6 +1957,7 @@ namespace AurallisCore.Desktop
                         liveOutputSubline = "";
                         liveSpeedX = 0.0;
                         spectrumDisplay.Reset();
+                        if (playerView != null) playerView.SpectrumDisplay.Reset();
                         SetStatus(L10n.T("再接続待機", "Reconnecting"),
                             L10n.T("DAC の電源オンまたは USB 再接続を待機しています…（復帰すると自動で再開します）",
                                    "Waiting for DAC power-on or USB reconnection… (will resume automatically)"), "reconnecting");
@@ -1720,7 +1970,7 @@ namespace AurallisCore.Desktop
 
         private void ParseSpectrumLine(string line)
         {
-            // Format: "@spec\tdelayMs,L,R,b0,b1,...,b31" where L/R/b are 0..99
+            // Format: "@spec\tdelayMs,L,R,b0,b1,...,b31[,dbLx10,dbRx10,ovrMask]"
             var parts = line.Substring(6).Split(',');
             int offset = 0;
             int delayMs = -1;
@@ -1738,7 +1988,19 @@ namespace AurallisCore.Desktop
                 int v;
                 spectrumScratch[i] = Int32.TryParse(parts[offset + 2 + i], out v) ? (v / 99f) : 0f;
             }
-            spectrumDisplay.PushFrame(lVal / 99f, rVal / 99f, spectrumScratch, delayMs);
+            float dbL = -99.9f, dbR = -99.9f;
+            int ovrMask = 0;
+            int extIdx = offset + 34;
+            if (parts.Length >= extIdx + 3)
+            {
+                int dl, dr, om;
+                if (Int32.TryParse(parts[extIdx], out dl)) dbL = dl / 10f;
+                if (Int32.TryParse(parts[extIdx + 1], out dr)) dbR = dr / 10f;
+                if (Int32.TryParse(parts[extIdx + 2], out om)) ovrMask = om;
+            }
+            spectrumDisplay.PushFrame(lVal / 99f, rVal / 99f, spectrumScratch, delayMs, dbL, dbR, ovrMask);
+            if (playerView != null && activePlayerSession)
+                playerView.SpectrumDisplay.PushFrame(lVal / 99f, rVal / 99f, spectrumScratch, delayMs, dbL, dbR, ovrMask);
         }
 
         private static string Explain(string error)
@@ -1784,7 +2046,9 @@ namespace AurallisCore.Desktop
         {
             log.Write("EXIT", "Engine exited with code " + code + (String.IsNullOrEmpty(lastErrorLine) ? "" : " | lastErr=" + lastErrorLine));
             engine.Dispose();
+            bool wasPlayer = activePlayerSession;
             active = false;
+            activePlayerSession = false;
             stopping = false;
             liveInputText = "";
             liveOutputHeadline = "";
@@ -1793,7 +2057,16 @@ namespace AurallisCore.Desktop
             liveFirInfo = "";
             liveSpeedX = 0.0;
             spectrumDisplay.Reset();
+            if (playerView != null) playerView.OnEngineStopped();
             if (closePending) { Close(); return; }
+            if (!String.IsNullOrEmpty(pendingPlayerFile))
+            {
+                string nextFile = pendingPlayerFile;
+                pendingPlayerFile = "";
+                StartSession(true, nextFile);
+                return;
+            }
+            if (wasPlayer && code == 0) showIdle = true;
             showIdle = code == 0;
             if (code != 0)
             {

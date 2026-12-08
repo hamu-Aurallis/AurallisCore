@@ -90,6 +90,7 @@ namespace AurallisCore.Desktop
         }
 
         private readonly PreDspSettings settings;
+        private readonly Func<double> getVolumeDb;
         private readonly Action onChangedLive;
         private readonly System.Windows.Forms.Timer applyDebounce = new System.Windows.Forms.Timer { Interval = 80 };
 
@@ -121,15 +122,28 @@ namespace AurallisCore.Desktop
         private readonly ContextMenuStrip typeMenu = new ContextMenuStrip();
         private int typeMenuTargetSlotIndex;
 
-        // Bottom Left: Stage & Crossfeed (0..10)
+        // Bottom Left: Stage, Crossfeed (BS2B / ITD) & NOS DAC Sinc Comp
         private DarkCard stageCard;
         private readonly Label crossfeedTitle = new Label();
         private readonly MiniRotaryDial crossfeedDial;
+        private readonly MiniPillButton crossfeedModePill = new MiniPillButton("CrossfeedModePill", "BS2B標準");
         private readonly Label crossfeedSub = new Label();
         private readonly Label balanceTitle = new Label();
         private readonly MiniRotaryDial balanceDial;
         private readonly Label polarityTitle = new Label();
         private readonly MiniPillButton polarityPill = new MiniPillButton("PolarityPill", "Normal");
+        private readonly MiniPillButton nosSincPill = new MiniPillButton("NosSincPill", "NOS補償");
+
+        // Bottom Middle: ISO 226 Dynamic Loudness
+        private DarkCard loudnessCard;
+        private readonly Label loudnessEnableTitle = new Label();
+        private readonly DarkCheckBox loudnessEnable = new DarkCheckBox("LoudnessEnable", "");
+        private readonly Label loudnessBassTitle = new Label();
+        private readonly MiniRotaryDial loudnessBassDial;
+        private readonly Label loudnessTrebleTitle = new Label();
+        private readonly MiniRotaryDial loudnessTrebleDial;
+        private readonly Label loudnessRefTitle = new Label();
+        private readonly MiniRotaryDial loudnessRefDial;
 
         // Bottom Right: 64-bit Convolution (.wav)
         private DarkCard convCard;
@@ -140,9 +154,10 @@ namespace AurallisCore.Desktop
         private readonly Label convGainTitle = new Label();
         private readonly MiniRotaryDial convGainDial;
 
-        internal PeqDspPanel(PreDspSettings dspSettings, Action onChangedLive)
+        internal PeqDspPanel(PreDspSettings dspSettings, Func<double> getVolumeDb, Action onChangedLive)
         {
             this.settings = dspSettings;
+            this.getVolumeDb = getVolumeDb;
             this.onChangedLive = onChangedLive;
 
             Dock = DockStyle.Fill;
@@ -161,6 +176,13 @@ namespace AurallisCore.Desktop
             convGainDial = new MiniRotaryDial("ConvGainDial", -24.0, 12.0, 0.0, 0.1, true, false, false, FormatSignedDb);
             convGainDial.ActiveAccent = true;
 
+            loudnessBassDial = new MiniRotaryDial("LoudBassDial", 0.0, 10.0, 6.0, 0.5, false, false, false, FormatPosDb);
+            loudnessBassDial.AccentColor = AurallisTheme.Gold;
+            loudnessTrebleDial = new MiniRotaryDial("LoudTrebleDial", 0.0, 10.0, 4.0, 0.5, false, false, false, FormatPosDb);
+            loudnessTrebleDial.AccentColor = AurallisTheme.Gold;
+            loudnessRefDial = new MiniRotaryDial("LoudRefDial", -60.0, 0.0, -5.0, 1.0, false, false, false, FormatRefDb);
+            loudnessRefDial.AccentColor = AurallisTheme.IceBlue;
+
             BuildTypeMenu();
             Compose();
             ApplyLanguage();
@@ -177,6 +199,18 @@ namespace AurallisCore.Desktop
         {
             if (Math.Abs(v) < 0.05) return "0.0";
             return (v > 0 ? "+" : "") + v.ToString("0.0", CultureInfo.InvariantCulture);
+        }
+
+        private static string FormatPosDb(double v)
+        {
+            if (v < 0.05) return "0.0";
+            return "+" + v.ToString("0.0", CultureInfo.InvariantCulture);
+        }
+
+        private static string FormatRefDb(double v)
+        {
+            if (Math.Abs(v) < 0.05) return "0";
+            return Math.Round(v).ToString("0", CultureInfo.InvariantCulture);
         }
 
         private static string FormatFreq(double hz)
@@ -203,8 +237,15 @@ namespace AurallisCore.Desktop
             return (v < 0 ? "L" : "R") + Math.Abs(v).ToString("0.0", CultureInfo.InvariantCulture);
         }
 
-        private static string CrossfeedCaption(int level)
+        private static string CrossfeedCaption(int level, int mode)
         {
+            if (level <= 0) return L10n.T("0 · OFF", "0 · OFF");
+            if (mode == 1)
+            {
+                int[] itdUs = new[] { 0, 180, 200, 220, 235, 250, 265, 280, 295, 305, 315 };
+                int us = level <= 10 ? itdUs[level] : 250;
+                return String.Format(CultureInfo.InvariantCulture, "{0} · ITD {1}µs", level, us);
+            }
             switch (level)
             {
                 case 1:  return L10n.T("1 · 極微", "1 · Subtle");
@@ -476,23 +517,24 @@ namespace AurallisCore.Desktop
             peqBox.Controls.Add(peqGrid);
             root.Controls.Add(peqBox, 0, 0);
 
-            // === 2. Bottom Row: Stage & Crossfeed (Left) + 64-bit WAV Convolution (Right) ===
+            // === 2. Bottom Row: Stage & Crossfeed (Left) + ISO 226 Loudness (Middle) + 64-bit WAV Convolution (Right) ===
             var bottomRow = new TableLayoutPanel {
-                ColumnCount = 2,
+                ColumnCount = 3,
                 RowCount = 1,
                 Dock = DockStyle.Fill,
                 BackColor = Color.Transparent,
                 Margin = Padding.Empty
             };
-            bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
-            bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38f));
+            bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 31f));
+            bottomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 31f));
             bottomRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
-            // Bottom Left: Stage & Crossfeed (0..10)
-            stageCard = new DarkCard("", "CROSSFEED 0–10 · BALANCE · PHASE");
+            // Bottom Left: Stage, Crossfeed (BS2B / ITD) & NOS Sinc Comp
+            stageCard = new DarkCard("", "XFEED · BAL · NOS");
             stageCard.Dock = DockStyle.Fill;
-            stageCard.Padding = new Padding(14, 36, 14, 8);
-            stageCard.Margin = new Padding(0, 0, 6, 0);
+            stageCard.Padding = new Padding(10, 34, 10, 6);
+            stageCard.Margin = new Padding(0, 0, 5, 0);
 
             var stageGrid = new TableLayoutPanel {
                 ColumnCount = 3,
@@ -501,15 +543,15 @@ namespace AurallisCore.Desktop
                 BackColor = Color.Transparent,
                 Margin = Padding.Empty
             };
-            stageGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38f));
-            stageGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 31f));
-            stageGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 31f));
+            stageGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 53f));
+            stageGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 22f));
+            stageGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25f));
             stageGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
-            // Col 0: Crossfeed 0-5 dial + caption
+            // Col 0: Crossfeed 0-10 dial + Mode selector (BS2B標準 / ITD付き高度) + caption
             var xfCell = new TableLayoutPanel { ColumnCount = 2, RowCount = 1, Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
-            xfCell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54f));
-            xfCell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46f));
+            xfCell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42f));
+            xfCell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58f));
             xfCell.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
             var xfLeft = new TableLayoutPanel { ColumnCount = 1, RowCount = 2, Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
             xfLeft.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
@@ -519,12 +561,23 @@ namespace AurallisCore.Desktop
             crossfeedDial.Dock = DockStyle.Fill;
             xfLeft.Controls.Add(crossfeedTitle, 0, 0);
             xfLeft.Controls.Add(crossfeedDial, 0, 1);
+
+            var xfRight = new TableLayoutPanel { ColumnCount = 1, RowCount = 2, Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = new Padding(4, 14, 2, 4) };
+            xfRight.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            xfRight.RowStyles.Add(new RowStyle(SizeType.Percent, 54f));
+            xfRight.RowStyles.Add(new RowStyle(SizeType.Percent, 46f));
+            crossfeedModePill.Dock = DockStyle.Fill;
+            crossfeedModePill.Margin = new Padding(0, 2, 0, 3);
+            crossfeedModePill.ActiveColor = AurallisTheme.IceBlue;
             crossfeedSub.Dock = DockStyle.Fill;
             crossfeedSub.ForeColor = AurallisTheme.TextSecondary;
-            crossfeedSub.Font = AurallisTheme.UiFont(8.2f);
-            crossfeedSub.TextAlign = ContentAlignment.MiddleLeft;
+            crossfeedSub.Font = AurallisTheme.UiFont(7.6f);
+            crossfeedSub.TextAlign = ContentAlignment.MiddleCenter;
+            xfRight.Controls.Add(crossfeedModePill, 0, 0);
+            xfRight.Controls.Add(crossfeedSub, 0, 1);
+
             xfCell.Controls.Add(xfLeft, 0, 0);
-            xfCell.Controls.Add(crossfeedSub, 1, 0);
+            xfCell.Controls.Add(xfRight, 1, 0);
             stageGrid.Controls.Add(xfCell, 0, 0);
 
             // Col 1: Balance dial
@@ -538,28 +591,96 @@ namespace AurallisCore.Desktop
             balCell.Controls.Add(balanceDial, 0, 1);
             stageGrid.Controls.Add(balCell, 1, 0);
 
-            // Col 2: Polarity pill
-            var polCell = new TableLayoutPanel { ColumnCount = 1, RowCount = 2, Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = new Padding(4, 0, 0, 0) };
+            // Col 2: Polarity + NOS DAC Sinc Roll-Off Compensation pills
+            var polCell = new TableLayoutPanel { ColumnCount = 1, RowCount = 2, Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = new Padding(3, 0, 0, 0) };
             polCell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             polCell.RowStyles.Add(new RowStyle(SizeType.Absolute, 16f));
             polCell.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
             ConfigureSmallHeader(polarityTitle);
-            var polBtnHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Padding = new Padding(4, 14, 4, 14) };
+            var polStack = new TableLayoutPanel { ColumnCount = 1, RowCount = 2, Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = new Padding(0, 4, 0, 2) };
+            polStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            polStack.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+            polStack.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
             polarityPill.Dock = DockStyle.Fill;
+            polarityPill.Margin = new Padding(1, 2, 1, 3);
             polarityPill.ActiveColor = AurallisTheme.Amber;
-            polBtnHost.Controls.Add(polarityPill);
+            nosSincPill.Dock = DockStyle.Fill;
+            nosSincPill.Margin = new Padding(1, 3, 1, 2);
+            nosSincPill.ActiveColor = AurallisTheme.Emerald;
+            polStack.Controls.Add(polarityPill, 0, 0);
+            polStack.Controls.Add(nosSincPill, 0, 1);
             polCell.Controls.Add(polarityTitle, 0, 0);
-            polCell.Controls.Add(polBtnHost, 0, 1);
+            polCell.Controls.Add(polStack, 0, 1);
             stageGrid.Controls.Add(polCell, 2, 0);
 
             stageCard.Body.Controls.Add(stageGrid);
             bottomRow.Controls.Add(stageCard, 0, 0);
 
+            // Bottom Middle: ISO 226 Dynamic Loudness
+            loudnessCard = new DarkCard("", "ISO 226");
+            loudnessCard.Dock = DockStyle.Fill;
+            loudnessCard.Padding = new Padding(10, 34, 10, 6);
+            loudnessCard.Margin = new Padding(5, 0, 5, 0);
+
+            var loudGrid = new TableLayoutPanel {
+                ColumnCount = 4,
+                RowCount = 1,
+                Dock = DockStyle.Fill,
+                BackColor = Color.Transparent,
+                Margin = Padding.Empty
+            };
+            loudGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 22f));
+            loudGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 26f));
+            loudGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 26f));
+            loudGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 26f));
+            loudGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            var loudEnCol = new TableLayoutPanel { ColumnCount = 1, RowCount = 2, Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
+            loudEnCol.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            loudEnCol.RowStyles.Add(new RowStyle(SizeType.Absolute, 16f));
+            loudEnCol.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            ConfigureSmallHeader(loudnessEnableTitle);
+            var loudEnHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
+            loudEnHost.Controls.Add(loudnessEnable);
+            Action centerLoudToggle = () => {
+                if (loudEnHost.ClientSize.Width <= 0) return;
+                float sc = 1f;
+                using (var g = loudEnHost.CreateGraphics()) sc = AurallisTheme.DpiScale(g);
+                int tw = AurallisTheme.S(38f, sc);
+                int th = AurallisTheme.S(24f, sc);
+                int tx = Math.Max(0, (loudEnHost.ClientSize.Width - tw) / 2);
+                int ty = Math.Max(0, (loudEnHost.ClientSize.Height - th) / 2 - AurallisTheme.S(4f, sc));
+                loudnessEnable.SetBounds(tx, ty, tw, th);
+            };
+            loudEnHost.Resize += (s, e) => centerLoudToggle();
+            loudEnHost.Layout += (s, e) => centerLoudToggle();
+            loudEnCol.Controls.Add(loudnessEnableTitle, 0, 0);
+            loudEnCol.Controls.Add(loudEnHost, 0, 1);
+            loudGrid.Controls.Add(loudEnCol, 0, 0);
+
+            Func<Label, MiniRotaryDial, Control> makeDialCol = (lbl, dial) => {
+                var col = new TableLayoutPanel { ColumnCount = 1, RowCount = 2, Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
+                col.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+                col.RowStyles.Add(new RowStyle(SizeType.Absolute, 16f));
+                col.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+                ConfigureSmallHeader(lbl);
+                dial.Dock = DockStyle.Fill;
+                col.Controls.Add(lbl, 0, 0);
+                col.Controls.Add(dial, 0, 1);
+                return col;
+            };
+            loudGrid.Controls.Add(makeDialCol(loudnessBassTitle, loudnessBassDial), 1, 0);
+            loudGrid.Controls.Add(makeDialCol(loudnessTrebleTitle, loudnessTrebleDial), 2, 0);
+            loudGrid.Controls.Add(makeDialCol(loudnessRefTitle, loudnessRefDial), 3, 0);
+
+            loudnessCard.Body.Controls.Add(loudGrid);
+            bottomRow.Controls.Add(loudnessCard, 1, 0);
+
             // Bottom Right: 64-bit Convolution (.wav)
-            convCard = new DarkCard("", "FP64 PARTITIONED FFT");
+            convCard = new DarkCard("", "FP64 FFT");
             convCard.Dock = DockStyle.Fill;
-            convCard.Padding = new Padding(14, 36, 14, 8);
-            convCard.Margin = new Padding(6, 0, 0, 0);
+            convCard.Padding = new Padding(10, 34, 10, 6);
+            convCard.Margin = new Padding(5, 0, 0, 0);
 
             var convGrid = new TableLayoutPanel {
                 ColumnCount = 2,
@@ -568,8 +689,8 @@ namespace AurallisCore.Desktop
                 BackColor = Color.Transparent,
                 Margin = Padding.Empty
             };
-            convGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 74f));
-            convGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 26f));
+            convGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 72f));
+            convGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28f));
             convGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
             var convLeft = new TableLayoutPanel {
@@ -577,16 +698,16 @@ namespace AurallisCore.Desktop
                 RowCount = 2,
                 Dock = DockStyle.Fill,
                 BackColor = Color.Transparent,
-                Margin = new Padding(0, 0, 6, 0)
+                Margin = new Padding(0, 0, 4, 0)
             };
             convLeft.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             convLeft.RowStyles.Add(new RowStyle(SizeType.Percent, 48f));
             convLeft.RowStyles.Add(new RowStyle(SizeType.Percent, 52f));
 
             var convTopRow = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
-            convEnable.Size = new Size(92, 24);
+            convEnable.Size = new Size(76, 24);
             convFileLabel.ForeColor = AurallisTheme.TextSecondary;
-            convFileLabel.Font = AurallisTheme.MonoFont(8.2f);
+            convFileLabel.Font = AurallisTheme.MonoFont(7.8f);
             convFileLabel.TextAlign = ContentAlignment.MiddleLeft;
             convFileLabel.AutoEllipsis = true;
             convTopRow.Controls.Add(convEnable);
@@ -596,16 +717,16 @@ namespace AurallisCore.Desktop
                 float sc = 1f;
                 using (var g = convTopRow.CreateGraphics()) sc = AurallisTheme.DpiScale(g);
                 int h = convTopRow.ClientSize.Height;
-                int ew = AurallisTheme.S(82f, sc);
+                int ew = AurallisTheme.S(40f, sc);
                 convEnable.SetBounds(0, 0, ew, h);
-                convFileLabel.SetBounds(ew + AurallisTheme.S(4f, sc), 0, Math.Max(40, convTopRow.ClientSize.Width - ew - AurallisTheme.S(6f, sc)), h);
+                convFileLabel.SetBounds(ew + AurallisTheme.S(4f, sc), 0, Math.Max(30, convTopRow.ClientSize.Width - ew - AurallisTheme.S(6f, sc)), h);
             };
             convTopRow.Resize += (s, e) => layoutConvTop();
             convTopRow.Layout += (s, e) => layoutConvTop();
 
             var convBtnRow = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
-            convBrowseBtn.Font = AurallisTheme.UiBoldFont(8.4f);
-            convClearBtn.Font = AurallisTheme.UiBoldFont(8.4f);
+            convBrowseBtn.Font = AurallisTheme.UiBoldFont(8.0f);
+            convClearBtn.Font = AurallisTheme.UiBoldFont(8.0f);
             convBtnRow.Controls.Add(convBrowseBtn);
             convBtnRow.Controls.Add(convClearBtn);
             Action layoutConvBtns = () => {
@@ -613,12 +734,13 @@ namespace AurallisCore.Desktop
                 float sc = 1f;
                 using (var g = convBtnRow.CreateGraphics()) sc = AurallisTheme.DpiScale(g);
                 int h = convBtnRow.ClientSize.Height;
-                int bh = Math.Min(h - 2, AurallisTheme.S(27f, sc));
+                int bh = Math.Min(h - 2, AurallisTheme.S(26f, sc));
                 int by = Math.Max(0, (h - bh) / 2);
-                int bw = AurallisTheme.S(112f, sc);
-                int cw = AurallisTheme.S(70f, sc);
+                int gap = AurallisTheme.S(6f, sc);
+                int cw = AurallisTheme.S(54f, sc);
+                int bw = Math.Max(AurallisTheme.S(72f, sc), convBtnRow.ClientSize.Width - cw - gap);
                 convBrowseBtn.SetBounds(0, by, bw, bh);
-                convClearBtn.SetBounds(bw + AurallisTheme.S(8f, sc), by, cw, bh);
+                convClearBtn.SetBounds(bw + gap, by, cw, bh);
             };
             convBtnRow.Resize += (s, e) => layoutConvBtns();
             convBtnRow.Layout += (s, e) => layoutConvBtns();
@@ -638,7 +760,7 @@ namespace AurallisCore.Desktop
             convGrid.Controls.Add(convGainCell, 1, 0);
 
             convCard.Body.Controls.Add(convGrid);
-            bottomRow.Controls.Add(convCard, 1, 0);
+            bottomRow.Controls.Add(convCard, 2, 0);
 
             root.Controls.Add(bottomRow, 0, 1);
             Controls.Add(root);
@@ -675,14 +797,21 @@ namespace AurallisCore.Desktop
             freqRowLabel.Text = "Freq";
             qRowLabel.Text = "Q";
 
-            stageCard.SetHeader(L10n.T("音場・クロスフィード", "Stage & Crossfeed"), "CROSSFEED 0–10 · BALANCE · PHASE");
+            stageCard.SetHeader(L10n.T("音場・クロスフィード", "Stage & Crossfeed"), "BS2B / ITD · NOS");
             crossfeedTitle.Text = L10n.T("クロスフィード", "Crossfeed");
             balanceTitle.Text = L10n.T("バランス", "Balance");
-            polarityTitle.Text = L10n.T("極性", "Polarity");
+            polarityTitle.Text = L10n.T("極性 / NOS", "Phase / NOS");
 
-            convCard.SetHeader(L10n.T("コンボリューション (.wav)", "Convolution (.wav)"), "FP64 PARTITIONED FFT");
-            convEnable.Text = L10n.T("有効", "On");
-            convBrowseBtn.Text = L10n.T("WAV を選択…", "Select WAV…");
+            loudnessEnableTitle.Text = L10n.T("有効", "Active");
+            loudnessEnable.Text = "";
+            loudnessBassTitle.Text = "Bass";
+            loudnessTrebleTitle.Text = "Treble";
+            loudnessRefTitle.Text = "Vol-Ref";
+            RefreshLoudnessStatus();
+
+            convCard.SetHeader(L10n.T("コンボリューション", "Convolution"), "FP64 FFT");
+            convEnable.Text = "";
+            convBrowseBtn.Text = L10n.T("WAV 選択…", "WAV…");
             convClearBtn.Text = L10n.T("解除", "Clear");
             convGainTitle.Text = "Gain";
 
@@ -749,8 +878,14 @@ namespace AurallisCore.Desktop
 
                 crossfeedDial.SetValueSilent(settings.CrossfeedLevel);
                 crossfeedDial.ActiveAccent = (settings.CrossfeedLevel > 0);
-                crossfeedSub.Text = CrossfeedCaption(settings.CrossfeedLevel);
-                crossfeedSub.ForeColor = settings.CrossfeedLevel > 0 ? AurallisTheme.Emerald : AurallisTheme.TextMuted;
+                crossfeedModePill.Active = (settings.CrossfeedMode == 1);
+                crossfeedModePill.Text = settings.CrossfeedMode == 1
+                    ? L10n.T("ITD付き高度", "Adv ITD")
+                    : L10n.T("BS2B標準", "BS2B Std");
+                crossfeedSub.Text = CrossfeedCaption(settings.CrossfeedLevel, settings.CrossfeedMode);
+                crossfeedSub.ForeColor = settings.CrossfeedLevel > 0
+                    ? (settings.CrossfeedMode == 1 ? AurallisTheme.IceBlue : AurallisTheme.Emerald)
+                    : AurallisTheme.TextMuted;
 
                 balanceDial.SetValueSilent(settings.BalanceDb);
                 balanceDial.ActiveAccent = (Math.Abs(settings.BalanceDb) > 0.05);
@@ -760,10 +895,24 @@ namespace AurallisCore.Desktop
                     ? L10n.T("180° 反転", "180° Inv")
                     : L10n.T("正相", "Normal");
 
+                nosSincPill.Active = settings.NosSincComp;
+                nosSincPill.Text = settings.NosSincComp
+                    ? L10n.T("NOS補償 ON", "NOS Comp ON")
+                    : L10n.T("NOS補償", "NOS Comp");
+
+                loudnessEnable.Checked = settings.LoudnessEnabled;
+                loudnessBassDial.SetValueSilent(settings.LoudnessBassDb);
+                loudnessBassDial.ActiveAccent = settings.LoudnessEnabled;
+                loudnessTrebleDial.SetValueSilent(settings.LoudnessTrebleDb);
+                loudnessTrebleDial.ActiveAccent = settings.LoudnessEnabled;
+                loudnessRefDial.SetValueSilent(settings.LoudnessVolRefDb);
+                loudnessRefDial.ActiveAccent = settings.LoudnessEnabled;
+                RefreshLoudnessStatus();
+
                 convEnable.Checked = settings.ConvEnabled;
                 if (String.IsNullOrWhiteSpace(settings.ConvPath))
                 {
-                    convFileLabel.Text = L10n.T("未選択（REW / AutoEQ .wav）", "None (REW / AutoEQ .wav)");
+                    convFileLabel.Text = L10n.T("未選択 (REW / AutoEQ .wav)", "None (REW / AutoEQ .wav)");
                     convFileLabel.ForeColor = AurallisTheme.TextMuted;
                 }
                 else
@@ -777,6 +926,21 @@ namespace AurallisCore.Desktop
                 eqGraph.BindSettings(settings, selectedBand);
             }
             finally { populating = false; }
+        }
+
+        internal void RefreshLoudnessStatus()
+        {
+            if (loudnessCard == null) return;
+            double vol = getVolumeDb != null ? getVolumeDb() : -3.0;
+            double f = settings.ComputeLoudnessFactor(vol);
+            string sub = "ISO 226";
+            if (settings.LoudnessEnabled)
+            {
+                double b = settings.LoudnessBassDb * f;
+                double t = settings.LoudnessTrebleDb * f;
+                sub = String.Format(CultureInfo.InvariantCulture, "+{0:0.0} / +{1:0.0} dB", b, t);
+            }
+            loudnessCard.SetHeader(L10n.T("ラウドネス", "Loudness"), sub);
         }
 
         private void ScheduleLiveApply()
@@ -948,8 +1112,16 @@ namespace AurallisCore.Desktop
                 if (populating) return;
                 settings.CrossfeedLevel = (int)Math.Round(crossfeedDial.Value);
                 crossfeedDial.ActiveAccent = (settings.CrossfeedLevel > 0);
-                crossfeedSub.Text = CrossfeedCaption(settings.CrossfeedLevel);
-                crossfeedSub.ForeColor = settings.CrossfeedLevel > 0 ? AurallisTheme.Emerald : AurallisTheme.TextMuted;
+                crossfeedSub.Text = CrossfeedCaption(settings.CrossfeedLevel, settings.CrossfeedMode);
+                crossfeedSub.ForeColor = settings.CrossfeedLevel > 0
+                    ? (settings.CrossfeedMode == 1 ? AurallisTheme.IceBlue : AurallisTheme.Emerald)
+                    : AurallisTheme.TextMuted;
+                ScheduleLiveApply();
+            };
+
+            crossfeedModePill.Click += (s, e) => {
+                settings.CrossfeedMode = (settings.CrossfeedMode == 1) ? 0 : 1;
+                SyncFromSettings();
                 ScheduleLiveApply();
             };
 
@@ -963,6 +1135,37 @@ namespace AurallisCore.Desktop
             polarityPill.Click += (s, e) => {
                 settings.InvertPolarity = !settings.InvertPolarity;
                 SyncFromSettings();
+                ScheduleLiveApply();
+            };
+
+            nosSincPill.Click += (s, e) => {
+                settings.NosSincComp = !settings.NosSincComp;
+                SyncFromSettings();
+                ScheduleLiveApply();
+            };
+
+            loudnessEnable.CheckedChanged += (s, e) => {
+                if (populating) return;
+                settings.LoudnessEnabled = loudnessEnable.Checked;
+                SyncFromSettings();
+                ScheduleLiveApply();
+            };
+            loudnessBassDial.ValueChanged += (s, e) => {
+                if (populating) return;
+                settings.LoudnessBassDb = loudnessBassDial.Value;
+                RefreshLoudnessStatus();
+                ScheduleLiveApply();
+            };
+            loudnessTrebleDial.ValueChanged += (s, e) => {
+                if (populating) return;
+                settings.LoudnessTrebleDb = loudnessTrebleDial.Value;
+                RefreshLoudnessStatus();
+                ScheduleLiveApply();
+            };
+            loudnessRefDial.ValueChanged += (s, e) => {
+                if (populating) return;
+                settings.LoudnessVolRefDb = loudnessRefDial.Value;
+                RefreshLoudnessStatus();
                 ScheduleLiveApply();
             };
 

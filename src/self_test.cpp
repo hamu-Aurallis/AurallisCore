@@ -1302,8 +1302,87 @@ void check_pre_dsp() {
         max_conv_err = std::max({max_conv_err, std::abs(conv_out[n].l - ref_l), std::abs(conv_out[n].r - ref_r)});
     }
     require(max_conv_err < 1e-13, "Self-test: 64-bit FFT convolution diverged from direct convolution");
+
+    // 5) ISO 226 Dynamic Loudness: exact 0 dB bypass at vol == vol_ref, +6 dB bass / +4 dB treble at vol_ref - 20 dB
+    PreDspConfig ld;
+    ld.loudness_enabled = true;
+    ld.loudness_bass_db = 6.0;
+    ld.loudness_treble_db = 4.0;
+    ld.loudness_vol_ref_db = -5.0;
+    proc.configure(ld, fs, false, -5.0);
+    require(proc.bypass(), "Self-test: Loudness did not bypass cleanly at Vol-Ref");
+    proc.configure(ld, fs, false, -25.0);
+    require(!proc.bypass(), "Self-test: Loudness did not engage below Vol-Ref");
+    std::vector<Frame> ld_sig(4096);
+    for (size_t i = 0; i < ld_sig.size(); ++i) {
+        const double t = double(i) / fs;
+        ld_sig[i] = {std::sin(2.0 * std::numbers::pi * 35.0 * t), std::sin(2.0 * std::numbers::pi * 16000.0 * t)};
+    }
+    const auto ld_out = proc.process(ld_sig);
+    double pk_bass = 0.0, pk_treb = 0.0;
+    for (size_t i = 2048; i < ld_out.size(); ++i) {
+        pk_bass = std::max(pk_bass, std::abs(ld_out[i].l));
+        pk_treb = std::max(pk_treb, std::abs(ld_out[i].r));
+    }
+    const double bass_boost_db = 20.0 * std::log10(pk_bass);
+    const double treb_boost_db = 20.0 * std::log10(pk_treb);
+    require(bass_boost_db > 4.5 && bass_boost_db < 6.5 && treb_boost_db > 2.8 && treb_boost_db < 4.5,
+            "Self-test: ISO 226 Loudness bass/treble shelf boost out of expected range");
+
+    // 6) Advanced ITD Crossfeed (mode 1, level 5): DC mono unity + ~250 us contralateral impulse arrival delay
+    PreDspConfig xfitd;
+    xfitd.crossfeed_level = 5;
+    xfitd.crossfeed_mode = 1;
+    proc.configure(xfitd, fs, false);
+    std::vector<Frame> dc_mono(1024, Frame{1.0, 1.0});
+    const auto dc_out = proc.process(dc_mono);
+    require(std::abs(dc_out.back().l - 1.0) < 1e-6 && std::abs(dc_out.back().r - 1.0) < 1e-6,
+            "Self-test: ITD Crossfeed altered DC mono unity gain");
+    proc.configure(xfitd, fs, false);
+    std::vector<Frame> imp(128, Frame{0.0, 0.0});
+    imp[0].l = 1.0;
+    const auto imp_out = proc.process(imp);
+    // Expected ITD = 250 us @ 44.1 kHz = ~11.025 samples -> R must stay near 0 before sample 10 and rise sharply after
+    double early_r = 0.0, delayed_r = 0.0;
+    for (size_t i = 0; i < 10; ++i) early_r = std::max(early_r, std::abs(imp_out[i].r));
+    for (size_t i = 10; i < 40; ++i) delayed_r = std::max(delayed_r, std::abs(imp_out[i].r));
+    require(early_r < 1e-12 && delayed_r > 0.001, "Self-test: ITD Crossfeed contralateral delay missing or leaked early");
+
+    // 7) NOS DAC Linear-Phase Sinc Roll-Off Compensation (@ 48 kHz: 100 Hz ~0.0 dB, 20 kHz ~+2.66 dB; @ 44.1 kHz: 20 kHz ~+3.22 dB)
+    PreDspConfig nos;
+    nos.nos_sinc_comp = true;
+    proc.configure(nos, fs, false);
+    std::vector<Frame> nos_sig(2048);
+    for (size_t i = 0; i < nos_sig.size(); ++i) {
+        const double t = double(i) / fs;
+        nos_sig[i] = {std::sin(2.0 * std::numbers::pi * 100.0 * t), std::sin(2.0 * std::numbers::pi * 20000.0 * t)};
+    }
+    const auto nos_out = proc.process(nos_sig);
+    double nos_pk_100 = 0.0, nos_pk_20k = 0.0;
+    for (size_t i = 512; i < nos_out.size(); ++i) {
+        nos_pk_100 = std::max(nos_pk_100, std::abs(nos_out[i].l));
+        nos_pk_20k = std::max(nos_pk_20k, std::abs(nos_out[i].r));
+    }
+    const double nos_100_db = 20.0 * std::log10(nos_pk_100);
+    const double nos_20k_db = 20.0 * std::log10(nos_pk_20k);
+    require(std::abs(nos_100_db) < 0.05 && nos_20k_db > 2.50 && nos_20k_db < 2.85,
+            "Self-test: NOS DAC inverse-sinc compensation gain @ 48 kHz out of expected range");
+    proc.configure(nos, 44100u, false);
+    for (size_t i = 0; i < nos_sig.size(); ++i) {
+        const double t = double(i) / 44100.0;
+        nos_sig[i] = {std::sin(2.0 * std::numbers::pi * 100.0 * t), std::sin(2.0 * std::numbers::pi * 20000.0 * t)};
+    }
+    const auto nos_out44 = proc.process(nos_sig);
+    double nos_pk_20k_44 = 0.0;
+    for (size_t i = 512; i < nos_out44.size(); ++i) nos_pk_20k_44 = std::max(nos_pk_20k_44, std::abs(nos_out44[i].r));
+    const double nos_20k_44_db = 20.0 * std::log10(nos_pk_20k_44);
+    require(nos_20k_44_db > 3.05 && nos_20k_44_db < 3.40,
+            "Self-test: NOS DAC inverse-sinc compensation gain @ 44.1 kHz out of expected range");
+
     std::cout << "Pre-DSP 64-bit: PEQ verified, Crossfeed mono err " << max_mono_err
-              << " / ILD " << ild_db << " dB, FFT Conv max err " << max_conv_err << "\n";
+              << " / ILD " << ild_db << " dB / ITD verified, NOS-Sinc +" << nos_20k_44_db
+              << " dB (@44.1k) / +" << nos_20k_db << " dB (@48k), Loudness +" << bass_boost_db << "/+" << treb_boost_db
+              << " dB, FFT Conv max err " << max_conv_err << "\n";
 }
 
 void run_dsp_test(const std::filesystem::path& directory) {

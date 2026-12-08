@@ -100,13 +100,14 @@ namespace AurallisCore.Desktop
             set { if (Rate >= 512) Modulator512 = value; else Modulator = value; }
         }
 
-        internal string Arguments(string stop, int pid, bool muted, string predspPath)
+        internal string Arguments(string stop, int pid, bool muted, string predspPath, bool playerMode = false)
         {
             string engineOutput = IsPcm ? (Output == "native" ? "native" : "wasapi")
                                         : (Output == "native" ? "native" : "dop");
+            string engineInput = playerMode ? "player" : Input;
             var parts = new List<string> {
                 "--stop-event", stop, "--dac", "generic", "--mode", OutputMode,
-                "--input", Input, "--output", engineOutput,
+                "--input", engineInput, "--output", engineOutput,
                 "--family", Family, "--1x", One, "--nx", Nx,
                 "--latency-ms", Buffer.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "--volume-db", VolumeDb.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
@@ -136,14 +137,14 @@ namespace AurallisCore.Desktop
                 parts.AddRange(new[] { "--asio-driver", Driver });
             if ((engineOutput == "dop" || engineOutput == "wasapi") && !String.IsNullOrWhiteSpace(Endpoint))
                 parts.AddRange(new[] { "--output-device", Endpoint });
-            if (Input == "loopback")
+            if (!playerMode && Input == "loopback")
             {
                 if (CaptureProcess)
                     parts.AddRange(new[] { "--capture-pid", pid.ToString(System.Globalization.CultureInfo.InvariantCulture) });
                 else
                     parts.AddRange(new[] { "--capture-device", CaptureEndpoint });
             }
-            if (Cuda && Input == "asio")
+            if (Cuda && (playerMode || Input == "asio"))
             {
                 parts.Add("--cuda");
                 if (!String.IsNullOrWhiteSpace(GpuDevice) && GpuDevice != "auto")
@@ -238,11 +239,11 @@ namespace AurallisCore.Desktop
             };
         }
 
-        internal void Start(Preferences settings, int pid, bool muted, string predspPath)
+        internal void Start(Preferences settings, int pid, bool muted, string predspPath, bool playerMode = false)
         {
             string name = @"Local\AurallisCore.Gui.Stop." + Guid.NewGuid().ToString("N");
             stop = new EventWaitHandle(false, EventResetMode.ManualReset, name);
-            LastArguments = settings.Arguments(name, pid, muted, predspPath);
+            LastArguments = settings.Arguments(name, pid, muted, predspPath, playerMode);
             var process = new Process { StartInfo = StartInfo(LastArguments, true) };
             try
             {

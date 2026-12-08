@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -309,14 +310,14 @@ unsigned validate(DspOptions o) {
         if (o.input_rate<32000 || o.input_rate>192000
             || o.pcm_output_rate<44100 || o.pcm_output_rate>768000
             || (o.pcm_bits!=24 && o.pcm_bits!=32)
-            || !(o.volume_db>=-30 && o.volume_db<=0))
+            || !(o.volume_db>=-99 && o.volume_db<=0))
             throw std::invalid_argument("Unsupported PCM output rate, bit depth or volume");
         return o.pcm_output_rate;
     }
     if (o.input_rate<32000 || o.input_rate>192000
         || (o.base_rate!=44100 && o.base_rate!=48000)
         || (o.multiplier!=64 && o.multiplier!=128 && o.multiplier!=256 && o.multiplier!=512)
-        || !(o.drive>0 && o.drive<=.48) || !(o.volume_db>=-30 && o.volume_db<=0))
+        || !(o.drive>0 && o.drive<=.48) || !(o.volume_db>=-99 && o.volume_db<=0))
         throw std::invalid_argument("Unsupported PCM/DSD rate or drive");
     if (o.noise.high_rate && o.multiplier<512)
         throw std::invalid_argument("512+fs modulator requires DSD512 or higher");
@@ -464,6 +465,8 @@ struct Converter::Impl {
     long double target_bytes=0;
     uint64_t delivered=0;
     double last_ppm=0;
+    double total_fir_sec=0.;
+    double live_peak_fallback=0.;
     std::vector<BytePair> tail;
     std::vector<PcmFrame32> pcm_tail;
     bool draining=false, finished=false;
@@ -565,7 +568,7 @@ Converter::Converter(DspOptions options) : impl(std::make_unique<Impl>(options))
 Converter::~Converter()=default;
 void Converter::set_volume(double volume_db, bool muted) {
     auto& s=*impl;
-    const double clamped=std::clamp(volume_db,-30.0,0.0);
+    const double clamped=std::clamp(volume_db,-99.0,0.0);
     const double next=muted?0.0:std::pow(10.0,(clamped-s.init_volume_db)/20.0);
     s.start_ramp(s.current_rel_gain,next,0.015);
 }
@@ -586,14 +589,19 @@ std::span<const BytePair> Converter::process(std::span<const Frame> input, doubl
         s.target_bytes+=static_cast<long double>(input.size())*s.options.base_rate*s.options.multiplier
             /(8.L*s.options.input_rate*(1+trim*1e-6L));
     }
+    const auto t_fir0=std::chrono::steady_clock::now();
     const auto raw_frames=s.interpolate(input,ppm);
     const auto frames=s.apply_live_gain(raw_frames);
     if (s.headroom) {
         s.modulation_input.reserve(frames.size());
         s.headroom->run(frames,[&s](Frame frame){s.modulation_input.push_back(frame);});
     } else {
+        double pk=s.live_peak_fallback;
+        for (const auto& f:frames) pk=std::max({pk,std::abs(f.l),std::abs(f.r)});
+        s.live_peak_fallback=pk;
         s.modulation_input.assign(frames.begin(),frames.end());
     }
+    s.total_fir_sec+=std::chrono::duration<double>(std::chrono::steady_clock::now()-t_fir0).count();
     s.result.clear();
     if (s.modulation->parallel()) s.modulation->collect(s.result);
     if (!s.draining || s.delivered+s.result.size()<static_cast<uint64_t>(std::floor(s.target_bytes+1e-7L))) {
@@ -635,13 +643,22 @@ std::span<const PcmFrame32> Converter::process_pcm(std::span<const Frame> input,
         s.target_bytes+=static_cast<long double>(input.size())*s.options.pcm_output_rate
             /(static_cast<long double>(s.options.input_rate)*(1+trim*1e-6L));
     }
+    const auto t_fir0=std::chrono::steady_clock::now();
     const auto raw_frames=s.interpolate(input,ppm);
     const auto frames=s.apply_live_gain(raw_frames);
     s.pcm_result.clear();
     s.pcm_result.reserve(frames.size());
     const auto emit=[&s](Frame frame){ s.pcm_result.push_back(s.pcm_quantizer->quantize(frame)); };
     if (s.headroom) s.headroom->run(frames,emit);
-    else for (const auto& frame:frames) emit(frame);
+    else {
+        double pk=s.live_peak_fallback;
+        for (const auto& frame:frames) {
+            pk=std::max({pk,std::abs(frame.l),std::abs(frame.r)});
+            emit(frame);
+        }
+        s.live_peak_fallback=pk;
+    }
+    s.total_fir_sec+=std::chrono::duration<double>(std::chrono::steady_clock::now()-t_fir0).count();
     if (s.draining) {
         const auto target=static_cast<uint64_t>(std::floor(s.target_bytes+1e-7L));
         s.pcm_result.resize(std::min<uint64_t>(s.pcm_result.size(),target>s.delivered?target-s.delivered:0));
@@ -712,6 +729,19 @@ double Converter::peak_linear() const {
     return impl->pcm_quantizer?impl->pcm_quantizer->peak():impl->modulation->stats().peak;
 }
 double Converter::peak_gain_reduction_db() const { return impl->headroom?impl->headroom->reduction_db():0.; }
+void Converter::take_live_meters(double& peak_dbtp, double& gr_db) {
+    double pk=0.;
+    gr_db=0.;
+    if (impl->headroom) {
+        impl->headroom->take_live(pk,gr_db);
+    } else {
+        pk=impl->live_peak_fallback;
+        impl->live_peak_fallback=0.;
+    }
+    peak_dbtp=pk>1e-6?20.*std::log10(pk):-120.;
+}
+double Converter::fir_busy_seconds() const { return impl->total_fir_sec; }
+double Converter::mod_busy_seconds() const { return impl->modulation?impl->modulation->busy_seconds():0.; }
 bool Converter::parallel_modulation() const { return impl->modulation && impl->modulation->parallel(); }
 unsigned Converter::pcm_active_shaper_order() const {
     return impl->pcm_quantizer?impl->pcm_quantizer->active_order():0;

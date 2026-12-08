@@ -53,7 +53,7 @@ $wide = New-TemporaryFile
 try {
     & $Compiler @flags -mavx512f -mavx512dq -mavx512vl -c (Join-Path $Source 'trellis_avx512.cpp') -o $wide.FullName
     if ($LASTEXITCODE) { throw 'AVX-512 trellis build failed' }
-    & $Compiler @flags -municode @files -x none $wide.FullName -o $exe -lole32 -luuid -lmmdevapi -lavrt -ladvapi32 -lksuser
+    & $Compiler @flags -municode @files -x none $wide.FullName -o $exe -lole32 -luuid -lmmdevapi -lavrt -ladvapi32 -lksuser -lmfplat -lmfreadwrite -lmfuuid
     if ($LASTEXITCODE) { throw 'Bridge executable build failed' }
 } finally {
     Remove-Item -LiteralPath $wide.FullName
@@ -64,7 +64,7 @@ $desktop = Join-Path $Source 'desktop'
 $manifest = Join-Path $desktop 'app.manifest'
 $icon = Join-Path $desktop 'aurallis.ico'
 $gui = Join-Path $PSScriptRoot 'AurallisCore.exe'
-$guiSources = @('Strings.cs','DspConfig.cs','Updater.cs','Engine.cs','ThemeControls.cs','PeqDspPanel.cs','SettingsDialog.cs','BridgeWindow.cs') | ForEach-Object { Join-Path $desktop $_ }
+$guiSources = @('Strings.cs','DspConfig.cs','Updater.cs','Engine.cs','ThemeControls.cs','PeqDspPanel.cs','AudioTagReader.cs','PlayerPanel.cs','SettingsDialog.cs','BridgeWindow.cs') | ForEach-Object { Join-Path $desktop $_ }
 $cscArgs = @('/nologo','/target:winexe','/platform:x64','/optimize+','/codepage:65001',"/win32manifest:$manifest","/out:$gui",'/r:System.Windows.Forms.dll','/r:System.Drawing.dll')
 if (Test-Path -LiteralPath $icon) { $cscArgs += "/win32icon:$icon" }
 & $Csc @cscArgs @guiSources

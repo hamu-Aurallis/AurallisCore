@@ -727,18 +727,18 @@ namespace AurallisCore.Desktop
     }
 
     // Precision audiophile rotary volume dial:
-    // - Range: -30.0 dB to 0.0 dB
-    // - Mouse wheel: gentle 0.1 dB per notch (Shift + wheel: 0.5 dB)
-    // - Vertical drag: gentle ~4.5 px per 0.1 dB for effortless fine control
+    // - Range: -99.0 dB to 0.0 dB
+    // - Mouse wheel: 0.5 dB per notch (Shift + wheel: 0.1 dB fine-tune)
+    // - Vertical drag: smooth continuous sweep (Shift + drag: ultra-fine 0.1 dB)
     // - Double click: reset to -3.0 dB recommended headroom
     internal sealed class RotaryVolumeDial : Control
     {
-        private const double MinDb = -30.0;
+        private const double MinDb = -99.0;
         private const double MaxDb = 0.0;
         private const double DefaultDb = -3.0;
         private const float StartAngleDeg = 135f;
         private const float SweepAngleDeg = 270f;
-        private const double PixelsPerTenthDb = 4.5;
+        private const double PixelsPerTenthDb = 2.0;
 
         private double valueDb = -3.0;
         private bool muted;
@@ -839,7 +839,8 @@ namespace AurallisCore.Desktop
             base.OnMouseMove(e);
             if (!dragging || !Enabled) return;
             int dy = dragStartY - e.Y; // moving up increases volume
-            double tenths = Math.Round(dy / PixelsPerTenthDb);
+            double pxPerTenth = (ModifierKeys & Keys.Shift) != 0 ? 5.0 : PixelsPerTenthDb;
+            double tenths = Math.Round(dy / pxPerTenth);
             ValueDb = dragStartValue + tenths * 0.1;
         }
 
@@ -867,7 +868,7 @@ namespace AurallisCore.Desktop
             if (!Enabled || e.Delta == 0) return;
             int notches = e.Delta / 120;
             if (notches == 0) notches = e.Delta > 0 ? 1 : -1;
-            double stepDb = (ModifierKeys & Keys.Shift) != 0 ? 0.5 : 0.1;
+            double stepDb = (ModifierKeys & Keys.Shift) != 0 ? 0.1 : 0.5;
             ValueDb = valueDb + notches * stepDb;
         }
 
@@ -914,12 +915,12 @@ namespace AurallisCore.Desktop
             if (fraction > 1.0) fraction = 1.0;
             float currentAngleDeg = StartAngleDeg + (float)(fraction * SweepAngleDeg);
 
-            // 1. Subtle radial precision tick marks (every 1 dB, major every 5 dB)
-            for (int db = -30; db <= 0; db += 1)
+            // 1. Subtle radial precision tick marks (every 3 dB across -99..0, major every 15 dB)
+            for (int db = -99; db <= 0; db += 3)
             {
                 double f = (db - MinDb) / (MaxDb - MinDb);
                 double rad = (StartAngleDeg + f * SweepAngleDeg) * Math.PI / 180.0;
-                bool major = (db % 5 == 0);
+                bool major = (db % 15 == 0 || db == -99);
                 bool activeTick = (db <= valueDb + 0.05);
                 float r0 = outerR - (major ? 4.5f : 2.5f);
                 float r1 = outerR + (major ? 3.5f : 0.8f);
@@ -1017,16 +1018,16 @@ namespace AurallisCore.Desktop
                     cx + (float)(Math.Cos(ptrRad) * p1), cy + (float)(Math.Sin(ptrRad) * p1));
             }
 
-            // 7. Scale labels (-30 / 0 dB) cleanly positioned below arc endpoints (DPI-safe)
+            // 7. Scale labels (-99 / 0 dB) cleanly positioned below arc endpoints (DPI-safe)
             using (var scaleFont = AurallisTheme.MonoFont(7.6f))
             {
                 float s = AurallisTheme.DpiScale(g);
-                var szL = TextRenderer.MeasureText(g, "-30", scaleFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
+                var szL = TextRenderer.MeasureText(g, "-99", scaleFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
                 var szR = TextRenderer.MeasureText(g, "0 dB", scaleFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
                 int labelY = Math.Min(Height - szL.Height - 1, (int)Math.Round(cy + outerR * 0.78f));
                 int lx = Math.Max(2, (int)Math.Round(cx - outerR * 0.72f - szL.Width / 2f));
                 int rx = Math.Min(Width - szR.Width - 2, (int)Math.Round(cx + outerR * 0.74f - szR.Width / 2f));
-                TextRenderer.DrawText(g, "-30", scaleFont, new Rectangle(lx, labelY, szL.Width + 2, szL.Height + 2),
+                TextRenderer.DrawText(g, "-99", scaleFont, new Rectangle(lx, labelY, szL.Width + 2, szL.Height + 2),
                     AurallisTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
                 TextRenderer.DrawText(g, "0 dB", scaleFont, new Rectangle(rx, labelY, szR.Width + 2, szR.Height + 2),
                     AurallisTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
@@ -1049,6 +1050,7 @@ namespace AurallisCore.Desktop
         internal string FilterInfo = "aura-apod-minimax-Linear";
         internal string ProtectionInfo = "SafeHeadroom ON";
         internal double LiveSpeedX;
+        internal bool LiveGrActive;
 
         internal StatusDisplayPanel()
         {
@@ -1233,7 +1235,7 @@ namespace AurallisCore.Desktop
                 using (var div = new Pen(Color.FromArgb(24, 32, 46), 1f))
                     g.DrawLine(div, AurallisTheme.S(14f, s), stripY, Width - AurallisTheme.S(14f, s), stripY);
 
-                string[] labels = new[] { "OUTPUT DEVICE", "DSP ENGINE", "FILTER / FIR", "HEADROOM / PEAK" };
+                string[] labels = new[] { "OUTPUT DEVICE", "DSP ENGINE", "FILTER / FIR", "PRE-DSP / SAFETY" };
                 string[] values = new[] { OutputDriver, EngineBackend, FilterInfo, ProtectionInfo };
                 int colGap = AurallisTheme.S(16f, s);
                 int colW = Math.Max(80, (innerW - colGap) / 2);
@@ -1267,6 +1269,9 @@ namespace AurallisCore.Desktop
             internal long ReleaseMs;
             internal float PeakL;
             internal float PeakR;
+            internal float DbL;
+            internal float DbR;
+            internal int OvrMask;
             internal float[] Bands;
         }
 
@@ -1281,6 +1286,11 @@ namespace AurallisCore.Desktop
 
         private float targetL, targetR;
         private float displayL, displayR;
+        private float peakCapL, peakCapR;
+        private float targetDbL = -99.9f, targetDbR = -99.9f;
+        private float displayDbL = -99.9f, displayDbR = -99.9f;
+        private long dbHoldUntilL, dbHoldUntilR;
+        private long ovrUntilL, ovrUntilR;
         private int syncDelayMs = 800;
         private long lastScheduledMs;
         private string stateKind = "idle";
@@ -1312,7 +1322,8 @@ namespace AurallisCore.Desktop
             set { syncDelayMs = Math.Max(0, Math.Min(7000, value)); }
         }
 
-        internal void PushFrame(float peakL, float peakR, float[] bands, int overrideDelayMs = -1)
+        internal void PushFrame(float peakL, float peakR, float[] bands, int overrideDelayMs = -1,
+            float dbL = -99.9f, float dbR = -99.9f, int ovrMask = 0)
         {
             if (bands == null || bands.Length < BandCount) return;
             var copy = new float[BandCount];
@@ -1332,6 +1343,9 @@ namespace AurallisCore.Desktop
                 ReleaseMs = releaseAt,
                 PeakL = Clamp01(peakL),
                 PeakR = Clamp01(peakR),
+                DbL = dbL,
+                DbR = dbR,
+                OvrMask = ovrMask,
                 Bands = copy
             });
             while (delayQueue.Count > 240) delayQueue.Dequeue();
@@ -1346,6 +1360,16 @@ namespace AurallisCore.Desktop
             lastScheduledMs = 0;
             targetL = 0f;
             targetR = 0f;
+            peakCapL = 0f;
+            peakCapR = 0f;
+            targetDbL = -99.9f;
+            targetDbR = -99.9f;
+            displayDbL = -99.9f;
+            displayDbR = -99.9f;
+            dbHoldUntilL = 0;
+            dbHoldUntilR = 0;
+            ovrUntilL = 0;
+            ovrUntilR = 0;
             for (int i = 0; i < BandCount; i++) targetBands[i] = 0f;
             hasSignal = false;
             if (!animTimer.Enabled) animTimer.Start();
@@ -1372,15 +1396,78 @@ namespace AurallisCore.Desktop
                 var frame = delayQueue.Dequeue();
                 targetL = frame.PeakL;
                 targetR = frame.PeakR;
+                targetDbL = frame.DbL;
+                targetDbR = frame.DbR;
+                if (frame.PeakL > 0.005f && (frame.DbL >= displayDbL || frame.PeakL >= peakCapL))
+                {
+                    peakCapL = Math.Max(peakCapL, frame.PeakL);
+                    displayDbL = Math.Max(displayDbL, frame.DbL);
+                    dbHoldUntilL = now + 2000;
+                }
+                if (frame.PeakR > 0.005f && (frame.DbR >= displayDbR || frame.PeakR >= peakCapR))
+                {
+                    peakCapR = Math.Max(peakCapR, frame.PeakR);
+                    displayDbR = Math.Max(displayDbR, frame.DbR);
+                    dbHoldUntilR = now + 2000;
+                }
+                if ((frame.OvrMask & 1) != 0) ovrUntilL = now + 2000;
+                if ((frame.OvrMask & 2) != 0) ovrUntilR = now + 2000;
                 for (int i = 0; i < BandCount; i++) targetBands[i] = Clamp01(frame.Bands[i]);
             }
 
-            bool moving = delayQueue.Count > 0;
-
-            // Smooth stereo peak ballistics
+            // Smooth stereo live bar ballistics
             displayL = StepMeter(displayL, targetL, 0.55f, 0.032f);
             displayR = StepMeter(displayR, targetR, 0.55f, 0.032f);
-            if (displayL > 0.004f || displayR > 0.004f) moving = true;
+
+            // 2-second peak-hold cap & numeric dB release (both jump instantly on new peak, hold 2s, then glide down)
+            if (now >= dbHoldUntilL)
+            {
+                if (peakCapL > displayL)
+                {
+                    peakCapL = Math.Max(displayL, peakCapL - 0.018f);
+                    if (peakCapL < 0.004f) peakCapL = 0f;
+                }
+                else
+                {
+                    peakCapL = displayL;
+                }
+                if (displayDbL > targetDbL)
+                {
+                    displayDbL = Math.Max(targetDbL, displayDbL - 1.15f);
+                    if (displayDbL <= -95.0f && targetDbL <= -95.0f) displayDbL = -99.9f;
+                }
+                else if (targetDbL > -95.0f)
+                {
+                    displayDbL = targetDbL;
+                    dbHoldUntilL = now + 2000;
+                }
+            }
+            if (now >= dbHoldUntilR)
+            {
+                if (peakCapR > displayR)
+                {
+                    peakCapR = Math.Max(displayR, peakCapR - 0.018f);
+                    if (peakCapR < 0.004f) peakCapR = 0f;
+                }
+                else
+                {
+                    peakCapR = displayR;
+                }
+                if (displayDbR > targetDbR)
+                {
+                    displayDbR = Math.Max(targetDbR, displayDbR - 1.15f);
+                    if (displayDbR <= -95.0f && targetDbR <= -95.0f) displayDbR = -99.9f;
+                }
+                else if (targetDbR > -95.0f)
+                {
+                    displayDbR = targetDbR;
+                    dbHoldUntilR = now + 2000;
+                }
+            }
+
+            bool moving = delayQueue.Count > 0 || now < ovrUntilL || now < ovrUntilR ||
+                          now < dbHoldUntilL || now < dbHoldUntilR ||
+                          displayL > 0.004f || displayR > 0.004f || peakCapL > 0.004f || peakCapR > 0.004f;
 
             for (int i = 0; i < BandCount; i++)
             {
@@ -1481,37 +1568,52 @@ namespace AurallisCore.Desktop
                 TextRenderer.DrawText(g, "SPECTRUM ANALYZER", micro, new Rectangle(padX, padTop, titleW, microH),
                     AurallisTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
-                // Stereo L/R micro peak meter on header right (DPI-safe non-overlapping L/R labels)
-                int meterW = Math.Min(AurallisTheme.S(98f, s), Math.Max(AurallisTheme.S(52f, s), Width - padX * 2 - titleW - AurallisTheme.S(18f, s)));
+                // Stereo L/R ADI-2 style peak meter + numeric dB readout & 2-second red OVR indicator
+                int availMeterW = Width - padX * 2 - titleW - AurallisTheme.S(12f, s);
+                int meterW = Math.Min(AurallisTheme.S(148f, s), Math.Max(AurallisTheme.S(64f, s), availMeterW));
                 int headerBottom = padTop + microH;
-                if (meterW >= AurallisTheme.S(48f, s))
+                if (meterW >= AurallisTheme.S(64f, s))
                 {
-                    using (var lrFont = AurallisTheme.MonoFont(5.8f))
+                    using (var lrFont = AurallisTheme.MonoFont(6.4f))
+                    using (var ovrFont = AurallisTheme.MonoFont(6.4f, FontStyle.Bold))
                     {
                         int lrH = AurallisTheme.LineHeight(g, lrFont);
-                        int barH = Math.Max(3, AurallisTheme.S(3.5f, s));
+                        int barH = Math.Max(3, AurallisTheme.S(3.8f, s));
                         int rowPitch = Math.Max(barH + AurallisTheme.S(4f, s), lrH);
                         int mx = Width - padX - meterW;
                         int myL = padTop + AurallisTheme.S(1f, s);
                         int myR = myL + rowPitch;
                         int lblW = TextRenderer.MeasureText(g, "R", lrFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + AurallisTheme.S(5f, s);
+                        int dbW = TextRenderer.MeasureText(g, "-99.9", ovrFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + AurallisTheme.S(4f, s);
+                        int dbGap = AurallisTheme.S(5f, s);
                         int trackX = mx + lblW;
-                        int trackW = Math.Max(20, meterW - lblW);
+                        int trackW = Math.Max(AurallisTheme.S(24f, s), meterW - lblW - dbGap - dbW);
+                        int dbX = trackX + trackW + dbGap;
 
                         int barYL = myL + Math.Max(0, (lrH - barH) / 2);
                         int barYR = myR + Math.Max(0, (lrH - barH) / 2);
                         TextRenderer.DrawText(g, "L", lrFont, new Rectangle(mx, myL, lblW, lrH),
-                            AurallisTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.NoPadding);
+                            AurallisTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
                         TextRenderer.DrawText(g, "R", lrFont, new Rectangle(mx, myR, lblW, lrH),
-                            AurallisTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.NoPadding);
+                            AurallisTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+                        long nowMs = clock.ElapsedMilliseconds;
+                        bool ovrL = nowMs < ovrUntilL;
+                        bool ovrR = nowMs < ovrUntilR;
 
                         using (var trackBg = new SolidBrush(Color.FromArgb(20, 27, 39)))
                         {
                             g.FillRectangle(trackBg, trackX, barYL, trackW, barH);
                             g.FillRectangle(trackBg, trackX, barYR, trackW, barH);
                         }
-                        DrawStereoFill(g, trackX, barYL, trackW, barH, displayL);
-                        DrawStereoFill(g, trackX, barYR, trackW, barH, displayR);
+                        DrawStereoFill(g, trackX, barYL, trackW, barH, ovrL ? 1f : displayL, ovrL);
+                        DrawStereoFill(g, trackX, barYR, trackW, barH, ovrR ? 1f : displayR, ovrR);
+                        DrawStereoPeakCap(g, trackX, barYL, trackW, barH, ovrL ? 1f : peakCapL, ovrL, s);
+                        DrawStereoPeakCap(g, trackX, barYR, trackW, barH, ovrR ? 1f : peakCapR, ovrR, s);
+
+                        DrawChannelReadout(g, lrFont, ovrFont, dbX, myL, dbW, lrH, displayDbL, ovrL);
+                        DrawChannelReadout(g, lrFont, ovrFont, dbX, myR, dbW, lrH, displayDbR, ovrR);
+
                         headerBottom = Math.Max(headerBottom, myR + lrH);
                     }
                 }
@@ -1634,7 +1736,38 @@ namespace AurallisCore.Desktop
             }
         }
 
-        private void DrawStereoFill(Graphics g, int x, int y, int w, int h, float level)
+        private static void DrawChannelReadout(Graphics g, Font normalFont, Font boldFont, int x, int y, int w, int h, float db, bool ovr)
+        {
+            if (ovr)
+            {
+                TextRenderer.DrawText(g, "OVR", boldFont, new Rectangle(x, y, w, h),
+                    Color.FromArgb(255, 76, 86), TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                return;
+            }
+            if (db <= -95.0f)
+            {
+                TextRenderer.DrawText(g, "-∞", normalFont, new Rectangle(x, y, w, h),
+                    Color.FromArgb(84, 98, 122), TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                return;
+            }
+            string txt = db >= -0.05f && db < 0.05f ? "0.0" : db.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+            Color fg = db >= -2.0f ? AurallisTheme.GoldBright : AurallisTheme.TextSecondary;
+            TextRenderer.DrawText(g, txt, normalFont, new Rectangle(x, y, w, h),
+                fg, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+
+        private static void DrawStereoPeakCap(Graphics g, int x, int y, int w, int h, float capLevel, bool ovr, float s)
+        {
+            if (capLevel <= 0.015f) return;
+            float capW = Math.Max(2f, 2.2f * s);
+            float cx = x + (w - capW) * Clamp01(capLevel);
+            Color col = ovr ? Color.FromArgb(255, 76, 86)
+                      : (capLevel > 0.85f ? AurallisTheme.Emerald : AurallisTheme.GoldBright);
+            using (var cb = new SolidBrush(col))
+                g.FillRectangle(cb, cx, y - 1f, capW, h + 2f);
+        }
+
+        private void DrawStereoFill(Graphics g, int x, int y, int w, int h, float level, bool ovr)
         {
             int fw = (int)Math.Round(w * Clamp01(level));
             if (fw <= 0) return;
@@ -1642,7 +1775,9 @@ namespace AurallisCore.Desktop
                 AurallisTheme.GoldDim, AurallisTheme.GoldBright, LinearGradientMode.Horizontal))
             {
                 var blend = new ColorBlend(3);
-                blend.Colors = new[] { Color.FromArgb(130, 104, 54), AurallisTheme.Gold, AurallisTheme.Emerald };
+                blend.Colors = ovr
+                    ? new[] { Color.FromArgb(148, 108, 48), AurallisTheme.Amber, Color.FromArgb(255, 76, 86) }
+                    : new[] { Color.FromArgb(130, 104, 54), AurallisTheme.Gold, AurallisTheme.Emerald };
                 blend.Positions = new[] { 0f, 0.78f, 1f };
                 grad.InterpolationColors = blend;
                 g.FillRectangle(grad, x, y, fw, h);
@@ -1825,6 +1960,9 @@ namespace AurallisCore.Desktop
             set { if (accentColor != value) { accentColor = value; Invalidate(); } }
         }
 
+        internal double WheelStep { get; set; }
+        internal double ShiftWheelStep { get; set; }
+
         internal void SetValueSilent(double value)
         {
             double v = ClampAndSnap(value);
@@ -1972,7 +2110,17 @@ namespace AurallisCore.Desktop
             }
             else
             {
-                double delta = stepVal * (coarse ? 5.0 : 1.0);
+                double delta;
+                if (WheelStep > 0.0 || ShiftWheelStep > 0.0)
+                {
+                    delta = coarse
+                        ? (ShiftWheelStep > 0.0 ? ShiftWheelStep : stepVal)
+                        : (WheelStep > 0.0 ? WheelStep : stepVal);
+                }
+                else
+                {
+                    delta = stepVal * (coarse ? 5.0 : 1.0);
+                }
                 Value = currentVal + notches * delta;
             }
         }
@@ -2062,11 +2210,12 @@ namespace AurallisCore.Desktop
 
             using (var valFont = AurallisTheme.MonoFont(8.4f, FontStyle.Regular))
             {
-                int textH = AurallisTheme.LineHeight(g, valFont) + AurallisTheme.S(2f, s);
+                string readout = FormatReadout();
+                int textH = String.IsNullOrEmpty(readout) ? 0 : (AurallisTheme.LineHeight(g, valFont) + AurallisTheme.S(2f, s));
                 int availH = Math.Max(22, Height - textH);
                 float side = Math.Min(Width - 4f * s, availH - 2f * s);
                 float cx = Width / 2f;
-                float cy = (availH / 2f) + 1f * s;
+                float cy = (availH / 2f) + (textH > 0 ? 1f * s : 0f);
                 float arcR = Math.Max(10f * s, side * 0.44f);
                 float knobR = Math.Max(7f * s, arcR - 4.2f * s);
                 float trackW = Math.Max(2.2f, 2.8f * s);
@@ -2138,13 +2287,16 @@ namespace AurallisCore.Desktop
                 using (var dp = new Pen(activeCol, Math.Max(1.4f, 1.6f * s)))
                     g.DrawEllipse(dp, dx - dotR, dy - dotR, dotR * 2f, dotR * 2f);
 
-                // Numeric readout below knob
-                Color fg = !Enabled ? AurallisTheme.TextDisabled
-                         : (dragging || hovered) ? AurallisTheme.GoldBright
-                         : (activeAccent ? AurallisTheme.TextPrimary : AurallisTheme.TextSecondary);
-                TextRenderer.DrawText(g, FormatReadout(), valFont,
-                    new Rectangle(0, availH - 1, Width, textH + 1), fg,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                // Numeric readout below knob (when non-empty)
+                if (!String.IsNullOrEmpty(readout))
+                {
+                    Color fg = !Enabled ? AurallisTheme.TextDisabled
+                             : (dragging || hovered) ? AurallisTheme.GoldBright
+                             : (activeAccent ? AurallisTheme.TextPrimary : AurallisTheme.TextSecondary);
+                    TextRenderer.DrawText(g, readout, valFont,
+                        new Rectangle(0, availH - 1, Width, textH + 1), fg,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                }
             }
         }
     }
@@ -2362,7 +2514,72 @@ namespace AurallisCore.Desktop
         }
     }
 
-    internal enum NavIconKind { Gear, Waveform, Home }
+    internal enum NavIconKind { Gear, Waveform, Home, Player }
+
+    internal sealed class SegmentedTabButton : Control
+    {
+        private bool activeTab;
+        private bool hovered;
+
+        internal SegmentedTabButton(string name, string text = "")
+        {
+            Name = name;
+            Text = text;
+            DoubleBuffered = true;
+            Cursor = Cursors.Hand;
+            Font = AurallisTheme.UiBoldFont(8.8f);
+            TabStop = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
+                     ControlStyles.Selectable | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+        }
+
+        internal bool Active
+        {
+            get { return activeTab; }
+            set { if (activeTab != value) { activeTab = value; Invalidate(); } }
+        }
+
+        protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); Invalidate(); }
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            float s = AurallisTheme.DpiScale(g);
+
+            Color parentBg = Parent != null && Parent.BackColor != Color.Transparent ? Parent.BackColor : AurallisTheme.BgChassis;
+            g.Clear(parentBg);
+
+            var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            Color bg = activeTab ? Color.FromArgb(26, 33, 47) : (hovered ? Color.FromArgb(20, 26, 38) : Color.FromArgb(14, 18, 26));
+            Color border = activeTab ? Color.FromArgb(90, AurallisTheme.Gold) : AurallisTheme.BorderSubtle;
+            Color fg = activeTab ? AurallisTheme.GoldBright : (hovered ? AurallisTheme.TextPrimary : AurallisTheme.TextSecondary);
+
+            using (var path = AurallisTheme.RoundedRect(rect, 7f * s))
+            using (var fill = new SolidBrush(bg))
+            using (var pen = new Pen(border, 1f))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(pen, path);
+            }
+
+            if (activeTab)
+            {
+                int barPad = AurallisTheme.S(10f, s);
+                float barH = Math.Max(2f, 2.2f * s);
+                using (var gp = new SolidBrush(AurallisTheme.Gold))
+                    g.FillRectangle(gp, barPad, Height - barH - 1f, Math.Max(8, Width - barPad * 2), barH);
+            }
+
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(6, 0, Math.Max(8, Width - 12), Height), fg,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+    }
 
     // Smartphone-style bottom navigation tab button with crisp custom vector icons
     internal sealed class NavTabButton : Control
@@ -2506,6 +2723,20 @@ namespace AurallisCore.Desktop
                         new PointF(cx + half, cy + sz * 0.06f)
                     };
                     g.DrawLines(pen, pts);
+                }
+                else if (iconKind == NavIconKind.Player)
+                {
+                    float r = sz * 0.44f;
+                    g.DrawEllipse(pen, cx - r, cy - r, r * 2f, r * 2f);
+                    float tx = cx - r * 0.24f;
+                    float ty = r * 0.38f;
+                    var tri = new[] {
+                        new PointF(tx, cy - ty),
+                        new PointF(cx + r * 0.44f, cy),
+                        new PointF(tx, cy + ty)
+                    };
+                    using (var tb = new SolidBrush(col))
+                        g.FillPolygon(tb, tri);
                 }
                 else // Home
                 {

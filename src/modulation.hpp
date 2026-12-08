@@ -17,6 +17,7 @@ public:
     void collect(std::vector<BytePair>&);
     const ModulationStats& stats() const;
     bool parallel() const;
+    double busy_seconds() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

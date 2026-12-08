@@ -12,7 +12,7 @@ namespace AurallisCore.Desktop
 {
     internal sealed class SettingsPanel : Panel
     {
-        internal const string VersionString = "1.1.0";
+        internal const string VersionString = "1.2.0";
         private const string GitHubUrl = "https://github.com/hamu-Aurallis/AurallisCore";
         private const string BoothUrl = "https://hamu-aurallis.booth.pm/";
 

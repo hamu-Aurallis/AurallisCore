@@ -59,11 +59,13 @@ public:
         dec_count_ = 0;
         peak_l_ = 0.0;
         peak_r_ = 0.0;
+        ovr_l_ = false;
+        ovr_r_ = false;
         eff_rate_ = 0.0;
         active_ = false;
     }
 
-    void push(unsigned sample_rate, std::span<const Frame> frames) {
+    void push(unsigned sample_rate, std::span<const Frame> frames, double out_gain = 1.0) {
         if (!sample_rate || frames.empty()) return;
         const unsigned dec = std::max(1u, sample_rate / 48000u);
         const double next_eff = double(sample_rate) / double(dec);
@@ -73,14 +75,17 @@ public:
         }
         active_ = true;
         last_audio_ = Clock::now();
+        const double g = std::max(0.0, out_gain);
 
         for (const auto& f : frames) {
-            const double al = std::abs(f.l);
-            const double ar = std::abs(f.r);
+            const double al = std::abs(f.l) * g;
+            const double ar = std::abs(f.r) * g;
             if (al > peak_l_) peak_l_ = al;
             if (ar > peak_r_) peak_r_ = ar;
+            if (al >= 0.9999) ovr_l_ = true;
+            if (ar >= 0.9999) ovr_r_ = true;
 
-            const double mono = 0.5 * (f.l + f.r);
+            const double mono = g > 0.0 ? (0.5 * (f.l + f.r)) : 0.0;
             if (dec == 1u) {
                 ring_[write_pos_] = static_cast<float>(mono);
                 write_pos_ = (write_pos_ + 1u) & (kFftSize - 1u);
@@ -112,11 +117,13 @@ public:
             if (!sent_zero_) {
                 out << "@spec\t" << clamped_delay << ",0,0";
                 for (size_t b = 0; b < kBands; ++b) out << ",0";
-                out << "\n";
+                out << ",-999,-999,0\n";
                 sent_zero_ = true;
             }
             peak_l_ = 0.0;
             peak_r_ = 0.0;
+            ovr_l_ = false;
+            ovr_r_ = false;
             return;
         }
         sent_zero_ = false;
@@ -158,8 +165,13 @@ public:
 
         const int lvl_l = to_level(peak_l_);
         const int lvl_r = to_level(peak_r_);
+        const int db_l_x10 = to_db_x10(peak_l_);
+        const int db_r_x10 = to_db_x10(peak_r_);
+        const int ovr_mask = (ovr_l_ ? 1 : 0) | (ovr_r_ ? 2 : 0);
         peak_l_ = 0.0;
         peak_r_ = 0.0;
+        ovr_l_ = false;
+        ovr_r_ = false;
 
         line_.clear();
         line_ += "@spec\t";
@@ -195,6 +207,12 @@ public:
             line_ += ',';
             line_ += std::to_string(pct);
         }
+        line_ += ',';
+        line_ += std::to_string(db_l_x10);
+        line_ += ',';
+        line_ += std::to_string(db_r_x10);
+        line_ += ',';
+        line_ += std::to_string(ovr_mask);
         line_ += '\n';
         out << line_;
     }
@@ -205,7 +223,12 @@ private:
     static int to_level(double peak) {
         if (peak <= 1e-12) return 0;
         const double db = 20.0 * std::log10(peak);
-        return std::clamp<int>(static_cast<int>(std::lround((db - kFloorDb) / (-kFloorDb) * 99.0)), 0, 99);
+        return std::clamp<int>(static_cast<int>(std::lround((db + 60.0) / 60.0 * 99.0)), 0, 99);
+    }
+
+    static int to_db_x10(double peak) {
+        if (peak <= 1e-5) return -999;
+        return std::clamp<int>(static_cast<int>(std::lround(200.0 * std::log10(peak))), -960, 240);
     }
 
     std::array<float, kFftSize> window_{};
@@ -225,6 +248,8 @@ private:
     double eff_rate_ = 0.0;
     double peak_l_ = 0.0;
     double peak_r_ = 0.0;
+    bool ovr_l_ = false;
+    bool ovr_r_ = false;
     bool active_ = false;
     bool sent_zero_ = true;
     Clock::time_point last_emit_{};
