@@ -2,6 +2,32 @@
 
 All notable changes to **Aurallis Core** are documented here.
 
+## [1.2.5] — Aurallis7 Multi-Core Acceleration, Unlimited Folder Tracks & Responsive Player Layout
+
+### English
+- **Aurallis7 Multi-Core Acceleration (`Settings` → `Aurallis7 Multi-Core Acceleration`)**:
+  - Added opt-in **100% unmodified parity-matched segment-parallel trellis modulation** (`OFF [Default, sequential]` / `4 Threads` / `6 Threads` / `8 Threads`), keeping the default sequential path bit-identical while roughly doubling DSD512 throughput when enabled (e.g., `Aurallis7-512-super` `0.96x → 2.05–2.11x`, `Aurallis7-512-avx2` `1.41x → 2.34x`, `Aurallis7-512-isi` `0.93x → 1.97x` on 6 threads with 0 overload resets).
+  - Unlike re-quantized parallel schemes, every emitted bit is 100% raw 7th-order `Aurallis7` trellis output spliced at an exact parity-matched boundary (`diff_rms -165 to -167 dBFS`). Enabling multi-core acceleration also unlocks `Aurallis7-512-super`, `Aurallis7-512-isi`, and `Aurallis7-512-fast` for DSD512.
+  - **Smooth Spectrum & Playback Hardening**: Decoupled spectrum FFT delivery from 250 ms parallel segment bursts using an audio-time FIFO at a steady 40 Hz cadence with segment-latency compensation, established a clean thread priority hierarchy (Audio > DWM > UI > Parallel Trellis > Background), optimized `SpectrumAnalyzerPanel` with static OLED background & brush caching at 60 fps, and added automatic `PCM backlog` recovery with 18 ms seamless fade-in.
+- **Unlimited Tracks per Folder in `Aurallis Core Player`**:
+  - Added **`Remove Per-Folder Track Limit (3,000 tracks)`** in **Settings** (default OFF: 3,000 tracks / depth 4; ON: unlimited / depth 8), toggleable live with automatic folder re-scan.
+  - Displays a hint when the default 3,000-track cap is reached, shows live scan progress for large libraries, isolates per-album cover-art errors with fallback to other tracks in the album, and accelerates grouped track list population.
+- **`Aurallis Core Player` Layout Improvements**:
+  - Replaced the fixed top deck height with a responsive ~1/3 height layout (`34%`, clamped for standard and 4K / 150% DPI full-screen displays), with DPI-aware `DarkCard` header padding to prevent overlap and smoothly scaled album artwork, transport controls, and rotary volume knob across window sizes and minimize/restore cycles.
+
+### 日本語
+- **Aurallis Core マルチコア高速化（`詳細設定` → `Aurallis7 マルチコア高速化`）**：
+  - オプトイン式の **100% 無改変パリティ整合・区間並列トレリス変調**（`OFF（既定・逐次処理・最も原音忠実）` / `4 スレッド` / `6 スレッド` / `8 スレッド`）を実装。既定の OFF 時は従来逐次処理とビット 100% 同一を保ちつつ、ON 時は DSD512 変換速度を約 2 倍へ高速化します（6 スレッド実測：`Aurallis7-512-super` `0.96× → 2.05〜2.11×`、`Aurallis7-512-avx2` `1.41× → 2.34×`、`Aurallis7-512-isi` `0.93× → 1.97×`、過負荷リセット 0 回）。
+  - 再量子化を行わず、全出力ビットが 100% 未改変の 7 次 `Aurallis7` 生出力となるパリティ整合スプライスを採用（`diff_rms -165〜-167 dBFS`）。有効化時は DSD512 モジュレーターに `Aurallis7-512-super` / `-isi` / `-fast` が自動解禁されます。
+  - **スペアナ滑らかさ改善＆堅牢化**：オーディオ時間ベースの FIFO により 250 ms バースト入力と 40 Hz 定周期スペアナ送信を完全分離し、区間並列遅延補正・スレッド優先度階層化（オーディオ ＞ DWM ＞ UI ＞ 並列トレリス ＞ 背景）・GDI+ 静的 OLED 背景＆ブラシキャッシュによる 60 fps 軽量描画、`PCM backlog` 自動復帰＆18 ms フェードイン補完を実装しました。
+- **フォルダの 3000 曲制限を撤廃（`Aurallis Core Player`）**：
+  - **`詳細設定`** に **`プレーヤーのフォルダ別曲数上限（3000曲）を撤廃`** を追加（既定 OFF：3000 曲・深度 4 / ON：無制限・深度 8、再生中でも切替・自動再スキャン対応）。
+  - 上限到達時の案内表示、大容量フォルダスキャン時の進捗表示、アルバム単位のジャケット読込例外隔離＆他トラックフォールバック、曲一覧の高速描画を追加しました。
+- **`Aurallis Core Player` のレイアウト改善**：
+  - 右ペイン上段（Now Playing＋スペアナ＋FP64 ボリューム）を固定高さから **レスポンシブ約 1/3 比率** へ刷新し、4K 150% 全画面表示でも美しく拡大するジャケット・操作ボタン・ロータリーノブ、DPI 連動パディングによるヘッダー重なり解消、最小化→復帰時のレイアウト安定性を実現しました。
+
+---
+
 ## [1.2.0] — Built-In Direct FP64 Music Player (`Aurallis Core Player`), Advanced ITD Crossfeed, NOS Sinc Compensation, ISO 226 Loudness & ADI-2-Style L/R dB / OVR Meter
 
 ### English

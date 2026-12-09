@@ -1278,11 +1278,12 @@ namespace AurallisCore.Desktop
         private readonly float[] targetBands = new float[BandCount];
         private readonly float[] displayBands = new float[BandCount];
         private readonly float[] peakCaps = new float[BandCount];
-        private readonly int[] peakHold = new int[BandCount];
+        private readonly long[] peakHoldUntil = new long[BandCount];
 
         private readonly System.Collections.Generic.Queue<QueuedFrame> delayQueue = new System.Collections.Generic.Queue<QueuedFrame>();
+        private readonly System.Collections.Generic.Queue<float[]> bandPool = new System.Collections.Generic.Queue<float[]>();
         private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
-        private readonly System.Windows.Forms.Timer animTimer = new System.Windows.Forms.Timer { Interval = 25 };
+        private readonly System.Windows.Forms.Timer animTimer = new System.Windows.Forms.Timer { Interval = 16 };
 
         private float targetL, targetR;
         private float displayL, displayR;
@@ -1293,8 +1294,30 @@ namespace AurallisCore.Desktop
         private long ovrUntilL, ovrUntilR;
         private int syncDelayMs = 800;
         private long lastScheduledMs;
+        private long lastTickMs;
         private string stateKind = "idle";
         private bool hasSignal;
+
+        // Cached static OLED backdrop & GDI+ brushes/fonts (rebuilt only on resize, DPI, or state change)
+        private Bitmap cachedBg;
+        private int cachedW, cachedH, cachedParentArgb;
+        private float cachedDpi;
+        private string cachedStateKind;
+        private Font cachedLrFont;
+        private Font cachedOvrFont;
+        private Font cachedStatusFont;
+        private LinearGradientBrush cachedStereoNormal;
+        private LinearGradientBrush cachedStereoOvr;
+        private SolidBrush cachedCapEmerald;
+        private SolidBrush cachedCapGold;
+        private SolidBrush cachedCapOvr;
+        private SolidBrush[] cachedSegBrushes;
+        private float cScale, cBarW, cSegH;
+        private bool cHasMeter;
+        private int cTrackX, cTrackW, cBarYL, cBarYR, cBarH, cDbX, cDbW, cMyL, cMyR, cLrH;
+        private int cPlotLeft, cPlotTop, cPlotW, cPlotH, cPlotBottom, cTotalSegs, cIdleMsgH;
+        private readonly float[] cBarX = new float[BandCount];
+        private float[] cSegY;
 
         internal SpectrumAnalyzerPanel()
         {
@@ -1310,8 +1333,9 @@ namespace AurallisCore.Desktop
             get { return stateKind; }
             set
             {
-                if (stateKind == value) return;
-                stateKind = value ?? "idle";
+                string next = value ?? "idle";
+                if (stateKind == next) return;
+                stateKind = next;
                 Invalidate();
             }
         }
@@ -1326,7 +1350,7 @@ namespace AurallisCore.Desktop
             float dbL = -99.9f, float dbR = -99.9f, int ovrMask = 0)
         {
             if (bands == null || bands.Length < BandCount) return;
-            var copy = new float[BandCount];
+            float[] copy = bandPool.Count > 0 ? bandPool.Dequeue() : new float[BandCount];
             Array.Copy(bands, copy, BandCount);
 
             long now = clock.ElapsedMilliseconds;
@@ -1348,15 +1372,27 @@ namespace AurallisCore.Desktop
                 OvrMask = ovrMask,
                 Bands = copy
             });
-            while (delayQueue.Count > 240) delayQueue.Dequeue();
+            while (delayQueue.Count > 240)
+            {
+                var dropped = delayQueue.Dequeue();
+                if (dropped.Bands != null && bandPool.Count < 64) bandPool.Enqueue(dropped.Bands);
+            }
 
             hasSignal = true;
-            if (!animTimer.Enabled) animTimer.Start();
+            if (!animTimer.Enabled)
+            {
+                lastTickMs = now;
+                animTimer.Start();
+            }
         }
 
         internal void Reset()
         {
-            delayQueue.Clear();
+            while (delayQueue.Count > 0)
+            {
+                var dropped = delayQueue.Dequeue();
+                if (dropped.Bands != null && bandPool.Count < 64) bandPool.Enqueue(dropped.Bands);
+            }
             lastScheduledMs = 0;
             targetL = 0f;
             targetR = 0f;
@@ -1370,10 +1406,24 @@ namespace AurallisCore.Desktop
             dbHoldUntilR = 0;
             ovrUntilL = 0;
             ovrUntilR = 0;
-            for (int i = 0; i < BandCount; i++) targetBands[i] = 0f;
+            for (int i = 0; i < BandCount; i++)
+            {
+                targetBands[i] = 0f;
+                peakHoldUntil[i] = 0;
+            }
             hasSignal = false;
-            if (!animTimer.Enabled) animTimer.Start();
-            Invalidate();
+            if (!animTimer.Enabled)
+            {
+                lastTickMs = clock.ElapsedMilliseconds;
+                animTimer.Start();
+            }
+            if (Visible) Invalidate();
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (Visible && Width > 0 && Height > 0) Invalidate();
         }
 
         protected override void Dispose(bool disposing)
@@ -1382,8 +1432,32 @@ namespace AurallisCore.Desktop
             {
                 animTimer.Stop();
                 animTimer.Dispose();
+                DisposeCache();
             }
             base.Dispose(disposing);
+        }
+
+        private void DisposeCache()
+        {
+            if (cachedBg != null) { cachedBg.Dispose(); cachedBg = null; }
+            if (cachedLrFont != null) { cachedLrFont.Dispose(); cachedLrFont = null; }
+            if (cachedOvrFont != null) { cachedOvrFont.Dispose(); cachedOvrFont = null; }
+            if (cachedStatusFont != null) { cachedStatusFont.Dispose(); cachedStatusFont = null; }
+            if (cachedStereoNormal != null) { cachedStereoNormal.Dispose(); cachedStereoNormal = null; }
+            if (cachedStereoOvr != null) { cachedStereoOvr.Dispose(); cachedStereoOvr = null; }
+            if (cachedCapEmerald != null) { cachedCapEmerald.Dispose(); cachedCapEmerald = null; }
+            if (cachedCapGold != null) { cachedCapGold.Dispose(); cachedCapGold = null; }
+            if (cachedCapOvr != null) { cachedCapOvr.Dispose(); cachedCapOvr = null; }
+            if (cachedSegBrushes != null)
+            {
+                for (int i = 0; i < cachedSegBrushes.Length; i++)
+                {
+                    if (cachedSegBrushes[i] != null) cachedSegBrushes[i].Dispose();
+                }
+                cachedSegBrushes = null;
+            }
+            cachedW = 0;
+            cachedH = 0;
         }
 
         private static float Clamp01(float v) { return v < 0f ? 0f : (v > 1f ? 1f : v); }
@@ -1391,6 +1465,13 @@ namespace AurallisCore.Desktop
         private void OnAnimTick(object sender, EventArgs e)
         {
             long now = clock.ElapsedMilliseconds;
+            long elapsedMs = lastTickMs > 0 ? (now - lastTickMs) : 16;
+            lastTickMs = now;
+            // Normalize ballistics to the original 25 ms step so 60 fps animation keeps identical feel
+            float dtScale = Math.Max(0.25f, Math.Min(3.0f, elapsedMs / 25.0f));
+            float stereoAttack = 1f - (float)Math.Pow(1.0 - 0.55, dtScale);
+            float bandAttack = 1f - (float)Math.Pow(1.0 - 0.60, dtScale);
+
             while (delayQueue.Count > 0 && delayQueue.Peek().ReleaseMs <= now)
             {
                 var frame = delayQueue.Dequeue();
@@ -1413,18 +1494,19 @@ namespace AurallisCore.Desktop
                 if ((frame.OvrMask & 1) != 0) ovrUntilL = now + 2000;
                 if ((frame.OvrMask & 2) != 0) ovrUntilR = now + 2000;
                 for (int i = 0; i < BandCount; i++) targetBands[i] = Clamp01(frame.Bands[i]);
+                if (frame.Bands != null && bandPool.Count < 64) bandPool.Enqueue(frame.Bands);
             }
 
             // Smooth stereo live bar ballistics
-            displayL = StepMeter(displayL, targetL, 0.55f, 0.032f);
-            displayR = StepMeter(displayR, targetR, 0.55f, 0.032f);
+            displayL = StepMeter(displayL, targetL, stereoAttack, 0.032f * dtScale);
+            displayR = StepMeter(displayR, targetR, stereoAttack, 0.032f * dtScale);
 
             // 2-second peak-hold cap & numeric dB release (both jump instantly on new peak, hold 2s, then glide down)
             if (now >= dbHoldUntilL)
             {
                 if (peakCapL > displayL)
                 {
-                    peakCapL = Math.Max(displayL, peakCapL - 0.018f);
+                    peakCapL = Math.Max(displayL, peakCapL - 0.018f * dtScale);
                     if (peakCapL < 0.004f) peakCapL = 0f;
                 }
                 else
@@ -1433,7 +1515,7 @@ namespace AurallisCore.Desktop
                 }
                 if (displayDbL > targetDbL)
                 {
-                    displayDbL = Math.Max(targetDbL, displayDbL - 1.15f);
+                    displayDbL = Math.Max(targetDbL, displayDbL - 1.15f * dtScale);
                     if (displayDbL <= -95.0f && targetDbL <= -95.0f) displayDbL = -99.9f;
                 }
                 else if (targetDbL > -95.0f)
@@ -1446,7 +1528,7 @@ namespace AurallisCore.Desktop
             {
                 if (peakCapR > displayR)
                 {
-                    peakCapR = Math.Max(displayR, peakCapR - 0.018f);
+                    peakCapR = Math.Max(displayR, peakCapR - 0.018f * dtScale);
                     if (peakCapR < 0.004f) peakCapR = 0f;
                 }
                 else
@@ -1455,7 +1537,7 @@ namespace AurallisCore.Desktop
                 }
                 if (displayDbR > targetDbR)
                 {
-                    displayDbR = Math.Max(targetDbR, displayDbR - 1.15f);
+                    displayDbR = Math.Max(targetDbR, displayDbR - 1.15f * dtScale);
                     if (displayDbR <= -95.0f && targetDbR <= -95.0f) displayDbR = -99.9f;
                 }
                 else if (targetDbR > -95.0f)
@@ -1474,24 +1556,20 @@ namespace AurallisCore.Desktop
                 float t = targetBands[i];
                 float cur = displayBands[i];
                 if (t > cur)
-                    cur = cur + (t - cur) * 0.60f;
+                    cur = cur + (t - cur) * bandAttack;
                 else
-                    cur = Math.Max(t, cur - 0.030f);
+                    cur = Math.Max(t, cur - 0.030f * dtScale);
                 if (cur < 0.003f) cur = 0f;
                 displayBands[i] = cur;
 
                 if (cur >= peakCaps[i])
                 {
                     peakCaps[i] = cur;
-                    peakHold[i] = 16; // ~400 ms hold
+                    peakHoldUntil[i] = now + 400; // 400 ms hold (frame-rate independent)
                 }
-                else if (peakHold[i] > 0)
+                else if (now >= peakHoldUntil[i])
                 {
-                    peakHold[i]--;
-                }
-                else
-                {
-                    peakCaps[i] = Math.Max(cur, peakCaps[i] - 0.016f);
+                    peakCaps[i] = Math.Max(cur, peakCaps[i] - 0.016f * dtScale);
                     if (peakCaps[i] < 0.003f) peakCaps[i] = 0f;
                 }
 
@@ -1502,7 +1580,14 @@ namespace AurallisCore.Desktop
             {
                 animTimer.Stop();
             }
-            Invalidate();
+
+            // Skip GDI+ repaint when panel is hidden (inactive tab) or window is minimized
+            if (Visible && Width > 0 && Height > 0)
+            {
+                var form = FindForm();
+                if (form == null || form.WindowState != FormWindowState.Minimized)
+                    Invalidate();
+            }
         }
 
         private static float StepMeter(float cur, float target, float attack, float decay)
@@ -1520,112 +1605,138 @@ namespace AurallisCore.Desktop
             return AurallisTheme.Gold;
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        private bool EnsureCache(Graphics screenG)
         {
-            var g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-            float s = AurallisTheme.DpiScale(g);
-
+            int w = Width;
+            int h = Height;
+            if (w <= 2 || h <= 2) return false;
+            float s = AurallisTheme.DpiScale(screenG);
             Color parentBg = Parent != null && Parent.BackColor != Color.Transparent ? Parent.BackColor : AurallisTheme.BgChassis;
-            g.Clear(parentBg);
+            int parentArgb = parentBg.ToArgb();
 
-            var outer = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-            using (var path = AurallisTheme.RoundedRect(outer, 12f * s))
-            using (var bg = new LinearGradientBrush(outer, Color.FromArgb(11, 15, 22), AurallisTheme.BgOled, LinearGradientMode.Vertical))
-            using (var border = new Pen(AurallisTheme.BorderOled, 1.2f))
+            if (cachedBg != null && cachedW == w && cachedH == h &&
+                Math.Abs(cachedDpi - s) < 0.01f && cachedStateKind == stateKind && cachedParentArgb == parentArgb)
             {
-                g.FillPath(bg, path);
-                g.DrawPath(border, path);
+                return true;
             }
 
-            Color stateColor = AccentForState();
-            int glowPad = AurallisTheme.S(16f, s);
-            using (var glow = new LinearGradientBrush(new RectangleF(glowPad, 1f, Math.Max(40f, Width - glowPad * 2f), 2f),
-                Color.FromArgb(0, stateColor), Color.FromArgb(130, stateColor), LinearGradientMode.Horizontal))
-            {
-                var blend = new ColorBlend(3);
-                blend.Colors = new[] { Color.FromArgb(0, stateColor), Color.FromArgb(145, stateColor), Color.FromArgb(0, stateColor) };
-                blend.Positions = new[] { 0f, 0.5f, 1f };
-                glow.InterpolationColors = blend;
-                using (var pen = new Pen(glow, Math.Max(1.5f, 1.5f * s)))
-                    g.DrawLine(pen, glowPad, 1.5f, Width - glowPad, 1.5f);
-            }
+            DisposeCache();
+            cachedW = w;
+            cachedH = h;
+            cachedDpi = s;
+            cachedStateKind = stateKind;
+            cachedParentArgb = parentArgb;
+            cScale = s;
 
-            int padX = AurallisTheme.S(16f, s);
-            int padTop = AurallisTheme.S(10f, s);
-            int padBot = AurallisTheme.S(8f, s);
+            cachedLrFont = AurallisTheme.MonoFont(6.4f);
+            cachedOvrFont = AurallisTheme.MonoFont(6.4f, FontStyle.Bold);
+            cachedStatusFont = AurallisTheme.DisplayFont(7.2f);
+            cachedCapEmerald = new SolidBrush(AurallisTheme.Emerald);
+            cachedCapGold = new SolidBrush(AurallisTheme.GoldBright);
+            cachedCapOvr = new SolidBrush(Color.FromArgb(255, 76, 86));
 
+            cachedBg = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            cachedBg.SetResolution(screenG.DpiX, screenG.DpiY);
+
+            using (var g = Graphics.FromImage(cachedBg))
             using (var micro = AurallisTheme.DisplayFont(7.8f, FontStyle.Bold))
             using (var axisFont = AurallisTheme.MonoFont(6.8f))
-            using (var statusFont = AurallisTheme.DisplayFont(7.2f))
             {
-                int microH = AurallisTheme.LineHeight(g, micro);
-                int axisH = AurallisTheme.LineHeight(g, axisFont);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                g.Clear(parentBg);
+
+                var outer = new RectangleF(0.5f, 0.5f, w - 1.5f, h - 1.5f);
+                using (var path = AurallisTheme.RoundedRect(outer, 12f * s))
+                using (var bg = new LinearGradientBrush(outer, Color.FromArgb(11, 15, 22), AurallisTheme.BgOled, LinearGradientMode.Vertical))
+                using (var border = new Pen(AurallisTheme.BorderOled, 1.2f))
+                {
+                    g.FillPath(bg, path);
+                    g.DrawPath(border, path);
+                }
+
+                Color stateColor = AccentForState();
+                int glowPad = AurallisTheme.S(16f, s);
+                using (var glow = new LinearGradientBrush(new RectangleF(glowPad, 1f, Math.Max(40f, w - glowPad * 2f), 2f),
+                    Color.FromArgb(0, stateColor), Color.FromArgb(130, stateColor), LinearGradientMode.Horizontal))
+                {
+                    var blend = new ColorBlend(3);
+                    blend.Colors = new[] { Color.FromArgb(0, stateColor), Color.FromArgb(145, stateColor), Color.FromArgb(0, stateColor) };
+                    blend.Positions = new[] { 0f, 0.5f, 1f };
+                    glow.InterpolationColors = blend;
+                    using (var pen = new Pen(glow, Math.Max(1.5f, 1.5f * s)))
+                        g.DrawLine(pen, glowPad, 1.5f, w - glowPad, 1.5f);
+                }
+
+                int padX = AurallisTheme.S(16f, s);
+                int padTop = AurallisTheme.S(10f, s);
+                int padBot = AurallisTheme.S(8f, s);
+                int microH = AurallisTheme.LineHeight(screenG, micro);
+                int axisH = AurallisTheme.LineHeight(screenG, axisFont);
+                cIdleMsgH = AurallisTheme.LineHeight(screenG, cachedStatusFont);
 
                 // Header: SPECTRUM ANALYZER (left) + live L/R mini peak bars (right)
-                int titleW = TextRenderer.MeasureText(g, "SPECTRUM ANALYZER", micro, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + AurallisTheme.S(6f, s);
+                int titleW = TextRenderer.MeasureText(screenG, "SPECTRUM ANALYZER", micro, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + AurallisTheme.S(6f, s);
                 TextRenderer.DrawText(g, "SPECTRUM ANALYZER", micro, new Rectangle(padX, padTop, titleW, microH),
                     AurallisTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
-                // Stereo L/R ADI-2 style peak meter + numeric dB readout & 2-second red OVR indicator
-                int availMeterW = Width - padX * 2 - titleW - AurallisTheme.S(12f, s);
+                int availMeterW = w - padX * 2 - titleW - AurallisTheme.S(12f, s);
                 int meterW = Math.Min(AurallisTheme.S(148f, s), Math.Max(AurallisTheme.S(64f, s), availMeterW));
                 int headerBottom = padTop + microH;
-                if (meterW >= AurallisTheme.S(64f, s))
+                cHasMeter = meterW >= AurallisTheme.S(64f, s);
+                if (cHasMeter)
                 {
-                    using (var lrFont = AurallisTheme.MonoFont(6.4f))
-                    using (var ovrFont = AurallisTheme.MonoFont(6.4f, FontStyle.Bold))
+                    cLrH = AurallisTheme.LineHeight(screenG, cachedLrFont);
+                    cBarH = Math.Max(3, AurallisTheme.S(3.8f, s));
+                    int rowPitch = Math.Max(cBarH + AurallisTheme.S(4f, s), cLrH);
+                    int mx = w - padX - meterW;
+                    cMyL = padTop + AurallisTheme.S(1f, s);
+                    cMyR = cMyL + rowPitch;
+                    int lblW = TextRenderer.MeasureText(screenG, "R", cachedLrFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + AurallisTheme.S(5f, s);
+                    cDbW = TextRenderer.MeasureText(screenG, "-99.9", cachedOvrFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + AurallisTheme.S(4f, s);
+                    int dbGap = AurallisTheme.S(5f, s);
+                    cTrackX = mx + lblW;
+                    cTrackW = Math.Max(AurallisTheme.S(24f, s), meterW - lblW - dbGap - cDbW);
+                    cDbX = cTrackX + cTrackW + dbGap;
+                    cBarYL = cMyL + Math.Max(0, (cLrH - cBarH) / 2);
+                    cBarYR = cMyR + Math.Max(0, (cLrH - cBarH) / 2);
+
+                    TextRenderer.DrawText(g, "L", cachedLrFont, new Rectangle(mx, cMyL, lblW, cLrH),
+                        AurallisTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                    TextRenderer.DrawText(g, "R", cachedLrFont, new Rectangle(mx, cMyR, lblW, cLrH),
+                        AurallisTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+                    using (var trackBg = new SolidBrush(Color.FromArgb(20, 27, 39)))
                     {
-                        int lrH = AurallisTheme.LineHeight(g, lrFont);
-                        int barH = Math.Max(3, AurallisTheme.S(3.8f, s));
-                        int rowPitch = Math.Max(barH + AurallisTheme.S(4f, s), lrH);
-                        int mx = Width - padX - meterW;
-                        int myL = padTop + AurallisTheme.S(1f, s);
-                        int myR = myL + rowPitch;
-                        int lblW = TextRenderer.MeasureText(g, "R", lrFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + AurallisTheme.S(5f, s);
-                        int dbW = TextRenderer.MeasureText(g, "-99.9", ovrFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + AurallisTheme.S(4f, s);
-                        int dbGap = AurallisTheme.S(5f, s);
-                        int trackX = mx + lblW;
-                        int trackW = Math.Max(AurallisTheme.S(24f, s), meterW - lblW - dbGap - dbW);
-                        int dbX = trackX + trackW + dbGap;
-
-                        int barYL = myL + Math.Max(0, (lrH - barH) / 2);
-                        int barYR = myR + Math.Max(0, (lrH - barH) / 2);
-                        TextRenderer.DrawText(g, "L", lrFont, new Rectangle(mx, myL, lblW, lrH),
-                            AurallisTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-                        TextRenderer.DrawText(g, "R", lrFont, new Rectangle(mx, myR, lblW, lrH),
-                            AurallisTheme.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-
-                        long nowMs = clock.ElapsedMilliseconds;
-                        bool ovrL = nowMs < ovrUntilL;
-                        bool ovrR = nowMs < ovrUntilR;
-
-                        using (var trackBg = new SolidBrush(Color.FromArgb(20, 27, 39)))
-                        {
-                            g.FillRectangle(trackBg, trackX, barYL, trackW, barH);
-                            g.FillRectangle(trackBg, trackX, barYR, trackW, barH);
-                        }
-                        DrawStereoFill(g, trackX, barYL, trackW, barH, ovrL ? 1f : displayL, ovrL);
-                        DrawStereoFill(g, trackX, barYR, trackW, barH, ovrR ? 1f : displayR, ovrR);
-                        DrawStereoPeakCap(g, trackX, barYL, trackW, barH, ovrL ? 1f : peakCapL, ovrL, s);
-                        DrawStereoPeakCap(g, trackX, barYR, trackW, barH, ovrR ? 1f : peakCapR, ovrR, s);
-
-                        DrawChannelReadout(g, lrFont, ovrFont, dbX, myL, dbW, lrH, displayDbL, ovrL);
-                        DrawChannelReadout(g, lrFont, ovrFont, dbX, myR, dbW, lrH, displayDbR, ovrR);
-
-                        headerBottom = Math.Max(headerBottom, myR + lrH);
+                        g.FillRectangle(trackBg, cTrackX, cBarYL, cTrackW, cBarH);
+                        g.FillRectangle(trackBg, cTrackX, cBarYR, cTrackW, cBarH);
                     }
+
+                    // Cache horizontal stereo gradient brushes once per layout
+                    var gradRect = new Rectangle(cTrackX, cBarYL, Math.Max(2, cTrackW), Math.Max(2, cBarH));
+                    cachedStereoNormal = new LinearGradientBrush(gradRect, AurallisTheme.GoldDim, AurallisTheme.GoldBright, LinearGradientMode.Horizontal);
+                    var blendN = new ColorBlend(3);
+                    blendN.Colors = new[] { Color.FromArgb(130, 104, 54), AurallisTheme.Gold, AurallisTheme.Emerald };
+                    blendN.Positions = new[] { 0f, 0.78f, 1f };
+                    cachedStereoNormal.InterpolationColors = blendN;
+
+                    cachedStereoOvr = new LinearGradientBrush(gradRect, AurallisTheme.GoldDim, AurallisTheme.GoldBright, LinearGradientMode.Horizontal);
+                    var blendO = new ColorBlend(3);
+                    blendO.Colors = new[] { Color.FromArgb(148, 108, 48), AurallisTheme.Amber, Color.FromArgb(255, 76, 86) };
+                    blendO.Positions = new[] { 0f, 0.78f, 1f };
+                    cachedStereoOvr.InterpolationColors = blendO;
+
+                    headerBottom = Math.Max(headerBottom, cMyR + cLrH);
                 }
 
                 // Plot area bounds
-                int dbAxisW = TextRenderer.MeasureText(g, "-48", axisFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + AurallisTheme.S(5f, s);
-                int plotLeft = padX + dbAxisW;
-                int plotRight = Width - padX;
-                int plotTop = headerBottom + AurallisTheme.S(6f, s);
-                int plotBottom = Height - padBot - axisH - AurallisTheme.S(4f, s);
-                int plotW = Math.Max(40, plotRight - plotLeft);
-                int plotH = Math.Max(36, plotBottom - plotTop);
+                int dbAxisW = TextRenderer.MeasureText(screenG, "-48", axisFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + AurallisTheme.S(5f, s);
+                cPlotLeft = padX + dbAxisW;
+                int plotRight = w - padX;
+                cPlotTop = headerBottom + AurallisTheme.S(6f, s);
+                cPlotBottom = h - padBot - axisH - AurallisTheme.S(4f, s);
+                cPlotW = Math.Max(40, plotRight - cPlotLeft);
+                cPlotH = Math.Max(36, cPlotBottom - cPlotTop);
 
                 // Subtle dB gridlines (-12, -24, -48, -72 dB across -78..0 range)
                 int[] dbTicks = new[] { -12, -24, -48, -72 };
@@ -1635,72 +1746,45 @@ namespace AurallisCore.Desktop
                     foreach (int db in dbTicks)
                     {
                         float norm = (db + 78f) / 78f;
-                        int gy = plotBottom - (int)Math.Round(norm * plotH);
-                        if (gy > plotTop && gy < plotBottom - 2)
+                        int gy = cPlotBottom - (int)Math.Round(norm * cPlotH);
+                        if (gy > cPlotTop && gy < cPlotBottom - 2)
                         {
-                            g.DrawLine(gridPen, plotLeft, gy, plotRight, gy);
+                            g.DrawLine(gridPen, cPlotLeft, gy, plotRight, gy);
                             TextRenderer.DrawText(g, db.ToString(), axisFont,
                                 new Rectangle(padX - 2, gy - axisH / 2, dbAxisW, axisH),
                                 Color.FromArgb(72, 86, 108),
                                 TextFormatFlags.Right | TextFormatFlags.NoPadding);
                         }
                     }
-                    g.DrawLine(basePen, plotLeft, plotBottom, plotRight, plotBottom);
+                    g.DrawLine(basePen, cPlotLeft, cPlotBottom, plotRight, cPlotBottom);
                 }
 
-                // 32 segmented OLED spectrum bars + floating peak-hold caps
-                float slotW = (float)plotW / BandCount;
+                // Precompute 32-band geometry, baseline ticks, and vertical segment brush table
+                float slotW = (float)cPlotW / BandCount;
                 float barGap = Math.Max(1.5f, Math.Min(3f * s, slotW * 0.24f));
-                float barW = Math.Max(2f, slotW - barGap);
+                cBarW = Math.Max(2f, slotW - barGap);
                 float segPitch = Math.Max(3.2f, 4.2f * s);
-                float segH = Math.Max(1.8f, segPitch - Math.Max(1.1f, 1.3f * s));
-                int totalSegs = Math.Max(8, (int)Math.Floor(plotH / segPitch));
+                cSegH = Math.Max(1.8f, segPitch - Math.Max(1.1f, 1.3f * s));
+                cTotalSegs = Math.Max(8, (int)Math.Floor(cPlotH / segPitch));
 
-                bool anyActive = false;
-                for (int i = 0; i < BandCount; i++)
+                float restH = Math.Max(1.5f, 1.8f * s);
+                using (var restBrush = new SolidBrush(Color.FromArgb(38, 48, 66)))
                 {
-                    float bx = plotLeft + i * slotW + barGap * 0.5f;
-                    float level = displayBands[i];
-                    float cap = peakCaps[i];
-                    if (level > 0.005f || cap > 0.005f) anyActive = true;
-
-                    // Subtle baseline rest tick so all 32 channels read like a precision OLED instrument
-                    using (var restBrush = new SolidBrush(Color.FromArgb(38, 48, 66)))
-                        g.FillRectangle(restBrush, bx, plotBottom - Math.Max(1.5f, 1.8f * s), barW, Math.Max(1.5f, 1.8f * s));
-
-                    int litSegs = (int)Math.Round(level * totalSegs);
-                    for (int seg = 0; seg < litSegs; seg++)
+                    g.SmoothingMode = SmoothingMode.None;
+                    for (int i = 0; i < BandCount; i++)
                     {
-                        float frac = (float)(seg + 1) / totalSegs;
-                        float sy = plotBottom - (seg + 1) * segPitch;
-                        if (sy < plotTop) break;
-                        Color segCol = SegmentColor(frac);
-                        using (var sb = new SolidBrush(segCol))
-                            g.FillRectangle(sb, bx, sy, barW, segH);
-                    }
-
-                    // Floating peak-hold cap
-                    if (cap > 0.02f)
-                    {
-                        float capY = plotBottom - cap * plotH;
-                        if (capY < plotTop) capY = plotTop;
-                        Color capCol = (cap > 0.85f) ? AurallisTheme.Emerald : AurallisTheme.GoldBright;
-                        using (var cb = new SolidBrush(capCol))
-                            g.FillRectangle(cb, bx, capY, barW, Math.Max(1.8f, 2f * s));
+                        float bx = cPlotLeft + i * slotW + barGap * 0.5f;
+                        cBarX[i] = bx;
+                        g.FillRectangle(restBrush, bx, cPlotBottom - restH, cBarW, restH);
                     }
                 }
 
-                // Subtle standby indicator when no audio is flowing
-                if (!anyActive)
+                cSegY = new float[cTotalSegs];
+                cachedSegBrushes = new SolidBrush[cTotalSegs];
+                for (int seg = 0; seg < cTotalSegs; seg++)
                 {
-                    string idleMsg = (stateKind == "waiting" || stateKind == "buffering")
-                        ? "AWAITING AUDIO SIGNAL"
-                        : "REALTIME 32-BAND FFT  ·  STANDBY";
-                    int msgH = AurallisTheme.LineHeight(g, statusFont);
-                    TextRenderer.DrawText(g, idleMsg, statusFont,
-                        new Rectangle(plotLeft, plotTop + (plotH - msgH) / 2, plotW, msgH),
-                        Color.FromArgb(72, 86, 110),
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                    cSegY[seg] = cPlotBottom - (seg + 1) * segPitch;
+                    cachedSegBrushes[seg] = new SolidBrush(SegmentColor((float)(seg + 1) / cTotalSegs));
                 }
 
                 // Logarithmic frequency axis labels (24 Hz .. 20 kHz)
@@ -1718,21 +1802,89 @@ namespace AurallisCore.Desktop
                 };
                 double logMin = Math.Log(24.0);
                 double logSpan = Math.Log(20000.0) - logMin;
-                int axisY = plotBottom + AurallisTheme.S(3f, s);
+                int axisY = cPlotBottom + AurallisTheme.S(3f, s);
                 int lastRight = -1000;
                 foreach (var fm in freqMarks)
                 {
                     double frac = (Math.Log(fm.Hz) - logMin) / logSpan;
-                    int cx = plotLeft + (int)Math.Round(frac * plotW);
-                    int tw = TextRenderer.MeasureText(g, fm.Text, axisFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width;
+                    int cx = cPlotLeft + (int)Math.Round(frac * cPlotW);
+                    int tw = TextRenderer.MeasureText(screenG, fm.Text, axisFont, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width;
                     int tx = cx - tw / 2;
-                    if (tx < plotLeft) tx = plotLeft;
+                    if (tx < cPlotLeft) tx = cPlotLeft;
                     if (tx + tw > plotRight) tx = plotRight - tw;
                     if (tx <= lastRight + AurallisTheme.S(4f, s)) continue;
                     lastRight = tx + tw;
                     TextRenderer.DrawText(g, fm.Text, axisFont, new Rectangle(tx, axisY, tw + 2, axisH + 1),
                         Color.FromArgb(88, 102, 126), TextFormatFlags.Left | TextFormatFlags.NoPadding);
                 }
+            }
+            return true;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            if (!EnsureCache(g)) return;
+
+            // 1. Instant blit of pre-rendered static OLED frame, gridlines, and axis labels
+            g.DrawImageUnscaled(cachedBg, 0, 0);
+            g.SmoothingMode = SmoothingMode.None;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            // 2. Stereo L/R live bar fills, peak caps, and numeric dB readouts (zero brush/font allocations)
+            if (cHasMeter)
+            {
+                long nowMs = clock.ElapsedMilliseconds;
+                bool ovrL = nowMs < ovrUntilL;
+                bool ovrR = nowMs < ovrUntilR;
+
+                DrawStereoFillCached(g, cTrackX, cBarYL, cTrackW, cBarH, ovrL ? 1f : displayL, ovrL);
+                DrawStereoFillCached(g, cTrackX, cBarYR, cTrackW, cBarH, ovrR ? 1f : displayR, ovrR);
+                DrawStereoPeakCapCached(g, cTrackX, cBarYL, cTrackW, cBarH, ovrL ? 1f : peakCapL, ovrL, cScale);
+                DrawStereoPeakCapCached(g, cTrackX, cBarYR, cTrackW, cBarH, ovrR ? 1f : peakCapR, ovrR, cScale);
+
+                DrawChannelReadout(g, cachedLrFont, cachedOvrFont, cDbX, cMyL, cDbW, cLrH, displayDbL, ovrL);
+                DrawChannelReadout(g, cachedLrFont, cachedOvrFont, cDbX, cMyR, cDbW, cLrH, displayDbR, ovrR);
+            }
+
+            // 3. 32 segmented OLED spectrum bars + floating peak-hold caps (zero allocations)
+            float capH = Math.Max(1.8f, 2f * cScale);
+            bool anyActive = false;
+            for (int i = 0; i < BandCount; i++)
+            {
+                float level = displayBands[i];
+                float cap = peakCaps[i];
+                if (level <= 0.005f && cap <= 0.005f) continue;
+                anyActive = true;
+
+                float bx = cBarX[i];
+                int litSegs = (int)Math.Round(level * cTotalSegs);
+                if (litSegs > cTotalSegs) litSegs = cTotalSegs;
+                for (int seg = 0; seg < litSegs; seg++)
+                {
+                    float sy = cSegY[seg];
+                    if (sy < cPlotTop) break;
+                    g.FillRectangle(cachedSegBrushes[seg], bx, sy, cBarW, cSegH);
+                }
+
+                if (cap > 0.02f)
+                {
+                    float capY = cPlotBottom - cap * cPlotH;
+                    if (capY < cPlotTop) capY = cPlotTop;
+                    g.FillRectangle(cap > 0.85f ? cachedCapEmerald : cachedCapGold, bx, capY, cBarW, capH);
+                }
+            }
+
+            // 4. Subtle standby indicator when no audio is flowing
+            if (!anyActive)
+            {
+                string idleMsg = (stateKind == "waiting" || stateKind == "buffering")
+                    ? "AWAITING AUDIO SIGNAL"
+                    : "REALTIME 32-BAND FFT  ·  STANDBY";
+                TextRenderer.DrawText(g, idleMsg, cachedStatusFont,
+                    new Rectangle(cPlotLeft, cPlotTop + (cPlotH - cIdleMsgH) / 2, cPlotW, cIdleMsgH),
+                    Color.FromArgb(72, 86, 110),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             }
         }
 
@@ -1756,32 +1908,21 @@ namespace AurallisCore.Desktop
                 fg, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         }
 
-        private static void DrawStereoPeakCap(Graphics g, int x, int y, int w, int h, float capLevel, bool ovr, float s)
+        private void DrawStereoPeakCapCached(Graphics g, int x, int y, int w, int h, float capLevel, bool ovr, float s)
         {
             if (capLevel <= 0.015f) return;
             float capW = Math.Max(2f, 2.2f * s);
             float cx = x + (w - capW) * Clamp01(capLevel);
-            Color col = ovr ? Color.FromArgb(255, 76, 86)
-                      : (capLevel > 0.85f ? AurallisTheme.Emerald : AurallisTheme.GoldBright);
-            using (var cb = new SolidBrush(col))
-                g.FillRectangle(cb, cx, y - 1f, capW, h + 2f);
+            SolidBrush cb = ovr ? cachedCapOvr : (capLevel > 0.85f ? cachedCapEmerald : cachedCapGold);
+            g.FillRectangle(cb, cx, y - 1f, capW, h + 2f);
         }
 
-        private void DrawStereoFill(Graphics g, int x, int y, int w, int h, float level, bool ovr)
+        private void DrawStereoFillCached(Graphics g, int x, int y, int w, int h, float level, bool ovr)
         {
             int fw = (int)Math.Round(w * Clamp01(level));
             if (fw <= 0) return;
-            using (var grad = new LinearGradientBrush(new Rectangle(x, y, Math.Max(2, w), Math.Max(2, h)),
-                AurallisTheme.GoldDim, AurallisTheme.GoldBright, LinearGradientMode.Horizontal))
-            {
-                var blend = new ColorBlend(3);
-                blend.Colors = ovr
-                    ? new[] { Color.FromArgb(148, 108, 48), AurallisTheme.Amber, Color.FromArgb(255, 76, 86) }
-                    : new[] { Color.FromArgb(130, 104, 54), AurallisTheme.Gold, AurallisTheme.Emerald };
-                blend.Positions = new[] { 0f, 0.78f, 1f };
-                grad.InterpolationColors = blend;
-                g.FillRectangle(grad, x, y, fw, h);
-            }
+            LinearGradientBrush grad = ovr ? cachedStereoOvr : cachedStereoNormal;
+            if (grad != null) g.FillRectangle(grad, x, y, fw, h);
         }
 
         private Color SegmentColor(float frac)

@@ -435,7 +435,9 @@ struct Converter::Impl {
                 stages.emplace_back(pairs,analog_short?16.:high_quality?22.:20.);
             }
             modulation=std::make_unique<ModulationPipeline>(options.noise,options.base_rate*options.multiplier,
-                gain,delay_bits,options.parallel_modulation && (options.multiplier>=256 || options.noise.beam));
+                gain,delay_bits,options.parallel_modulation && (options.multiplier>=256 || options.noise.beam),
+                options.trellis_segment_threads,options.trellis_segment_ms,options.trellis_warmup_ms,
+                options.trellis_force_ecores);
         }
     }
     DspOptions options;
@@ -466,6 +468,7 @@ struct Converter::Impl {
     uint64_t delivered=0;
     double last_ppm=0;
     double total_fir_sec=0.;
+    double stage_fir_sec=0., stage_pre_dsp_sec=0., stage_mod_wait_sec=0.;
     double live_peak_fallback=0.;
     std::vector<BytePair> tail;
     std::vector<PcmFrame32> pcm_tail;
@@ -591,6 +594,7 @@ std::span<const BytePair> Converter::process(std::span<const Frame> input, doubl
     }
     const auto t_fir0=std::chrono::steady_clock::now();
     const auto raw_frames=s.interpolate(input,ppm);
+    const auto t_fir1=std::chrono::steady_clock::now();
     const auto frames=s.apply_live_gain(raw_frames);
     if (s.headroom) {
         s.modulation_input.reserve(frames.size());
@@ -601,13 +605,18 @@ std::span<const BytePair> Converter::process(std::span<const Frame> input, doubl
         s.live_peak_fallback=pk;
         s.modulation_input.assign(frames.begin(),frames.end());
     }
-    s.total_fir_sec+=std::chrono::duration<double>(std::chrono::steady_clock::now()-t_fir0).count();
+    const auto t_pre1=std::chrono::steady_clock::now();
+    s.stage_fir_sec+=std::chrono::duration<double>(t_fir1-t_fir0).count();
+    s.stage_pre_dsp_sec+=std::chrono::duration<double>(t_pre1-t_fir1).count();
+    s.total_fir_sec+=std::chrono::duration<double>(t_pre1-t_fir0).count();
     s.result.clear();
     if (s.modulation->parallel()) s.modulation->collect(s.result);
     if (!s.draining || s.delivered+s.result.size()<static_cast<uint64_t>(std::floor(s.target_bytes+1e-7L))) {
         s.modulation->submit(s.modulation_input);
         if (!s.modulation->parallel()) s.modulation->collect(s.result);
     } else s.modulation_input.clear();
+    const auto t_mod1=std::chrono::steady_clock::now();
+    s.stage_mod_wait_sec+=std::chrono::duration<double>(t_mod1-t_pre1).count();
     if (s.draining) {
         const auto target=static_cast<uint64_t>(std::floor(s.target_bytes+1e-7L));
         s.result.resize(std::min<uint64_t>(s.result.size(),target> s.delivered?target-s.delivered:0));
@@ -626,6 +635,13 @@ std::span<const BytePair> Converter::finish(const std::function<void()>& on_bloc
         if (on_block) on_block();
         const auto generated=process(quiet,s.last_ppm);
         s.tail.insert(s.tail.end(),generated.begin(),generated.end());
+    }
+    if (s.delivered<target) {
+        s.result.clear();
+        s.modulation->flush(s.result);
+        const auto take=std::min<uint64_t>(s.result.size(),target-s.delivered);
+        s.tail.insert(s.tail.end(),s.result.begin(),s.result.begin()+static_cast<std::ptrdiff_t>(take));
+        s.delivered+=take;
     }
     if (s.delivered!=target && (!s.options.adaptive_clock || s.delivered<target))
         throw std::runtime_error("Failed to drain the FIR to the exact stream length");
@@ -742,7 +758,18 @@ void Converter::take_live_meters(double& peak_dbtp, double& gr_db) {
 }
 double Converter::fir_busy_seconds() const { return impl->total_fir_sec; }
 double Converter::mod_busy_seconds() const { return impl->modulation?impl->modulation->busy_seconds():0.; }
+StageTimings Converter::stage_timings() const {
+    return {
+        impl->stage_fir_sec,
+        impl->stage_pre_dsp_sec,
+        impl->stage_mod_wait_sec,
+        impl->modulation?impl->modulation->trellis_seconds(0):0.,
+        impl->modulation?impl->modulation->trellis_seconds(1):0.
+    };
+}
 bool Converter::parallel_modulation() const { return impl->modulation && impl->modulation->parallel(); }
+bool Converter::segment_parallel_modulation() const { return impl->modulation && impl->modulation->segment_parallel(); }
+double Converter::modulation_buffered_seconds() const { return impl->modulation?impl->modulation->buffered_seconds():0.; }
 unsigned Converter::pcm_active_shaper_order() const {
     return impl->pcm_quantizer?impl->pcm_quantizer->active_order():0;
 }

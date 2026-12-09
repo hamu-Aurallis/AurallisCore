@@ -49,8 +49,19 @@ HANDLE stop_event=nullptr;
 bool stopping() {
     return quit || (stop_event && WaitForSingleObject(stop_event,0)==WAIT_OBJECT_0);
 }
+std::mutex& stdout_mutex() {
+    static std::mutex m;
+    return m;
+}
+void emit_stdout(const std::string& text) {
+    std::lock_guard<std::mutex> guard(stdout_mutex());
+    std::cout<<text;
+}
 void state(const char* description) {
-    if (stop_event) std::cout<<"@bridge\t"<<description<<"\n";
+    if (stop_event) {
+        std::lock_guard<std::mutex> guard(stdout_mutex());
+        std::cout<<"@bridge\t"<<description<<"\n";
+    }
 }
 BOOL WINAPI on_console(DWORD event) {
     if (event==CTRL_C_EVENT || event==CTRL_BREAK_EVENT) {
@@ -86,9 +97,9 @@ void print_profiles(bool include_experimental=false) {
         std::cout<<"FILTER\t"<<f.name<<"\t"<<f.settings.fft_taps<<'\n';
     for (const auto& m:modulator_presets) {
         const auto limit=m.playback_limit[trellis_avx512_available()];
-        if (!limit && !include_experimental) continue;
+        if (!limit && !include_experimental && !(m.settings.beam && m.settings.high_rate)) continue;
         std::cout<<"MOD\t"<<m.name<<"\t"<<m.label;
-        if (!limit) std::cout<<" (benchmark)";
+        if (!limit && include_experimental) std::cout<<" (benchmark / segment-parallel)";
         std::cout<<"\t"<<(m.settings.high_rate?512:64)<<"\t"<<limit<<'\n';
     }
     for (const auto& p:pcm_shaper_presets)
@@ -140,6 +151,8 @@ struct Settings {
     bool muted=false,live_control=false,auto_reconnect=false;
     bool noise_selected=false,safe_headroom=true,audit=false;
     bool parallel_modulation=true,cuda_test=false,prefer_pcores=true;
+    unsigned trellis_segment_threads=0,trellis_segment_ms=250,trellis_warmup_ms=25;
+    bool trellis_force_ecores=false,test_trellis_segments=false;
     unsigned modulator_limit=512;
     bool gpu=false,help=false,list=false,list_tsv=false,profiles=false,probe=false,diagnose=false,bench=false,self_test=false,dsp_test=false,asio_bytes=false,asio_specified=false;
     std::wstring module;
@@ -163,6 +176,10 @@ struct Settings {
         DspOptions o{pcm,base(pcm),ratio,pcm<=48000?one:nx,.4,input==L"loopback",gpu?module.c_str():nullptr,
                      noise,volume_db,safe_headroom,parallel_modulation};
         o.gpu_device=(gpu && !gpu_device.empty())?gpu_device.c_str():nullptr;
+        o.trellis_segment_threads=trellis_segment_threads;
+        o.trellis_segment_ms=trellis_segment_ms;
+        o.trellis_warmup_ms=trellis_warmup_ms;
+        o.trellis_force_ecores=trellis_force_ecores;
         if (mode==L"pcm") {
             o.pcm_output=true;
             o.pcm_output_rate=pcm_target_rate(pcm);
@@ -254,8 +271,13 @@ Settings arguments(int argc,wchar_t** argv) {
                 throw std::runtime_error("Volume must be between -99.0 and 0.0 dB.");
         }
         else if (key==L"--pcm") s.bench_rate=integer(value(),32000,192000);
-        else if (key==L"--seconds") s.bench_seconds=integer(value(),1,60);
+        else if (key==L"--seconds") s.bench_seconds=integer(value(),1,3600);
         else if (key==L"--benchmark-block") s.bench_block=integer(value(),32,8192);
+        else if (key==L"--trellis-segments") s.trellis_segment_threads=integer(value(),0,16);
+        else if (key==L"--trellis-segment-ms") s.trellis_segment_ms=integer(value(),50,1000);
+        else if (key==L"--trellis-warmup-ms") s.trellis_warmup_ms=integer(value(),0,200);
+        else if (key==L"--trellis-ecores") s.trellis_force_ecores=true;
+        else if (key==L"--test-trellis-segments") s.test_trellis_segments=true;
         else if (key==L"--asio-units") {
             const auto units=value();
             if (units!=L"bits" && units!=L"bytes") throw std::runtime_error("Use bits or bytes for --asio-units");
@@ -292,13 +314,14 @@ Settings arguments(int argc,wchar_t** argv) {
         }
         if (s.noise.high_rate && s.ratio<512)
             throw std::runtime_error("512x modulator requires a DSD512 output.");
-        if (s.noise.beam && !s.bench && !s.help && !s.profiles && s.ratio>s.modulator_limit) {
-            if (!s.modulator_limit) throw std::runtime_error("This Aurallis7 modulator is available for benchmarking on this CPU");
-            throw std::runtime_error("This Aurallis7 modulator supports playback through DSD"+std::to_string(s.modulator_limit));
+        const unsigned eff_mod_limit=s.trellis_segment_threads>=2?512u:s.modulator_limit;
+        if (s.noise.beam && !s.bench && !s.test_trellis_segments && !s.help && !s.profiles && s.ratio>eff_mod_limit) {
+            if (!eff_mod_limit) throw std::runtime_error("This Aurallis7 modulator is available for benchmarking on this CPU");
+            throw std::runtime_error("This Aurallis7 modulator supports playback through DSD"+std::to_string(eff_mod_limit));
         }
     }
     if (s.input!=L"loopback" && s.pid) throw std::runtime_error("--capture-pid requires --input loopback");
-    const bool needs_audio=!s.help && !s.list && !s.list_tsv && !s.profiles && !s.diagnose && !s.bench && !s.self_test && !s.dsp_test && !s.audit && !s.cuda_test;
+    const bool needs_audio=!s.help && !s.list && !s.list_tsv && !s.profiles && !s.diagnose && !s.bench && !s.test_trellis_segments && !s.self_test && !s.dsp_test && !s.audit && !s.cuda_test;
     if (needs_audio && s.output==L"native" && s.asio.empty())
         throw std::runtime_error("Select a hardware ASIO output (--asio-driver).");
     if (needs_audio && (s.output==L"dop" || s.output==L"wasapi") && s.playback.empty())
@@ -307,7 +330,7 @@ Settings arguments(int argc,wchar_t** argv) {
 }
 
 void usage() {
-    std::cout<<R"help(Aurallis Core 1.2.0 (Windows x64)
+    std::cout<<R"help(Aurallis Core 1.2.5 (Windows x64)
   --list                    List ASIO drivers, WASAPI endpoints and FP64 GPUs
   --profiles                List filter, modulator and PCM shaper IDs
   --probe                   Check selected ASIO DSD/PCM rate without streaming
@@ -348,6 +371,11 @@ void usage() {
   --capture-pid 1234        Process loopback instead of endpoint loopback
   --pcm 44100 --seconds 3   Benchmark source PCM rate and duration
   --benchmark-block 2048    PCM frames per block sent to the benchmark converter
+  --trellis-segments N      Opt-in multi-core segment-parallel trellis threads (0=off, 2..16)
+  --trellis-segment-ms 250  Segment length S in ms for segment-parallel trellis (50..1000)
+  --trellis-warmup-ms 25    Warm-up length W in ms for segment-parallel trellis (0..200)
+  --trellis-ecores          Pin segment-parallel workers to E-cores (hybrid CPU testing)
+  --test-trellis-segments   Verify segment-parallel trellis quality via 4th-order CIC
 )help";
 }
 
@@ -380,6 +408,17 @@ void benchmark(const Settings& s) {
     const auto prepared=Clock::now();
     const auto frames=static_cast<uint64_t>(s.bench_seconds)*s.bench_rate;
     uint64_t produced=0, guard=0;
+    FILETIME ft_create{},ft_exit{},ft_k0{},ft_u0{},ft_k1{},ft_u1{};
+    GetProcessTimes(GetCurrentProcess(),&ft_create,&ft_exit,&ft_k0,&ft_u0);
+    auto ft_sec=[](FILETIME f){
+        ULARGE_INTEGER u{}; u.LowPart=f.dwLowDateTime; u.HighPart=f.dwHighDateTime;
+        return static_cast<double>(u.QuadPart)*1e-7;
+    };
+    const uint64_t window_frames=static_cast<uint64_t>(s.bench_rate)*10;
+    uint64_t win_start_frame=0;
+    auto win_start_time=prepared;
+    double min_win_rt=1e9, max_win_rt=0.;
+    unsigned win_count=0;
     for (uint64_t first=0;first<frames;first+=block) {
         const auto count=std::min<uint64_t>(block,frames-first);
         for (uint64_t j=0;j<count;++j) {
@@ -395,9 +434,25 @@ void benchmark(const Settings& s) {
             produced+=data.size();
             if (!data.empty()) guard+=data.back().l;
         }
+        const uint64_t done=first+count;
+        if (done-win_start_frame>=window_frames) {
+            const auto now=Clock::now();
+            const double w_el=std::chrono::duration<double>(now-win_start_time).count();
+            const double w_audio=double(done-win_start_frame)/s.bench_rate;
+            if (w_el>0.) {
+                const double w_rt=w_audio/w_el;
+                min_win_rt=std::min(min_win_rt,w_rt);
+                max_win_rt=std::max(max_win_rt,w_rt);
+                ++win_count;
+            }
+            win_start_frame=done;
+            win_start_time=now;
+        }
     }
     produced+=options.pcm_output?engine.finish_pcm().size():engine.finish().size();
     const double elapsed=std::chrono::duration<double>(Clock::now()-prepared).count();
+    GetProcessTimes(GetCurrentProcess(),&ft_create,&ft_exit,&ft_k1,&ft_u1);
+    const double proc_cpu_sec=(ft_sec(ft_k1)-ft_sec(ft_k0))+(ft_sec(ft_u1)-ft_sec(ft_u0));
     const auto expected=options.pcm_output
         ?(frames*options.pcm_output_rate/options.input_rate)
         :(frames*options.base_rate*options.multiplier/(8ull*options.input_rate));
@@ -425,7 +480,148 @@ void benchmark(const Settings& s) {
     }
     print_dsp_stats(engine);
     std::cout<<" | GPU FDL blocks "<<engine.gpu_fdl_blocks()<<" | checksum "<<guard<<"\n";
+    const auto st=engine.stage_timings();
+    std::cout<<"Stages: FIR "<<st.fir_seconds<<" s, pre-DSP "<<st.pre_dsp_seconds
+             <<" s, mod-wait "<<st.mod_wait_seconds<<" s, trellis-L "<<st.trellis_l_seconds
+             <<" s, trellis-R "<<st.trellis_r_seconds<<" s | proc CPU "<<proc_cpu_sec
+             <<" s ("<<(elapsed>0.?proc_cpu_sec/elapsed:0.)<<" cores avg)";
+    if (s.trellis_segment_threads>=2) {
+        std::cout<<" | segments "<<s.trellis_segment_threads<<" thr"
+                 <<(s.trellis_force_ecores?" (E-cores)":" (P-cores)")
+                 <<" S="<<s.trellis_segment_ms<<"ms W="<<s.trellis_warmup_ms<<"ms";
+    }
+    if (win_count>0) {
+        std::cout<<" | 10s-win RT min "<<min_win_rt<<"x max "<<max_win_rt<<"x (n="<<win_count<<")";
+    }
+    std::cout<<"\n";
     if (produced!=expected || engine.resets()) throw std::runtime_error("Benchmark stream integrity check failed");
+}
+
+void run_trellis_segment_quality_test(const Settings& s) {
+    const unsigned rate=s.bench_rate;
+    const unsigned ratio=s.ratio?s.ratio:512;
+    const unsigned dur_frames=rate*3/2; // 1.5 seconds (multiple segment boundaries)
+    const unsigned seg_ms=s.trellis_segment_ms;
+    const unsigned warm_ms=s.trellis_warmup_ms;
+    const unsigned threads=s.trellis_segment_threads>=2?s.trellis_segment_threads:4;
+    auto decimate_dsd=[ratio](const std::vector<BytePair>& dsd,unsigned ch) -> std::vector<double> {
+        // Exact integer 4th-order CIC (Sinc^4) decimator from DSD bit rate to 1x PCM rate
+        // Using unsigned 64-bit modular arithmetic avoids IEEE-754 double cancellation completely.
+        const size_t total_bits=dsd.size()*8;
+        const size_t out_n=total_bits/ratio;
+        std::vector<double> out(out_n,0.);
+        uint64_t i1=0,i2=0,i3=0,i4=0;
+        uint64_t c1=0,c2=0,c3=0,c4=0;
+        const double inv_gain=1./(double(ratio)*ratio*ratio*ratio);
+        size_t bit_idx=0, out_idx=0;
+        for (const auto& bp:dsd) {
+            const uint8_t byte=ch==0?bp.l:bp.r;
+            for (unsigned b=0;b<8;++b) {
+                const uint64_t x=((byte>>b)&1)?1ull:static_cast<uint64_t>(-1ll);
+                i1+=x; i2+=i1; i3+=i2; i4+=i3;
+                if (++bit_idx%ratio==0 && out_idx<out_n) {
+                    const uint64_t d1=i4-c1; c1=i4;
+                    const uint64_t d2=d1-c2; c2=d1;
+                    const uint64_t d3=d2-c3; c3=d2;
+                    const uint64_t d4=d3-c4; c4=d3;
+                    out[out_idx++]=static_cast<double>(static_cast<int64_t>(d4))*inv_gain;
+                }
+            }
+        }
+        return out;
+    };
+    auto to_db=[](double v){ return v>1e-15?20.*std::log10(v):-300.; };
+    struct Case { const char* name; std::vector<Frame> pcm; };
+    std::vector<Case> cases;
+    {
+        std::vector<Frame> p(dur_frames,{0.,0.});
+        cases.push_back({"silence",std::move(p)});
+    }
+    {
+        std::vector<Frame> p(dur_frames);
+        for (unsigned i=0;i<dur_frames;++i) {
+            const double t=double(i)/rate;
+            const double v=0.707*std::sin(2.*std::numbers::pi*50.*t);
+            p[i]={v,v};
+        }
+        cases.push_back({"sine_50hz",std::move(p)});
+    }
+    {
+        std::vector<Frame> p(dur_frames);
+        for (unsigned i=0;i<dur_frames;++i) {
+            const double t=double(i)/rate;
+            const double v=0.47*std::sin(2.*std::numbers::pi*997.*t)+0.47*std::sin(2.*std::numbers::pi*6007.*t);
+            p[i]={v,v};
+        }
+        cases.push_back({"high_level_-0.5dBFS",std::move(p)});
+    }
+    {
+        std::vector<Frame> p(dur_frames,{0.,0.});
+        for (unsigned i=0;i<dur_frames;++i) {
+            const double t=double(i)/rate;
+            if ((t>=0.249 && t<0.30) || (t>=0.499 && t<0.55) || (t>=0.749 && t<0.80)) {
+                const double env=std::min(1.,(t-std::floor(t*4.)/4.+0.001)*2000.);
+                const double v=0.85*env*std::sin(2.*std::numbers::pi*2000.*t);
+                p[i]={v,v};
+            }
+        }
+        cases.push_back({"transient_at_boundary",std::move(p)});
+    }
+    std::cout<<"=== Trellis Segment Quality Test (DSD"<<ratio<<", "<<s.modulator_name
+             <<", S="<<seg_ms<<"ms, W="<<warm_ms<<"ms, thr="<<threads<<") ===\n";
+    for (const auto& c:cases) {
+        auto run_one=[&](unsigned seg_thr,uint64_t& resets_out) {
+            auto opt=s.dsp(rate);
+            opt.multiplier=ratio;
+            opt.adaptive_clock=false;
+            opt.trellis_segment_threads=seg_thr;
+            opt.trellis_segment_ms=seg_ms;
+            opt.trellis_warmup_ms=warm_ms;
+            Converter conv(opt);
+            std::vector<BytePair> out;
+            const size_t blk=2048;
+            for (size_t i=0;i<c.pcm.size();i+=blk) {
+                const auto n=std::min(blk,c.pcm.size()-i);
+                const auto d=conv.process(std::span<const Frame>(c.pcm).subspan(i,n));
+                out.insert(out.end(),d.begin(),d.end());
+            }
+            const auto tail=conv.finish();
+            out.insert(out.end(),tail.begin(),tail.end());
+            resets_out=conv.resets();
+            return out;
+        };
+        uint64_t r_seq=0, r_seg=0;
+        const auto dsd_seq=run_one(0,r_seq);
+        const auto dsd_seg=run_one(threads,r_seg);
+        const auto pcm_seq=decimate_dsd(dsd_seq,0);
+        const auto pcm_seg=decimate_dsd(dsd_seg,0);
+        const size_t n=std::min(pcm_seq.size(),pcm_seg.size());
+        const size_t skip_head=rate/10; // skip CIC settle
+        double sum_sq=0., max_bnd=0., max_nonbnd=0.;
+        size_t max_bnd_idx=0;
+        const size_t seg_pcm=rate*seg_ms/1000;
+        const size_t margin_1ms=std::max<size_t>(1,rate/1000);
+        size_t cnt=0;
+        for (size_t i=skip_head;i+skip_head<n;++i) {
+            const double d=pcm_seg[i]-pcm_seq[i];
+            sum_sq+=d*d; ++cnt;
+            const size_t mod=i%seg_pcm;
+            const bool near_bnd=(mod<=margin_1ms || mod+margin_1ms>=seg_pcm);
+            const double ad=std::abs(d);
+            if (near_bnd) {
+                if (ad>max_bnd) { max_bnd=ad; max_bnd_idx=i; }
+            }
+            else max_nonbnd=std::max(max_nonbnd,ad);
+        }
+        const double diff_rms=cnt?std::sqrt(sum_sq/cnt):0.;
+        const int rel_bnd=static_cast<int>(max_bnd_idx%seg_pcm);
+        const int signed_off=(rel_bnd>static_cast<int>(seg_pcm/2))?(rel_bnd-static_cast<int>(seg_pcm)):rel_bnd;
+        std::cout<<c.name
+                 <<" | diff_rms "<<to_db(diff_rms)<<" dBFS"
+                 <<" | bnd_1ms_peak "<<to_db(max_bnd)<<" dBFS (off="<<signed_off<<" pcm)"
+                 <<" | nonbnd_peak "<<to_db(max_nonbnd)<<" dBFS"
+                 <<" | resets seq="<<r_seq<<" seg="<<r_seg<<"\n";
+    }
 }
 
 struct LiveControlState {
@@ -438,7 +634,9 @@ struct LiveControlState {
     std::string one_name,nx_name,mod_name,pcm_shaper_name;
     NoiseShaper noise{};
     PcmShaper pcm_shaper=PcmShaper::shaper15;
-    bool one_dirty=false,nx_dirty=false,mod_dirty=false,shaper_dirty=false;
+    unsigned seg_threads=0;
+    bool seg_ecores=false;
+    bool one_dirty=false,nx_dirty=false,mod_dirty=false,shaper_dirty=false,seg_dirty=false;
     uint64_t power_gen=0;
     bool suspended=false;
     uint64_t predsp_gen=0;
@@ -447,7 +645,8 @@ struct LiveControlState {
     explicit LiveControlState(const Settings& s)
         : volume_db(s.volume_db),muted(s.muted),one(s.one),nx(s.nx),
           one_name(s.one_name),nx_name(s.nx_name),mod_name(s.modulator_name),
-          pcm_shaper_name(s.pcm_shaper_name),noise(s.noise),pcm_shaper(s.pcm_shaper) {
+          pcm_shaper_name(s.pcm_shaper_name),noise(s.noise),pcm_shaper(s.pcm_shaper),
+          seg_threads(s.trellis_segment_threads),seg_ecores(s.trellis_force_ecores) {
         if (!s.predsp_file.empty()) predsp=PreDspConfig::load_file(s.predsp_file);
     }
 };
@@ -515,8 +714,9 @@ private:
 
 class Playback {
 public:
-    explicit Playback(const Settings& settings,const std::atomic<bool>& stop,LiveControlState& live)
-        : s_(settings),stop_(stop),live_(live),live_muted_(settings.muted) {
+    explicit Playback(const Settings& settings,const std::atomic<bool>& stop,LiveControlState& live,
+                      dsd::RealtimeSpectrum& spectrum)
+        : s_(settings),stop_(stop),live_(live),live_muted_(settings.muted),spectrum_(spectrum) {
         std::lock_guard guard(live_.lock);
         predsp_cfg_=live_.predsp;
     }
@@ -544,7 +744,9 @@ public:
         std::string new_mod_name=s_.modulator_name;
         PcmShaper new_shaper=s_.pcm_shaper;
         std::string new_shaper_name=s_.pcm_shaper_name;
-        bool one_d=false,nx_d=false,mod_d=false,shaper_d=false;
+        unsigned new_seg_thr=s_.trellis_segment_threads;
+        bool new_seg_ecores=s_.trellis_force_ecores;
+        bool one_d=false,nx_d=false,mod_d=false,shaper_d=false,seg_d=false;
         PreDspConfig new_predsp{};
         {
             std::lock_guard guard(live_.lock);
@@ -565,12 +767,14 @@ public:
                 nx_d=live_.nx_dirty;
                 mod_d=live_.mod_dirty;
                 shaper_d=live_.shaper_dirty;
+                seg_d=live_.seg_dirty;
                 new_one=live_.one; new_one_name=live_.one_name;
                 new_nx=live_.nx; new_nx_name=live_.nx_name;
                 new_noise=live_.noise; new_mod_name=live_.mod_name;
                 new_shaper=live_.pcm_shaper; new_shaper_name=live_.pcm_shaper_name;
-                live_.one_dirty=live_.nx_dirty=live_.mod_dirty=live_.shaper_dirty=false;
-                dsp_changed=one_d || nx_d || mod_d || shaper_d;
+                new_seg_thr=live_.seg_threads; new_seg_ecores=live_.seg_ecores;
+                live_.one_dirty=live_.nx_dirty=live_.mod_dirty=live_.shaper_dirty=live_.seg_dirty=false;
+                dsp_changed=one_d || nx_d || mod_d || shaper_d || seg_d;
             }
             if (live_.predsp_gen!=applied_predsp_gen_) {
                 applied_predsp_gen_=live_.predsp_gen;
@@ -586,7 +790,7 @@ public:
             if (converter_) converter_->set_volume(s_.volume_db,live_muted_);
             if (pcm_) {
                 predsp_.update_volume(s_.volume_db);
-                if (predsp_cfg_.loudness_enabled) std::cout<<"@predsp\t"<<predsp_.summary()<<"\n";
+                if (predsp_cfg_.loudness_enabled) emit_stdout("@predsp\t"+predsp_.summary()+"\n");
             }
         }
         if (predsp_changed) {
@@ -594,18 +798,27 @@ public:
             if (pcm_) {
                 predsp_.configure(predsp_cfg_,pcm_,true,s_.volume_db);
                 const auto sum=predsp_.summary();
-                std::cout<<"@predsp\t"<<sum<<"\n";
-                if (!sum.empty()) std::cout<<"Pre-DSP live updated: "<<sum<<"\n";
-                else std::cout<<"Pre-DSP live updated: Bypass\n";
+                emit_stdout("@predsp\t"+sum+"\n");
+                if (!sum.empty()) emit_stdout("Pre-DSP live updated: "+sum+"\n");
+                else emit_stdout("Pre-DSP live updated: Bypass\n");
             }
         }
         if (dsp_changed) {
             if (one_d) { s_.one=new_one; s_.one_name=new_one_name; }
             if (nx_d) { s_.nx=new_nx; s_.nx_name=new_nx_name; }
-            if (mod_d) { s_.noise=new_noise; s_.modulator_name=new_mod_name; }
+            if (seg_d) { s_.trellis_segment_threads=new_seg_thr; s_.trellis_force_ecores=new_seg_ecores; }
+            if (mod_d) {
+                const auto& preset=modulator_preset(new_mod_name);
+                const unsigned limit=s_.trellis_segment_threads>=2?512u:preset.playback_limit[trellis_avx512_available()];
+                if (!(preset.settings.high_rate && s_.ratio<512) && !(preset.settings.beam && s_.ratio>limit)) {
+                    s_.noise=new_noise; s_.modulator_name=new_mod_name;
+                } else {
+                    mod_d=false;
+                }
+            }
             if (shaper_d) { s_.pcm_shaper=new_shaper; s_.pcm_shaper_name=new_shaper_name; }
             const bool active_filter_changed=converter_ && ((pcm_<=48000 && one_d) || (pcm_>48000 && nx_d));
-            const bool active_mod_changed=converter_ && ((s_.mode==L"dsd" && mod_d) || (s_.mode==L"pcm" && shaper_d));
+            const bool active_mod_changed=converter_ && ((s_.mode==L"dsd" && (mod_d || seg_d)) || (s_.mode==L"pcm" && shaper_d));
             if ((active_filter_changed || active_mod_changed) && !suspended_ && !reconnecting_) {
                 hot_swap_converter(trim);
             }
@@ -639,10 +852,6 @@ public:
         start_when_ready();
     }
 
-    void emit_spectrum(int delay_ms) {
-        spectrum_.maybe_emit(std::cout,delay_ms);
-    }
-
     void reset_spectrum() {
         spectrum_.reset();
     }
@@ -658,9 +867,13 @@ public:
         const double target_sec = double(s_.latency_ms) * 1e-3;
         const double q_sec = output_started_ ? queued_seconds() : std::max(queued_seconds(), target_sec);
         const double fir_sec = converter_ ? converter_->fir_delay_seconds() : 0.;
-        const double mod_sec = (converter_ && s_.mode != L"pcm")
-            ? (converter_->parallel_modulation() ? 0.080 : 0.008)
-            : 0.005;
+        double mod_sec = 0.005;
+        if (converter_ && s_.mode != L"pcm") {
+            if (converter_->segment_parallel_modulation())
+                mod_sec = converter_->modulation_buffered_seconds();
+            else
+                mod_sec = converter_->parallel_modulation() ? 0.080 : 0.008;
+        }
         const double hw_sec = output_
             ? (pcm_queue_ ? (2.0 * double(output_->chunk()) / double(out_rate_))
                           : (2.0 * 8.0 * double(output_->chunk()) / double(out_rate_)))
@@ -807,7 +1020,7 @@ private:
     bool suspended_=false;
     Frame last_frame_{};
     std::string backend_;
-    dsd::RealtimeSpectrum spectrum_;
+    dsd::RealtimeSpectrum& spectrum_;
 
     void reset_speed_meter() {
         speed_audio_sec_=0.;
@@ -835,7 +1048,7 @@ private:
                 speed_ema_=speed_ema_>0.?(0.45*inst+0.55*speed_ema_):inst;
                 char buf[32];
                 std::snprintf(buf,sizeof(buf),"%.2f",speed_ema_);
-                std::cout<<"@speed\t"<<buf<<"\n";
+                emit_stdout(std::string("@speed\t")+buf+"\n");
             }
             speed_audio_sec_=0.;
             speed_pre_sec_=0.;
@@ -858,8 +1071,9 @@ private:
 
     void enter_reconnect(const std::string& reason) {
         release_output();
+        spectrum_.reset();
         if (!reconnecting_) {
-            std::cout<<"DAC unavailable ("<<reason<<"); waiting for automatic reconnection...\n";
+            emit_stdout("DAC unavailable ("+reason+"); waiting for automatic reconnection...\n");
             reconnecting_=true;
             state("reconnecting");
         }
@@ -868,9 +1082,10 @@ private:
 
     void enter_suspend() {
         release_output();
+        spectrum_.reset();
         suspended_=true;
         reconnecting_=false;
-        std::cout<<"System suspending; released hardware DAC output.\n";
+        emit_stdout("System suspending; released hardware DAC output.\n");
         state("reconnecting");
     }
 
@@ -1044,6 +1259,7 @@ private:
         predsp_.configure(predsp_cfg_,pcm_,false,s_.volume_db);
         std::cout<<"@predsp\t"<<predsp_.summary()<<"\n";
         if (live_muted_) next->set_volume(s_.volume_db,true);
+        else if (output_started_) next->begin_fade_in(0.018);
         converter_=std::move(next);
         backend_=fir_backend(*converter_);
         reset_speed_meter();
@@ -1097,7 +1313,16 @@ public:
             changed_.notify_one();
             return;
         }
-        if (queued_seconds_+duration>8) throw std::runtime_error("PCM backlog exceeded 8 seconds");
+        if (queued_seconds_+duration>8.) {
+            // Gracefully drop stale queued PCM blocks instead of crashing the engine on transient stalls.
+            size_t dropped=0;
+            while (!blocks_.empty() && queued_seconds_+duration>2.) {
+                queued_seconds_=std::max(0.,queued_seconds_-double(blocks_.front().frames.size())/blocks_.front().rate);
+                blocks_.pop_front();
+                ++dropped;
+            }
+            std::cout<<"Warning: PCM backlog exceeded 8 s; dropped "<<dropped<<" stale block(s) to recover.\n";
+        }
         blocks_.push_back({rate,{frames.begin(),frames.end()}});
         queued_seconds_+=duration;
         changed_.notify_one();
@@ -1128,6 +1353,11 @@ public:
         if (thread_.joinable()) thread_.join();
     }
     int visual_latency_ms() const { return latency_ms_.load(std::memory_order_relaxed); }
+    void emit_spectrum() {
+        spectrum_.maybe_emit_with(emit_stdout,
+                                  spec_delay_ms_.load(std::memory_order_relaxed),
+                                  output_started_.load(std::memory_order_relaxed));
+    }
     void rethrow_error() {
         std::exception_ptr error;
         { std::lock_guard guard(mutex_); error=error_; }
@@ -1138,9 +1368,10 @@ private:
     struct Block { unsigned rate=0; std::vector<Frame> frames; };
     bool asio_;
     LiveControlState& live_;
-    std::atomic<bool> stop_{false},clock_ready_{false},hold_input_{false},idle_drained_{true};
+    std::atomic<bool> stop_{false},clock_ready_{false},hold_input_{false},idle_drained_{true},output_started_{false};
     std::atomic<double> fill_{0.},trim_{0.};
-    std::atomic<int> latency_ms_{0};
+    std::atomic<int> latency_ms_{0},spec_delay_ms_{0};
+    dsd::RealtimeSpectrum spectrum_;
     std::mutex mutex_;
     std::condition_variable changed_;
     std::deque<Block> blocks_;
@@ -1155,7 +1386,7 @@ private:
             // Hardware ASIO objects and GPU contexts stay on this thread.
             const RealtimeDspThread thread_qos(settings.prefer_pcores);
             ComSession session;
-            Playback playback(settings,stop_,live_);
+            Playback playback(settings,stop_,live_,spectrum_);
             const auto idle_drain_ms=std::chrono::milliseconds(std::clamp<int>(settings.latency_ms/3,120,260));
             auto last=Clock::now();
             bool waiting=true;
@@ -1192,9 +1423,12 @@ private:
                     }
                     q_in_sec=queued_seconds_;
                 }
-                const int est_ms=static_cast<int>(std::lround(1000.0*(playback.pipeline_latency_seconds()+q_in_sec)));
-                latency_ms_.store(std::clamp(est_ms,0,7000),std::memory_order_relaxed);
-                playback.emit_spectrum(std::clamp(est_ms,0,7000));
+                const double pipe_sec=playback.pipeline_latency_seconds();
+                const int pipe_ms=std::clamp(static_cast<int>(std::lround(1000.0*pipe_sec)),0,7000);
+                const int est_ms=std::clamp(static_cast<int>(std::lround(1000.0*(pipe_sec+q_in_sec))),0,7000);
+                spec_delay_ms_.store(pipe_ms,std::memory_order_relaxed);
+                output_started_.store(playback.clock_running(),std::memory_order_relaxed);
+                latency_ms_.store(est_ms,std::memory_order_relaxed);
                 if (!playback.running()) break;
                 if (do_flush) {
                     if (playback.has_converter()) playback.soft_finish(0.);
@@ -1207,6 +1441,9 @@ private:
                 if (next.rate) {
                     idle_drained_.store(false,std::memory_order_relaxed);
                     playback.feed(next.rate,next.frames,asio_?0.:trim_.load());
+                    const int post_ms=std::clamp(static_cast<int>(std::lround(1000.0*playback.pipeline_latency_seconds())),0,7000);
+                    spec_delay_ms_.store(post_ms,std::memory_order_relaxed);
+                    output_started_.store(playback.clock_running(),std::memory_order_relaxed);
                     if (!playback.is_reconnecting() && !playback.is_suspended()) {
                         last=Clock::now();
                         waiting=false;
@@ -1294,7 +1531,7 @@ int stream(const Settings& s) {
         const double pos=std::clamp(raw_pos-lat,0.,dur>0.?dur:raw_pos);
         char pbuf[96];
         std::snprintf(pbuf,sizeof(pbuf),"%.2f,%.2f,%d",pos,dur,(player_playing || player_eof_pending)?1:0);
-        std::cout<<"@pos\t"<<pbuf<<"\n";
+        emit_stdout(std::string("@pos\t")+pbuf+"\n");
     };
     const auto handle_live_command=[&](const std::string& line) {
         const auto sp=line.find(' ');
@@ -1336,13 +1573,28 @@ int stream(const Settings& s) {
                 worker.wake();
             } else if (cmd=="mod" && !arg.empty()) {
                 const auto& preset=modulator_preset(arg);
-                const auto limit=preset.playback_limit[trellis_avx512_available()];
+                std::lock_guard guard(live.lock);
+                const auto limit=live.seg_threads>=2?512u:preset.playback_limit[trellis_avx512_available()];
                 if (preset.settings.high_rate && s.ratio<512) return;
                 if (preset.settings.beam && s.ratio>limit) return;
-                std::lock_guard guard(live.lock);
                 live.noise=preset.settings;
                 live.mod_name=arg;
                 live.mod_dirty=true;
+                ++live.dsp_gen;
+                worker.wake();
+            } else if (cmd=="seg" && !arg.empty()) {
+                unsigned thr=0;
+                bool ec=false;
+                if (arg=="0" || arg=="seq") { thr=0; ec=false; }
+                else if (arg=="4e") { thr=4; ec=true; }
+                else if (arg=="4p") { thr=4; ec=false; }
+                else if (arg=="6p") { thr=6; ec=false; }
+                else if (arg=="8p") { thr=8; ec=false; }
+                else return;
+                std::lock_guard guard(live.lock);
+                live.seg_threads=thr;
+                live.seg_ecores=ec;
+                live.seg_dirty=true;
                 ++live.dsp_gen;
                 worker.wake();
             } else if (cmd=="shaper" && !arg.empty()) {
@@ -1383,12 +1635,12 @@ int stream(const Settings& s) {
                     char tbuf[192];
                     std::snprintf(tbuf,sizeof(tbuf),"%u,%u,%u,%.2f,%s",
                         ti.sample_rate,ti.channels,ti.bits_per_sample,ti.duration_sec,ti.codec.c_str());
-                    std::cout<<"@track\t"<<tbuf<<"\n";
+                    emit_stdout(std::string("@track\t")+tbuf+"\n");
                     player_playing=true;
                     emit_player_pos(true);
                 } catch (const std::exception& ex) {
                     player_reader.close();
-                    std::cout<<"@playerr\t"<<ex.what()<<"\n";
+                    emit_stdout(std::string("@playerr\t")+ex.what()+"\n");
                     emit_player_pos(true);
                 }
             } else if (player_mode && cmd=="pause") {
@@ -1451,7 +1703,7 @@ int stream(const Settings& s) {
                 if (worker.is_idle_drained()) {
                     player_eof_pending=false;
                     emit_player_pos(true);
-                    std::cout<<"@eof\t\n";
+                    emit_stdout("@eof\t\n");
                 }
             }
             emit_player_pos(false);
@@ -1481,6 +1733,7 @@ int stream(const Settings& s) {
             }
             worker.update_trim(shared,last_rate);
         }
+        worker.emit_spectrum();
         poller.sleep_100ns(10000); // 1.0 ms high-resolution waitable timer
     }
     worker.close();
@@ -1502,6 +1755,7 @@ int wmain(int argc,wchar_t** argv) {
             return 0;
         }
         if (s.bench) { benchmark(s); return 0; }
+        if (s.test_trellis_segments) { run_trellis_segment_quality_test(s); return 0; }
         if (s.audit) { run_dsp_audit(); return 0; }
         ComSession session;
         if (s.list || s.list_tsv) {
@@ -1512,7 +1766,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         if (s.diagnose) {
             std::cout<<"=== Engine Environment ===\n"
-                     <<"Version : 1.2.0\n"
+                     <<"Version : 1.2.5\n"
                      <<"AVX-512 : "<<(trellis_avx512_available()?"available":"not available")<<"\n";
             print_gpus(false);
             std::cout<<"\n=== Audio Devices ===\n";

@@ -15,8 +15,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Aurallis Core")]
 [assembly: AssemblyDescription("Aurallis Core real-time audio upsampling and modulation engine")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.5.0")]
+[assembly: AssemblyFileVersion("1.2.5.0")]
 
 namespace AurallisCore.Desktop
 {
@@ -25,6 +25,13 @@ namespace AurallisCore.Desktop
         [STAThread]
         private static void Main(string[] args)
         {
+            try
+            {
+                using (var curProc = Process.GetCurrentProcess())
+                    curProc.PriorityClass = ProcessPriorityClass.AboveNormal;
+                Thread.CurrentThread.Priority = ThreadPriority.Highest;
+            }
+            catch (Exception) { }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             L10n.SetLanguage("auto");
@@ -329,7 +336,7 @@ namespace AurallisCore.Desktop
                 using (var gp = new Pen(goldLine, Math.Max(1.5f, 1.5f * sc)))
                     g.DrawLine(gp, accentX + 2f, header.Height - 1.5f, accentX + accentW, header.Height - 1.5f);
 
-                // Brand wordmark: A U R A L L I S | C O R E [1.2.0] (fully DPI-aware)
+                // Brand wordmark: A U R A L L I S | C O R E [1.2.5] (fully DPI-aware)
                 using (var brandGold = AurallisTheme.DisplayFont(15.0f, FontStyle.Bold))
                 using (var brandWhite = AurallisTheme.DisplayFont(15.0f, FontStyle.Regular))
                 using (var verFont = AurallisTheme.MonoFont(8.0f))
@@ -615,6 +622,7 @@ namespace AurallisCore.Desktop
                         populating = true;
                         try { UpdateDependent(); }
                         finally { populating = false; }
+                        if (playerView != null) playerView.RefreshTrackLimit();
                     }
                     Changed();
                 },
@@ -625,6 +633,7 @@ namespace AurallisCore.Desktop
             playerView = new PlayerPanel(
                 () => preferences.VolumeDb,
                 () => muted,
+                () => preferences.PlayerUnlimitedTracks,
                 db => {
                     preferences.VolumeDb = db;
                     populating = true;
@@ -1086,8 +1095,11 @@ namespace AurallisCore.Desktop
             else
             {
                 modulatorLabel.Text = L10n.T("DSDモジュレーター", "DSD Modulator");
+                bool segParallel = preferences.TrellisSegmentThreads >= 2;
                 var choices = devices.Modulators.Where(x => x.MinimumRate <= preferences.Rate &&
-                                                            preferences.Rate <= x.MaximumRate).ToList();
+                    (preferences.Rate <= x.MaximumRate ||
+                     (segParallel && x.MaximumRate == 0 && x.MinimumRate == 512 && preferences.Rate == 512 &&
+                      x.Value.StartsWith("aurallis7-", StringComparison.OrdinalIgnoreCase)))).ToList();
                 if (choices.Count == 0) choices.Add(Item("sdm7-classic", "SDM7 Classic (Low Load)"));
                 Choices(modulator, choices, preferences.SelectedModulator, devices.Modulators.Count == 0);
                 if (devices.Modulators.Count != 0) preferences.SelectedModulator = Selected(modulator);

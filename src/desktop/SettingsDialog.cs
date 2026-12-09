@@ -12,7 +12,7 @@ namespace AurallisCore.Desktop
 {
     internal sealed class SettingsPanel : Panel
     {
-        internal const string VersionString = "1.2.0";
+        internal const string VersionString = "1.2.5";
         private const string GitHubUrl = "https://github.com/hamu-Aurallis/AurallisCore";
         private const string BoothUrl = "https://hamu-aurallis.booth.pm/";
 
@@ -235,6 +235,7 @@ namespace AurallisCore.Desktop
         private readonly DarkCheckBox pcmInteger = new DarkCheckBox("PcmIntegerMultiple", "");
         private readonly DarkStepper buffer = new DarkStepper("Buffer", 150, 2500, 50, " ms");
         private readonly DarkComboBox gpuDevice = new DarkComboBox("GpuDevice");
+        private readonly DarkComboBox trellisSegments = new DarkComboBox("TrellisSegments");
         private readonly DarkComboBox language = new DarkComboBox("Language");
         private readonly DarkCheckBox gpuToggle = new DarkCheckBox("Cuda", "");
         private readonly DarkCheckBox headroom = new DarkCheckBox("SafeHeadroom", "");
@@ -242,6 +243,7 @@ namespace AurallisCore.Desktop
         private readonly DarkCheckBox autoReconnect = new DarkCheckBox("AutoReconnect", "");
         private readonly DarkCheckBox minimizeToTray = new DarkCheckBox("MinimizeToTray", "");
         private readonly DarkCheckBox launchAtStartup = new DarkCheckBox("LaunchAtStartup", "");
+        private readonly DarkCheckBox playerUnlimitedTracks = new DarkCheckBox("PlayerUnlimitedTracks", "");
 
         private readonly Label inputLabel = FieldLabel("");
         private readonly Label outputLabel = FieldLabel("");
@@ -252,6 +254,7 @@ namespace AurallisCore.Desktop
         private readonly Label pcmBitsLabel = FieldLabel("");
         private readonly Label bufferLabel = FieldLabel("");
         private readonly Label gpuDeviceLabel = FieldLabel("");
+        private readonly Label trellisSegmentsLabel = FieldLabel("");
         private readonly Label languageLabel = FieldLabel("");
         private readonly Label lockBanner = new Label();
 
@@ -475,10 +478,10 @@ namespace AurallisCore.Desktop
                 Margin = Padding.Empty
             };
             settingsPage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            settingsPage.RowStyles.Add(new RowStyle(SizeType.Percent, 53f));
-            settingsPage.RowStyles.Add(new RowStyle(SizeType.Percent, 47f));
+            settingsPage.RowStyles.Add(new RowStyle(SizeType.Percent, 46f));
+            settingsPage.RowStyles.Add(new RowStyle(SizeType.Percent, 54f));
 
-            foreach (var box in new[] { input, sourceMode, source, output, endpoint, family, pcmBits, gpuDevice, language })
+            foreach (var box in new[] { input, sourceMode, source, output, endpoint, family, pcmBits, gpuDevice, trellisSegments, language })
             {
                 box.Font = AurallisTheme.UiFont(9.0f);
                 box.ItemHeight = 22;
@@ -512,13 +515,17 @@ namespace AurallisCore.Desktop
             engCard.Padding = new Padding(16, 38, 16, 8);
             engCard.Margin = Padding.Empty;
             var engGrid = MakeGrid(2);
-            engGrid.RowCount = 4;
-            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 31f));
-            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 17f));
-            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 17f));
-            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 35f));
+            engGrid.RowCount = 6;
+            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 23f));
+            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 23f));
+            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 13.5f));
+            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 13.5f));
+            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 13.5f));
+            engGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 13.5f));
             AddField(engGrid, 0, 0, buffer, bufferLabel);
             AddField(engGrid, 1, 0, gpuDevice, gpuDeviceLabel);
+            AddField(engGrid, 0, 1, trellisSegments, trellisSegmentsLabel);
+            AddField(engGrid, 1, 1, language, languageLabel);
 
             gpuToggle.Dock = DockStyle.Fill;
             gpuToggle.Margin = new Padding(0, 1, 12, 0);
@@ -530,29 +537,22 @@ namespace AurallisCore.Desktop
             autoReconnect.Dock = DockStyle.Fill;
             autoReconnect.Margin = new Padding(12, 1, 0, 0);
 
-            var trayStack = new TableLayoutPanel {
-                ColumnCount = 1,
-                RowCount = 2,
-                Dock = DockStyle.Fill,
-                BackColor = Color.Transparent,
-                Margin = new Padding(0, 2, 12, 0)
-            };
-            trayStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            trayStack.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
-            trayStack.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
             minimizeToTray.Dock = DockStyle.Fill;
-            minimizeToTray.Margin = Padding.Empty;
+            minimizeToTray.Margin = new Padding(0, 1, 12, 0);
             launchAtStartup.Dock = DockStyle.Fill;
-            launchAtStartup.Margin = Padding.Empty;
-            trayStack.Controls.Add(minimizeToTray, 0, 0);
-            trayStack.Controls.Add(launchAtStartup, 0, 1);
+            launchAtStartup.Margin = new Padding(12, 1, 0, 0);
 
-            engGrid.Controls.Add(gpuToggle, 0, 1);
-            engGrid.Controls.Add(headroom, 1, 1);
-            engGrid.Controls.Add(autoStart, 0, 2);
-            engGrid.Controls.Add(autoReconnect, 1, 2);
-            engGrid.Controls.Add(trayStack, 0, 3);
-            AddField(engGrid, 1, 3, language, languageLabel);
+            playerUnlimitedTracks.Dock = DockStyle.Fill;
+            playerUnlimitedTracks.Margin = new Padding(0, 1, 0, 0);
+
+            engGrid.Controls.Add(gpuToggle, 0, 2);
+            engGrid.Controls.Add(headroom, 1, 2);
+            engGrid.Controls.Add(autoStart, 0, 3);
+            engGrid.Controls.Add(autoReconnect, 1, 3);
+            engGrid.Controls.Add(minimizeToTray, 0, 4);
+            engGrid.Controls.Add(launchAtStartup, 1, 4);
+            engGrid.Controls.Add(playerUnlimitedTracks, 0, 5);
+            engGrid.SetColumnSpan(playerUnlimitedTracks, 2);
 
             engCard.Body.Controls.Add(engGrid);
             settingsPage.Controls.Add(engCard, 0, 1);
@@ -721,12 +721,14 @@ namespace AurallisCore.Desktop
 
             bufferLabel.Text = L10n.T("初期バッファ（ms）", "Initial Buffer (ms)");
             gpuDeviceLabel.Text = L10n.T("GPU演算デバイス（CUDA / OpenCL FP64）", "GPU Compute Device (CUDA / OpenCL FP64)");
+            trellisSegmentsLabel.Text = L10n.T("Aurallis7 マルチコア高速化 (OFFで変換速度が足りない方及びDSD512向け)", "Aurallis7 Multi-Core Boost (For Low Speed or DSD512)");
             gpuToggle.Text = L10n.T("FIRにGPUを使う (CUDA / OpenCL)", "Use GPU for FIR (CUDA / OpenCL)");
             headroom.Text = L10n.T("ピーク保護（先読み）", "Look-Ahead Peak Protection");
             autoStart.Text = L10n.T("起動時に開始", "Auto-Start on Launch");
             autoReconnect.Text = L10n.T("DAC切断・スリープ時に自動再接続", "Auto-Reconnect DAC / Sleep");
             minimizeToTray.Text = L10n.T("最小化・閉じるでタスクトレイに格納", "Minimize / Close to System Tray");
             launchAtStartup.Text = L10n.T("Windows 起動時に自動起動", "Launch on Windows Startup");
+            playerUnlimitedTracks.Text = L10n.T("プレーヤーのフォルダ別曲数上限（3000曲）を撤廃", "Remove Player Per-Folder Track Limit (3,000 Tracks)");
             languageLabel.Text = L10n.T("表示言語 / Language", "Language / 表示言語");
 
             aboutBanner.Subtitle = L10n.T(
@@ -929,6 +931,14 @@ namespace AurallisCore.Desktop
                 preferences.GpuDevice = Selected(gpuDevice);
                 if (String.IsNullOrWhiteSpace(preferences.GpuDevice)) preferences.GpuDevice = "auto";
 
+                string segCode = preferences.TrellisSegmentThreads.ToString();
+                PopulateChoices(trellisSegments, new[] {
+                    Item("0", L10n.T("OFF（既定・逐次処理・最も原音忠実）", "OFF (Default · Sequential · Most Bit-Faithful)")),
+                    Item("4", L10n.T("4 スレッド", "4 Threads")),
+                    Item("6", L10n.T("6 スレッド", "6 Threads")),
+                    Item("8", L10n.T("8 スレッド", "8 Threads"))
+                }, segCode);
+
                 string langCode = String.IsNullOrWhiteSpace(preferences.Language) ? "auto" : preferences.Language;
                 PopulateChoices(language, new[] {
                     Item("auto", L10n.T("自動（OS設定に従う）", "Auto (System Language)")),
@@ -942,6 +952,7 @@ namespace AurallisCore.Desktop
                 autoReconnect.Checked = preferences.AutoReconnect;
                 minimizeToTray.Checked = preferences.MinimizeToTray;
                 launchAtStartup.Checked = preferences.LaunchAtStartup;
+                playerUnlimitedTracks.Checked = preferences.PlayerUnlimitedTracks;
                 checkStartupToggle.Checked = preferences.CheckUpdatesOnStartup;
             }
             finally { populating = false; }
@@ -965,11 +976,13 @@ namespace AurallisCore.Desktop
             buffer.Enabled = edit;
             gpuToggle.Enabled = edit && preferences.Input == "asio";
             gpuDevice.Enabled = edit && preferences.Input == "asio" && preferences.Cuda;
+            trellisSegments.Enabled = edit;
             headroom.Enabled = edit;
             autoStart.Enabled = edit;
             autoReconnect.Enabled = edit;
             minimizeToTray.Enabled = true;
             launchAtStartup.Enabled = true;
+            playerUnlimitedTracks.Enabled = true;
             checkStartupToggle.Enabled = true;
             language.Enabled = edit;
             rescanBtn.Enabled = edit && !scanning;
@@ -1000,6 +1013,8 @@ namespace AurallisCore.Desktop
                 preferences.Cuda = gpuToggle.Checked;
                 var chosenGpu = Selected(gpuDevice);
                 if (!String.IsNullOrEmpty(chosenGpu)) preferences.GpuDevice = chosenGpu;
+                int segThr;
+                if (Int32.TryParse(Selected(trellisSegments), out segThr)) preferences.TrellisSegmentThreads = segThr;
                 preferences.SafeHeadroom = headroom.Checked;
                 preferences.AutoStart = autoStart.Checked;
                 preferences.AutoReconnect = autoReconnect.Checked;
@@ -1009,6 +1024,7 @@ namespace AurallisCore.Desktop
 
             preferences.MinimizeToTray = minimizeToTray.Checked;
             preferences.LaunchAtStartup = launchAtStartup.Checked;
+            preferences.PlayerUnlimitedTracks = playerUnlimitedTracks.Checked;
             preferences.CheckUpdatesOnStartup = checkStartupToggle.Checked;
 
             if (startupRelated)
@@ -1154,11 +1170,13 @@ namespace AurallisCore.Desktop
             buffer.ValueChanged += (s, e) => OnFieldChanged(false, false, false);
             gpuToggle.CheckedChanged += (s, e) => OnFieldChanged(false, false, false);
             gpuDevice.SelectedIndexChanged += (s, e) => OnFieldChanged(false, false, false);
+            trellisSegments.SelectedIndexChanged += (s, e) => OnFieldChanged(false, false, false);
             headroom.CheckedChanged += (s, e) => OnFieldChanged(false, false, false);
             autoStart.CheckedChanged += (s, e) => OnFieldChanged(false, false, false);
             autoReconnect.CheckedChanged += (s, e) => OnFieldChanged(false, false, false);
             minimizeToTray.CheckedChanged += (s, e) => OnFieldChanged(false, false, true);
             launchAtStartup.CheckedChanged += (s, e) => OnFieldChanged(false, false, true);
+            playerUnlimitedTracks.CheckedChanged += (s, e) => OnFieldChanged(false, false, false);
             checkStartupToggle.CheckedChanged += (s, e) => OnFieldChanged(false, false, false);
             language.SelectedIndexChanged += (s, e) => OnFieldChanged(false, true, false);
 

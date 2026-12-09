@@ -56,6 +56,18 @@ struct DspOptions {
     unsigned pcm_bits=32;
     PcmShaper pcm_shaper=PcmShaper::tpdf;
     const wchar_t* gpu_device=nullptr;
+    unsigned trellis_segment_threads=0; // 0 = sequential (default), >=2 = segment-parallel worker threads
+    unsigned trellis_segment_ms=250;    // segment length S (ms)
+    unsigned trellis_warmup_ms=25;      // warmup length W (ms)
+    bool trellis_force_ecores=false;    // optional E-core affinity for testing
+};
+
+struct StageTimings {
+    double fir_seconds=0.;
+    double pre_dsp_seconds=0.;
+    double mod_wait_seconds=0.;
+    double trellis_l_seconds=0.;
+    double trellis_r_seconds=0.;
 };
 
 class Converter {
@@ -85,7 +97,10 @@ public:
     void take_live_meters(double& peak_dbtp, double& gr_db);
     double fir_busy_seconds() const;
     double mod_busy_seconds() const;
+    StageTimings stage_timings() const;
     bool parallel_modulation() const;
+    bool segment_parallel_modulation() const;
+    double modulation_buffered_seconds() const;
     unsigned pcm_active_shaper_order() const;
 private:
     friend std::vector<double> reference_cascade_impulse(DspOptions);

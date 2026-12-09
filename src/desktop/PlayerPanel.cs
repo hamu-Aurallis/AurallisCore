@@ -1380,6 +1380,7 @@ namespace AurallisCore.Desktop
         // ---- Dependencies & Callbacks ----
         private readonly Func<double> getVolumeDb;
         private readonly Func<bool> getMuted;
+        private readonly Func<bool> getUnlimitedTracks;
         private readonly Action<double> onVolumeChanged;
         private readonly Action onMuteToggled;
         private readonly Action<string> onPlayFile;
@@ -1400,6 +1401,10 @@ namespace AurallisCore.Desktop
         private readonly List<PlayerTrack> playQueue = new List<PlayerTrack>();
         private readonly Random rng = new Random();
         private CancellationTokenSource scanCts;
+        private CancellationTokenSource thumbCts;
+        private string lastScannedFolder = "";
+        private bool lastScanTruncated;
+        private bool lastAppliedUnlimited;
 
         private AlbumGroup selectedDetailAlbum;
         private int playQueueIndex = -1;
@@ -1505,6 +1510,7 @@ namespace AurallisCore.Desktop
         internal PlayerPanel(
             Func<double> getVolumeDb,
             Func<bool> getMuted,
+            Func<bool> getUnlimitedTracks,
             Action<double> onVolumeChanged,
             Action onMuteToggled,
             Action<string> onPlayFile,
@@ -1516,6 +1522,8 @@ namespace AurallisCore.Desktop
         {
             this.getVolumeDb = getVolumeDb;
             this.getMuted = getMuted;
+            this.getUnlimitedTracks = getUnlimitedTracks;
+            this.lastAppliedUnlimited = IsUnlimitedTracks();
             this.onVolumeChanged = onVolumeChanged;
             this.onMuteToggled = onMuteToggled;
             this.onPlayFile = onPlayFile;
@@ -1760,7 +1768,7 @@ namespace AurallisCore.Desktop
                 Margin = Padding.Empty
             };
             rightGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            rightGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 242f)); // Fixed-height top deck -> ALL extra height goes to Album/Track library!
+            rightGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 256f)); // Dynamically sized to ~1/3 height (floor 256 logical px) on Resize/Layout
             rightGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
             // --- Right TOP: Now Playing (Left) + Spectrum & FP64 Rotary Volume Knob (Right) ---
@@ -1778,7 +1786,7 @@ namespace AurallisCore.Desktop
             // Top Left: Aurallis Core Player Card (Jacket + Metadata + Seek + Transport)
             nowPlayingCard = new DarkCard("Aurallis Core Player", "FP64 DIRECT");
             nowPlayingCard.Dock = DockStyle.Fill;
-            nowPlayingCard.Padding = new Padding(12, 34, 12, 8);
+            nowPlayingCard.Padding = new Padding(12, 42, 12, 10);
             nowPlayingCard.Margin = new Padding(0, 0, 10, 0);
 
             var npGrid = new TableLayoutPanel {
@@ -1789,9 +1797,9 @@ namespace AurallisCore.Desktop
                 Margin = Padding.Empty
             };
             npGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            npGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 56f));
-            npGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 24f));
-            npGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 44f));
+            npGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            npGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 26f));
+            npGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 46f));
 
             var npTop = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
             npTitleLabel.ForeColor = AurallisTheme.TextPrimary;
@@ -1825,15 +1833,19 @@ namespace AurallisCore.Desktop
                 {
                     float sc = AurallisTheme.DpiScale(g);
                     int h = npTop.ClientSize.Height;
-                    int artSz = Math.Max(AurallisTheme.S(54f, sc), Math.Min(h - AurallisTheme.S(4f, sc), AurallisTheme.S(102f, sc)));
+                    int maxArtByW = Math.Max(AurallisTheme.S(54f, sc), npTop.ClientSize.Width / 3);
+                    int maxArt = Math.Min(AurallisTheme.S(196f, sc), maxArtByW);
+                    int artSz = Math.Max(AurallisTheme.S(54f, sc), Math.Min(h - AurallisTheme.S(8f, sc), maxArt));
+                    if (artSz > h) artSz = h;
                     int ay = Math.Max(0, (h - artSz) / 2);
                     jacketBox.SetBounds(0, ay, artSz, artSz);
 
-                    int tx = artSz + AurallisTheme.S(12f, sc);
+                    int tx = artSz + AurallisTheme.S(14f, sc);
                     int tw = Math.Max(40, npTop.ClientSize.Width - tx);
-                    int row1 = AurallisTheme.LineHeight(g, npTitleLabel.Font) + AurallisTheme.S(2f, sc);
-                    int row2 = AurallisTheme.LineHeight(g, npArtistAlbumLabel.Font) + AurallisTheme.S(2f, sc);
-                    int row3 = AurallisTheme.LineHeight(g, npFormatLabel.Font) + AurallisTheme.S(2f, sc);
+                    int lineGap = h >= AurallisTheme.S(150f, sc) ? AurallisTheme.S(6f, sc) : AurallisTheme.S(2f, sc);
+                    int row1 = AurallisTheme.LineHeight(g, npTitleLabel.Font) + lineGap;
+                    int row2 = AurallisTheme.LineHeight(g, npArtistAlbumLabel.Font) + lineGap;
+                    int row3 = AurallisTheme.LineHeight(g, npFormatLabel.Font) + lineGap;
                     int row4 = AurallisTheme.LineHeight(g, npStatusLabel.Font) + AurallisTheme.S(2f, sc);
                     int totalH = row1 + row2 + row3 + row4;
                     int ty = Math.Max(0, (h - totalH) / 2);
@@ -1880,12 +1892,20 @@ namespace AurallisCore.Desktop
                 float sc = 1f;
                 using (var g = transHost.CreateGraphics()) sc = AurallisTheme.DpiScale(g);
                 int h = transHost.ClientSize.Height;
-                int bh = Math.Min(h - AurallisTheme.S(4f, sc), AurallisTheme.S(34f, sc));
+                int bh = Math.Min(h - AurallisTheme.S(6f, sc), AurallisTheme.S(40f, sc));
+                if (bh < AurallisTheme.S(24f, sc)) bh = Math.Max(18, h - 2);
                 int by = Math.Max(0, (h - bh) / 2);
-                int gap = AurallisTheme.S(6f, sc);
-                int smallW = AurallisTheme.S(34f, sc);
-                int mainW = AurallisTheme.S(54f, sc);
+                int gap = Math.Max(AurallisTheme.S(6f, sc), Math.Min(AurallisTheme.S(10f, sc), bh / 5));
+                int smallW = Math.Max(AurallisTheme.S(34f, sc), Math.Min(AurallisTheme.S(44f, sc), bh + AurallisTheme.S(4f, sc)));
+                int mainW = Math.Max(AurallisTheme.S(54f, sc), Math.Min(AurallisTheme.S(70f, sc), (int)Math.Round(bh * 1.65f)));
                 int totalW = smallW * 5 + mainW + gap * 5;
+                if (totalW > transHost.ClientSize.Width - AurallisTheme.S(8f, sc))
+                {
+                    gap = AurallisTheme.S(5f, sc);
+                    smallW = AurallisTheme.S(32f, sc);
+                    mainW = AurallisTheme.S(50f, sc);
+                    totalW = smallW * 5 + mainW + gap * 5;
+                }
                 int x = Math.Max(0, (transHost.ClientSize.Width - totalW) / 2);
                 shuffleBtn.SetBounds(x, by, smallW, bh); x += smallW + gap;
                 prevBtn.SetBounds(x, by, smallW, bh); x += smallW + gap;
@@ -1910,8 +1930,8 @@ namespace AurallisCore.Desktop
                 Margin = Padding.Empty
             };
             topRightStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            topRightStack.RowStyles.Add(new RowStyle(SizeType.Percent, 60f));
-            topRightStack.RowStyles.Add(new RowStyle(SizeType.Percent, 40f));
+            topRightStack.RowStyles.Add(new RowStyle(SizeType.Percent, 62f));
+            topRightStack.RowStyles.Add(new RowStyle(SizeType.Percent, 38f));
 
             SpectrumDisplay.Dock = DockStyle.Fill;
             SpectrumDisplay.Margin = new Padding(0, 0, 0, 8);
@@ -1919,7 +1939,7 @@ namespace AurallisCore.Desktop
 
             volCard = new DarkCard("FP64高精度デジタルボリューム", "dB");
             volCard.Dock = DockStyle.Fill;
-            volCard.Padding = new Padding(12, 30, 12, 4);
+            volCard.Padding = new Padding(12, 40, 12, 8);
             volCard.Margin = Padding.Empty;
 
             var volRow = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
@@ -1936,16 +1956,18 @@ namespace AurallisCore.Desktop
                 {
                     float sc = AurallisTheme.DpiScale(g);
                     int h = volRow.ClientSize.Height;
-                    int knobSz = Math.Max(AurallisTheme.S(42f, sc), Math.Min(h - AurallisTheme.S(2f, sc), AurallisTheme.S(54f, sc)));
-                    int mw = Math.Max(AurallisTheme.S(72f, sc),
+                    int desiredKnob = Math.Max(AurallisTheme.S(38f, sc), Math.Min(h - AurallisTheme.S(4f, sc), AurallisTheme.S(86f, sc)));
+                    int knobSz = Math.Min(h, desiredKnob);
+                    int mw = Math.Max(AurallisTheme.S(74f, sc),
                         TextRenderer.MeasureText(g, L10n.T("ミュート", "Unmute"), volMuteBtn.Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + AurallisTheme.S(22f, sc));
-                    int rw = Math.Max(AurallisTheme.S(92f, sc),
+                    int rw = Math.Max(AurallisTheme.S(94f, sc),
                         TextRenderer.MeasureText(g, "-99.0 dB", volReadout.Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding).Width + AurallisTheme.S(10f, sc));
-                    int gap = AurallisTheme.S(12f, sc);
+                    int gap = h >= AurallisTheme.S(80f, sc) ? AurallisTheme.S(18f, sc) : AurallisTheme.S(12f, sc);
                     int totalW = knobSz + gap + rw + gap + mw;
                     int x0 = Math.Max(AurallisTheme.S(6f, sc), (volRow.ClientSize.Width - totalW) / 2);
                     int ky = Math.Max(0, (h - knobSz) / 2);
-                    int mh = Math.Min(h - AurallisTheme.S(6f, sc), AurallisTheme.S(28f, sc));
+                    int mh = Math.Min(h - AurallisTheme.S(6f, sc), AurallisTheme.S(34f, sc));
+                    if (mh < AurallisTheme.S(22f, sc)) mh = Math.Max(18, h - 2);
                     int my = Math.Max(0, (h - mh) / 2);
                     volKnob.SetBounds(x0, ky, knobSz, knobSz);
                     volReadout.SetBounds(x0 + knobSz + gap, 0, rw, h);
@@ -1959,6 +1981,38 @@ namespace AurallisCore.Desktop
 
             topDeck.Controls.Add(topRightStack, 1, 0);
             rightGrid.Controls.Add(topDeck, 0, 0);
+
+            Action layoutRightGrid = () => {
+                int h = rightGrid.ClientSize.Height;
+                int w = rightGrid.ClientSize.Width;
+                if (h <= 40 || w <= 40) return;
+                float sc = 1f;
+                using (var g = rightGrid.CreateGraphics()) sc = AurallisTheme.DpiScale(g);
+                int minTopH = AurallisTheme.S(256f, sc);
+                // Allocate ~1/3 (34%) of vertical height to the top hardware deck (Now Playing + Spectrum + Volume)
+                // so 4K 150% / maximized screens have generous vertical room, while keeping a comfortable floor on compact windows.
+                int targetH = Math.Max(minTopH, (int)Math.Round(h * 0.34f));
+                int maxTopH = Math.Max(minTopH, (int)Math.Round(h * 0.44f));
+                if (targetH > maxTopH) targetH = maxTopH;
+                if (Math.Abs(rightGrid.RowStyles[0].Height - targetH) >= 2f)
+                {
+                    rightGrid.RowStyles[0].SizeType = SizeType.Absolute;
+                    rightGrid.RowStyles[0].Height = targetH;
+                }
+
+                var npPad = new Padding(AurallisTheme.S(12f, sc), AurallisTheme.S(42f, sc), AurallisTheme.S(12f, sc), AurallisTheme.S(10f, sc));
+                if (nowPlayingCard.Padding != npPad) nowPlayingCard.Padding = npPad;
+
+                var volPad = new Padding(AurallisTheme.S(12f, sc), AurallisTheme.S(40f, sc), AurallisTheme.S(12f, sc), AurallisTheme.S(8f, sc));
+                if (volCard.Padding != volPad) volCard.Padding = volPad;
+
+                int seekH = AurallisTheme.S(26f, sc);
+                int transH = targetH >= AurallisTheme.S(330f, sc) ? AurallisTheme.S(54f, sc) : AurallisTheme.S(46f, sc);
+                if (Math.Abs(npGrid.RowStyles[1].Height - seekH) >= 2f) npGrid.RowStyles[1].Height = seekH;
+                if (Math.Abs(npGrid.RowStyles[2].Height - transH) >= 2f) npGrid.RowStyles[2].Height = transH;
+            };
+            rightGrid.Resize += (s, e) => layoutRightGrid();
+            rightGrid.Layout += (s, e) => layoutRightGrid();
 
             // --- Right BOTTOM: Spacious Library Browser Card ---
             var browseCard = CreateRoundedHost(new Padding(10, 8, 10, 8));
@@ -2287,7 +2341,12 @@ namespace AurallisCore.Desktop
                 SetSourceInfoText(playlistEditorTracks.Count.ToString(CultureInfo.InvariantCulture) + L10n.T(" 曲", " tracks"));
             }
             else if (!String.IsNullOrEmpty(lastSourceName))
-                SetSourceInfoText(lastSourceName + " · " + sourceTracks.Count.ToString(CultureInfo.InvariantCulture) + L10n.T(" 曲", " tracks"));
+            {
+                string ct = sourceTracks.Count.ToString(CultureInfo.InvariantCulture) + L10n.T(" 曲", " tracks");
+                if (lastScanTruncated)
+                    ct += L10n.T("（上限・詳細設定で撤廃可）", " (limit; removable in Settings)");
+                SetSourceInfoText(lastSourceName + " · " + ct);
+            }
             SyncVolumeFromHost();
             UpdateNowPlayingLabels();
             if (layoutViewHeaderAction != null) layoutViewHeaderAction();
@@ -2786,46 +2845,85 @@ namespace AurallisCore.Desktop
             PopulateFolderTree();
         }
 
+        private bool IsUnlimitedTracks()
+        {
+            return getUnlimitedTracks != null && getUnlimitedTracks();
+        }
+
+        internal void RefreshTrackLimit()
+        {
+            bool cur = IsUnlimitedTracks();
+            if (cur == lastAppliedUnlimited) return;
+            lastAppliedUnlimited = cur;
+            if (library.LeftTab == 0 && !String.IsNullOrEmpty(lastScannedFolder) && Directory.Exists(lastScannedFolder))
+                ScanFolderAsync(lastScannedFolder);
+        }
+
         private async void ScanFolderAsync(string folderPath)
         {
             if (scanCts != null) { scanCts.Cancel(); scanCts.Dispose(); }
             scanCts = new CancellationTokenSource();
             var ct = scanCts.Token;
+            lastScannedFolder = folderPath ?? "";
+            bool unlimited = IsUnlimitedTracks();
+            lastAppliedUnlimited = unlimited;
+            int maxFiles = unlimited ? 0 : 3000;
+            int maxDepth = unlimited ? 8 : 4;
             string folderName = Path.GetFileName(folderPath.TrimEnd('\\', '/'));
             if (String.IsNullOrEmpty(folderName)) folderName = folderPath;
             sourceInfoLabel.Text = folderName + " — " + L10n.T("読込中…", "Scanning…");
 
             try
             {
+                bool truncated = false;
                 var scanned = await Task.Run(() => {
                     var files = new List<string>();
-                    CollectAudioFiles(folderPath, files, 0, 4, ct);
-                    var tracks = new List<PlayerTrack>(files.Count);
-                    foreach (string f in files)
+                    CollectAudioFiles(folderPath, files, 0, maxDepth, maxFiles, ct, ref truncated);
+                    int total = files.Count;
+                    var tracks = new List<PlayerTrack>(total);
+                    for (int i = 0; i < total; i++)
                     {
                         if (ct.IsCancellationRequested) break;
-                        tracks.Add(AudioTagReader.ReadTrack(f));
+                        tracks.Add(AudioTagReader.ReadTrack(files[i]));
+                        if (total > 600 && (i + 1) % 300 == 0 && !IsDisposed && IsHandleCreated)
+                        {
+                            int doneCount = i + 1;
+                            try
+                            {
+                                BeginInvoke((Action)(() => {
+                                    if (!IsDisposed && !ct.IsCancellationRequested)
+                                        sourceInfoLabel.Text = folderName + " — " + L10n.T("読込中… ", "Scanning… ") +
+                                            doneCount.ToString(CultureInfo.InvariantCulture) + " / " +
+                                            total.ToString(CultureInfo.InvariantCulture) + L10n.T(" 曲", " tracks");
+                                }));
+                            }
+                            catch (Exception) { }
+                        }
                     }
                     return tracks;
                 });
                 if (ct.IsCancellationRequested || IsDisposed) return;
 
-                SetSourceTracks(scanned, folderName);
+                lastScanTruncated = truncated;
+                SetSourceTracks(scanned, folderName, truncated);
             }
             catch (OperationCanceledException) { }
             catch (Exception) { }
         }
 
-        private static void CollectAudioFiles(string dir, List<string> dest, int depth, int maxDepth, CancellationToken ct)
+        private static void CollectAudioFiles(string dir, List<string> dest, int depth, int maxDepth, int maxFiles, CancellationToken ct, ref bool truncated)
         {
-            if (ct.IsCancellationRequested || depth > maxDepth || dest.Count >= 3000) return;
+            if (ct.IsCancellationRequested || depth > maxDepth) return;
+            if (maxFiles > 0 && dest.Count >= maxFiles) { truncated = true; return; }
             try
             {
                 var files = Directory.GetFiles(dir).OrderBy(x => x, StringComparer.CurrentCultureIgnoreCase);
                 foreach (string f in files)
                 {
-                    if (ct.IsCancellationRequested || dest.Count >= 3000) return;
-                    if (AudioTagReader.IsSupportedAudio(f)) dest.Add(f);
+                    if (ct.IsCancellationRequested) return;
+                    if (!AudioTagReader.IsSupportedAudio(f)) continue;
+                    if (maxFiles > 0 && dest.Count >= maxFiles) { truncated = true; return; }
+                    dest.Add(f);
                 }
                 if (depth < maxDepth)
                 {
@@ -2833,7 +2931,8 @@ namespace AurallisCore.Desktop
                     foreach (string sub in subs)
                     {
                         if (ct.IsCancellationRequested) return;
-                        CollectAudioFiles(sub, dest, depth + 1, maxDepth, ct);
+                        CollectAudioFiles(sub, dest, depth + 1, maxDepth, maxFiles, ct, ref truncated);
+                        if (maxFiles > 0 && dest.Count >= maxFiles) { truncated = true; return; }
                     }
                 }
             }
@@ -2844,9 +2943,13 @@ namespace AurallisCore.Desktop
         {
             var files = new List<string>();
             var ct = CancellationToken.None;
+            bool unlimited = IsUnlimitedTracks();
+            int maxFiles = unlimited ? 0 : 3000;
+            int maxDepth = unlimited ? 8 : 4;
+            bool truncated = false;
             foreach (string p in paths)
             {
-                if (Directory.Exists(p)) CollectAudioFiles(p, files, 0, 4, ct);
+                if (Directory.Exists(p)) CollectAudioFiles(p, files, 0, maxDepth, maxFiles, ct, ref truncated);
                 else if (File.Exists(p) && AudioTagReader.IsSupportedAudio(p)) files.Add(p);
             }
             if (files.Count == 0) return;
@@ -2856,7 +2959,8 @@ namespace AurallisCore.Desktop
                 return;
             }
             var tracks = files.Select(f => AudioTagReader.ReadTrack(f)).ToList();
-            SetSourceTracks(tracks, L10n.T("ドロップされたファイル", "Dropped Files"));
+            lastScanTruncated = truncated;
+            SetSourceTracks(tracks, L10n.T("ドロップされたファイル", "Dropped Files"), truncated);
             if (!externalDriverLocked) PlayFromList(tracks, 0);
         }
 
@@ -3306,9 +3410,10 @@ namespace AurallisCore.Desktop
         }
 
         // ---- Library Grouping (Albums / Tracks / Artists) ----
-        private void SetSourceTracks(List<PlayerTrack> tracks, string sourceName)
+        private void SetSourceTracks(List<PlayerTrack> tracks, string sourceName, bool truncated = false)
         {
             selectedDetailAlbum = null;
+            if (thumbCts != null) { thumbCts.Cancel(); thumbCts.Dispose(); thumbCts = null; }
             foreach (var ag in albumGroups)
             {
                 if (ag.Thumb != null) { ag.Thumb.Dispose(); ag.Thumb = null; }
@@ -3316,7 +3421,10 @@ namespace AurallisCore.Desktop
             sourceTracks.Clear();
             sourceTracks.AddRange(tracks);
             lastSourceName = sourceName ?? "";
-            SetSourceInfoText(lastSourceName + " · " + tracks.Count.ToString(CultureInfo.InvariantCulture) + L10n.T(" 曲", " tracks"));
+            string countText = tracks.Count.ToString(CultureInfo.InvariantCulture) + L10n.T(" 曲", " tracks");
+            if (truncated)
+                countText += L10n.T("（上限・詳細設定で撤廃可）", " (limit; removable in Settings)");
+            SetSourceInfoText(lastSourceName + " · " + countText);
 
             albumGroups.Clear();
             var byAlbum = new Dictionary<string, AlbumGroup>(StringComparer.CurrentCultureIgnoreCase);
@@ -3362,21 +3470,57 @@ namespace AurallisCore.Desktop
 
         private async void LoadAlbumThumbnailsAsync(List<AlbumGroup> groups)
         {
+            if (thumbCts != null) { thumbCts.Cancel(); thumbCts.Dispose(); }
+            thumbCts = new CancellationTokenSource();
+            var ct = thumbCts.Token;
+            int dirty = 0;
             try
             {
                 foreach (var g in groups)
                 {
-                    if (IsDisposed || g.Tracks.Count == 0) return;
-                    string firstPath = g.Tracks[0].FilePath;
-                    var bmp = await Task.Run(() => AudioTagReader.LoadCoverArt(firstPath, 220));
-                    if (IsDisposed) { if (bmp != null) bmp.Dispose(); return; }
+                    if (IsDisposed || ct.IsCancellationRequested) return;
+                    if (g.Tracks.Count == 0) continue;
+                    var candPaths = new List<string>(3);
+                    candPaths.Add(g.Tracks[0].FilePath);
+                    if (g.Tracks.Count > 1) candPaths.Add(g.Tracks[g.Tracks.Count / 2].FilePath);
+                    if (g.Tracks.Count > 2) candPaths.Add(g.Tracks[g.Tracks.Count - 1].FilePath);
+                    Bitmap bmp = null;
+                    try
+                    {
+                        bmp = await Task.Run(() => {
+                            for (int i = 0; i < candPaths.Count; i++)
+                            {
+                                if (ct.IsCancellationRequested) return null;
+                                var loaded = AudioTagReader.LoadCoverArt(candPaths[i], 220);
+                                if (loaded != null) return loaded;
+                            }
+                            return null;
+                        });
+                    }
+                    catch (Exception) { bmp = null; }
+                    if (IsDisposed || ct.IsCancellationRequested)
+                    {
+                        if (bmp != null) bmp.Dispose();
+                        return;
+                    }
                     if (bmp != null)
                     {
                         if (!albumGroups.Contains(g)) { bmp.Dispose(); return; }
+                        if (g.Thumb != null) g.Thumb.Dispose();
                         g.Thumb = bmp;
-                        if (albumTileGrid.Visible) albumTileGrid.Invalidate();
-                        if (groupedTrackList.Visible) groupedTrackList.Invalidate();
+                        dirty++;
+                        if (dirty >= 4)
+                        {
+                            dirty = 0;
+                            if (albumTileGrid.Visible) albumTileGrid.Invalidate();
+                            if (groupedTrackList.Visible) groupedTrackList.Invalidate();
+                        }
                     }
+                }
+                if (dirty > 0 && !IsDisposed && !ct.IsCancellationRequested)
+                {
+                    if (albumTileGrid.Visible) albumTileGrid.Invalidate();
+                    if (groupedTrackList.Visible) groupedTrackList.Invalidate();
                 }
             }
             catch (Exception) { }
@@ -3440,7 +3584,8 @@ namespace AurallisCore.Desktop
             try
             {
                 groupedTrackList.Items.Clear();
-                foreach (var r in groupedRows) groupedTrackList.Items.Add(r);
+                if (groupedRows.Count > 0)
+                    groupedTrackList.Items.AddRange(groupedRows.Cast<object>().ToArray());
             }
             finally { groupedTrackList.EndUpdate(); }
         }
@@ -3949,6 +4094,7 @@ namespace AurallisCore.Desktop
                 toastTimer.Dispose();
                 popupMenu.Dispose();
                 if (scanCts != null) { scanCts.Cancel(); scanCts.Dispose(); scanCts = null; }
+                if (thumbCts != null) { thumbCts.Cancel(); thumbCts.Dispose(); thumbCts = null; }
             }
             base.Dispose(disposing);
         }

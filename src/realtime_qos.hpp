@@ -89,21 +89,22 @@ inline const KernelQoSApi& api() {
     return instance;
 }
 
-inline const std::vector<ULONG>& pcore_cpu_set_ids(CpuTopologySummary* summary = nullptr) {
-    static const auto cached = []() -> std::pair<std::vector<ULONG>, CpuTopologySummary> {
+inline const std::pair<std::vector<ULONG>, std::vector<ULONG>>& cpu_set_id_groups(CpuTopologySummary* summary = nullptr) {
+    static const auto cached = []() -> std::pair<std::pair<std::vector<ULONG>, std::vector<ULONG>>, CpuTopologySummary> {
         std::vector<ULONG> pcores;
+        std::vector<ULONG> ecores;
         CpuTopologySummary info{};
         const auto& k = api();
-        if (!k.get_cpu_sets) return {pcores, info};
+        if (!k.get_cpu_sets) return {{pcores, ecores}, info};
 
         ULONG required = 0;
         k.get_cpu_sets(nullptr, 0, &required, GetCurrentProcess(), 0);
-        if (!required || required > (1u << 20)) return {pcores, info};
+        if (!required || required > (1u << 20)) return {{pcores, ecores}, info};
 
         std::vector<uint8_t> buffer(required);
         if (!k.get_cpu_sets(reinterpret_cast<RawCpuSetInfo*>(buffer.data()), required,
                             &required, GetCurrentProcess(), 0))
-            return {pcores, info};
+            return {{pcores, ecores}, info};
 
         BYTE min_eff = 0xff, max_eff = 0;
         struct Entry { ULONG id; BYTE eff; };
@@ -125,6 +126,7 @@ inline const std::vector<ULONG>& pcore_cpu_set_ids(CpuTopologySummary* summary =
         if (entries.size() > 1 && max_eff > min_eff) {
             for (const auto& e : entries) {
                 if (e.eff == max_eff) pcores.push_back(e.id);
+                else if (e.eff == min_eff) ecores.push_back(e.id);
             }
             // Only restrict to P-cores when at least 2 P-core logical processors exist.
             if (pcores.size() >= 2) {
@@ -134,10 +136,18 @@ inline const std::vector<ULONG>& pcore_cpu_set_ids(CpuTopologySummary* summary =
                 pcores.clear();
             }
         }
-        return {pcores, info};
+        return {{pcores, ecores}, info};
     }();
     if (summary) *summary = cached.second;
     return cached.first;
+}
+
+inline const std::vector<ULONG>& pcore_cpu_set_ids(CpuTopologySummary* summary = nullptr) {
+    return cpu_set_id_groups(summary).first;
+}
+
+inline const std::vector<ULONG>& ecore_cpu_set_ids(CpuTopologySummary* summary = nullptr) {
+    return cpu_set_id_groups(summary).second;
 }
 
 inline void disable_thread_throttling(HANDLE thread) {
@@ -179,12 +189,19 @@ public:
 
 class RealtimeDspThread {
 public:
-    explicit RealtimeDspThread(bool prefer_pcores = pcore_preference_enabled().load(std::memory_order_relaxed)) {
+    explicit RealtimeDspThread(bool prefer_pcores = pcore_preference_enabled().load(std::memory_order_relaxed),
+                               bool force_ecores = false) {
         HANDLE self = GetCurrentThread();
         SetThreadPriorityBoost(self, FALSE);
         qos_detail::disable_thread_throttling(self);
 
-        if (prefer_pcores) {
+        if (force_ecores) {
+            const auto& k = qos_detail::api();
+            const auto& ecores = qos_detail::ecore_cpu_set_ids();
+            if (k.set_thread_cpu_sets && !ecores.empty()) {
+                k.set_thread_cpu_sets(self, ecores.data(), static_cast<ULONG>(ecores.size()));
+            }
+        } else if (prefer_pcores) {
             const auto& k = qos_detail::api();
             const auto& pcores = qos_detail::pcore_cpu_set_ids();
             if (k.set_thread_cpu_sets && !pcores.empty()) {
@@ -211,6 +228,41 @@ public:
     RealtimeDspThread& operator=(const RealtimeDspThread&) = delete;
 private:
     HANDLE mmcss_ = nullptr;
+};
+
+// High-throughput compute worker for multi-core batch DSP (e.g., segment-parallel trellis).
+// Keeps full HighQoS clock boost and optional P/E-core affinity without claiming MMCSS "Pro Audio"
+// real-time priority, so 4-8 heavy compute workers never starve DWM or the desktop UI thread
+// while still outranking normal background desktop processes (priority 11 vs normal 8).
+class RealtimeComputeWorker {
+public:
+    explicit RealtimeComputeWorker(bool prefer_pcores = pcore_preference_enabled().load(std::memory_order_relaxed),
+                                   bool force_ecores = false) {
+        HANDLE self = GetCurrentThread();
+        SetThreadPriorityBoost(self, FALSE);
+        qos_detail::disable_thread_throttling(self);
+
+        if (force_ecores) {
+            const auto& k = qos_detail::api();
+            const auto& ecores = qos_detail::ecore_cpu_set_ids();
+            if (k.set_thread_cpu_sets && !ecores.empty()) {
+                k.set_thread_cpu_sets(self, ecores.data(), static_cast<ULONG>(ecores.size()));
+            }
+        } else if (prefer_pcores) {
+            const auto& k = qos_detail::api();
+            const auto& pcores = qos_detail::pcore_cpu_set_ids();
+            if (k.set_thread_cpu_sets && !pcores.empty()) {
+                k.set_thread_cpu_sets(self, pcores.data(), static_cast<ULONG>(pcores.size()));
+            }
+        }
+
+        // Inside HIGH_PRIORITY_CLASS (base 13), THREAD_PRIORITY_LOWEST yields priority 11:
+        // above normal background apps (8), below UI thread (12), DWM (15), and audio threads (~25-26).
+        SetThreadPriority(self, THREAD_PRIORITY_LOWEST);
+    }
+
+    RealtimeComputeWorker(const RealtimeComputeWorker&) = delete;
+    RealtimeComputeWorker& operator=(const RealtimeComputeWorker&) = delete;
 };
 
 class HighResPoller {
@@ -247,7 +299,11 @@ public:
 };
 class RealtimeDspThread {
 public:
-    explicit RealtimeDspThread(bool = pcore_preference_enabled().load(std::memory_order_relaxed)) {}
+    explicit RealtimeDspThread(bool = pcore_preference_enabled().load(std::memory_order_relaxed), bool = false) {}
+};
+class RealtimeComputeWorker {
+public:
+    explicit RealtimeComputeWorker(bool = pcore_preference_enabled().load(std::memory_order_relaxed), bool = false) {}
 };
 class HighResPoller {
 public:

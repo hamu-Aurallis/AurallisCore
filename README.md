@@ -2,7 +2,7 @@
 
 **English** | **[日本語 (Japanese)](README.ja.md)**
 
-[![Version](https://img.shields.io/badge/release-v1.2.0-d4b06c?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v1.2.5-d4b06c?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1b2434?style=flat-square)](#system-requirements)
 [![License](https://img.shields.io/badge/license-GPLv3-34d399?style=flat-square)](LICENSE)
 [![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64-7ab2f5?style=flat-square)](#why-aurallis-core)
@@ -12,7 +12,7 @@
 
 **Aurallis Core** is an open-source (GPLv3) Windows real-time audio DSP engine, **built-in direct FP64 music player**, and bit-perfect virtual ASIO driver. Play local audio files directly through the integrated **`Aurallis Core Player` (`PLAYER` tab)** — or receive stereo PCM from external players such as Qobuz, foobar2000, or Roon via the virtual ASIO driver or WASAPI Loopback — shape your sound with a full **64-bit FP64 Pre-DSP suite** (12-band PEQ, ISO 226 Dynamic Loudness, WAV Convolution, BS2B / Advanced ITD Crossfeed, and NOS Sinc Compensation), and perform studio-grade **1-bit DSD modulation (up to DSD512)** or **high-precision PCM upsampling (up to 705.6 / 768 kHz)** directly to your USB DAC via Native ASIO or WASAPI Exclusive.
 
-![Aurallis Core 1.2.0 Main Interface](docs/images/aurallis-main-en.png)
+![Aurallis Core 1.2.5 Main Interface](docs/images/aurallis-main-en.png)
 
 ---
 
@@ -25,7 +25,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
   - **Digital Reference (`aura-apod-minimax-*`, `aura-dpss-gauss-*`, `aura-hires-clean-*`)**: `< 10⁻⁹ dB` passband ripple and **`-220 dB`** stopband attenuation across the full cascade.
   - **Non-LTI Adaptive Transient Hybrid (`aura-analog-adaptive-transient`)**: Combines `-220 dB` DPSS precision on steady tones with zero-phase, ultra-low-overshoot (`5.47%`) non-ringing Gaussian response on musical transients — zero CCIF distortion on steady signals, razor-sharp realism on percussion and plucked strings.
   - **4.19-Million-Tap NUPOLS (`aura-sinc-4m-nupols`)**: Non-uniform partitioned FFT convolution reaching **`-252.1 dB`** stopband rejection with optional GPU acceleration.
-- **`Aurallis7` Look-Ahead Trellis DSD Modulator (AVX-512 & Hybrid `Aurallis7-*-AVX2`)**: Unlike conventional 1-step greedy delta-sigma modulators, `Aurallis7` tracks up to **8 parallel beam candidates** and looks **48–64 bits into the future** to pick the optimal 1-bit stream — achieving **> 229 dB audible-band dynamic range**, **< 1 dB noise floor modulation (NFM)**, and **zero overload resets** in real time. Pure-AVX2 hybrid variants **`Aurallis7-256-AVX2` (`2.91x`)** and **`Aurallis7-512-AVX2` (`1.39x`)** bring real-time DSD256/DSD512 trellis modulation to AVX2-only CPUs as well.
+- **`Aurallis7` Look-Ahead Trellis DSD Modulator (AVX-512, Hybrid `Aurallis7-*-AVX2` & Opt-In Multi-Core Acceleration)**: Unlike conventional 1-step greedy delta-sigma modulators, `Aurallis7` tracks up to **8 parallel beam candidates** and looks **48–64 bits into the future** to pick the optimal 1-bit stream — achieving **> 229 dB audible-band dynamic range**, **< 1 dB noise floor modulation (NFM)**, and **zero overload resets** in real time. Pure-AVX2 hybrid variants **`Aurallis7-256-AVX2` (`2.91x`)** and **`Aurallis7-512-AVX2` (`1.39x`)** bring real-time DSD256/DSD512 trellis modulation to AVX2-only CPUs, and opt-in **100% unmodified parity-matched multi-core acceleration** (`4 / 6 / 8` threads) roughly doubles DSD512 throughput (`Aurallis7-512-super` `2.05–2.11x`, `Aurallis7-512-avx2` `2.34x`).
 - **64-Bit FP64 Pre-DSP Suite (`PEQ / DSP` tab, ADI-2-Style Workspace)**: Live 12-band Parametric EQ (10 renameable preset slots, Auto-Preamp, Equalizer APO / AutoEQ `.txt` & XML import/export), **ISO 226 Dynamic Loudness** (coupled to the FP64 volume dial over a 20 dB ramp below `Vol-Ref`, bit-exact bypass above), 64-bit partitioned FFT WAV convolution (auto-resampled in FP64), selectable 10-step **BS2B Standard / Advanced ITD** headphone crossfeed (2-pole head-shadowing + sub-sample cubic Hermite fractional delay `180–315 µs`, mono bass unity), **NOS DAC 65-tap linear-phase inverse-sinc FIR** (`+3.22 dB @ 20 kHz / 44.1 kHz`), L/R balance (`-6..+6 dB` attenuation-only), and `180°` polarity invert — all hot-swappable with 12 ms crossfade.
 - **Built-In Direct FP64 Music Player (`Aurallis Core Player`, `PLAYER` tab)**: Plays local **WAV** (8/16/24/32-bit PCM & 32/64-bit float), **AIFF/AIFC**, **DSF** (DSD64–DSD512), **FLAC**, **MP3**, **M4A (ALAC/AAC)**, **WMA**, and **OGG** directly through the end-to-end FP64 Pre-DSP → FIR → Modulator → DAC pipeline without the virtual ASIO driver — featuring cover-art album grid (`Hi-Res` badges), large-jacket album detail view (`Back` button & mouse Back `XButton1`), album-grouped track list, Qobuz-style playlist view with `⋮` menus and opt-in **`＝` drag-to-reorder editing** (plus M3U/M3U8 import/export), and automatic multi-encoding tag/artwork detection (UTF-8 / Shift-JIS / EUC-JP / UTF-16 / CP1252).
 - **High-Precision PCM Upsampling (Up to 768 kHz)**: Reuse every filter with 24-bit or 32-bit output and a **15th-order multi-bit noise shaper** (`shaper-15`, **225.7 dB DR20** at 24-bit / 705.6 kHz).
@@ -41,7 +41,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 | **[FILTER_AND_MODULATOR_GUIDE.md](FILTER_AND_MODULATOR_GUIDE.md)** | Full Japanese filter, modulator & PCM shaper guide (日本語) |
 | **[REFERENCE_DSP.md](REFERENCE_DSP.md)** | Technical specifications & digital audit measurements (`aura-*`, `Aurallis7`, GPU FP64, QoS, FFT) |
 | **[FILTERS.md](FILTERS.md)** | Specifications for cascaded polyphase Sinc (`casc-sinc-*`), long FFT Sinc (`sinc-64k..4m`), and 1-loop ΔΣ modulators |
-| **[CHANGELOG.md](CHANGELOG.md)** | Release history & v1.2.0 release notes |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history & v1.2.5 release notes |
 
 ---
 
@@ -60,7 +60,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 ## Quick Start (4 Steps)
 
 ### Step 1: Download & Extract to a Permanent Folder
-1. Download `AurallisCore-1.2.0-win-x64.zip` from the **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** page.
+1. Download `AurallisCore-1.2.5-win-x64.zip` from the **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** page.
 2. Right-click the ZIP → **Properties** → check **Unblock** (if shown) → **OK**.
 3. Extract to a permanent location such as `C:\Tools\AurallisCore`.
    > *Note*: If you register the virtual ASIO driver, Windows records the absolute path to `bin\AurallisCoreDriver.dll`. If you move the folder later, simply re-run driver registration.

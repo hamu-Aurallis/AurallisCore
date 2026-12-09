@@ -39,11 +39,13 @@ namespace AurallisCore.Desktop
         public int Buffer = 750;
         public bool Cuda;
         public string GpuDevice = "auto";
+        public int TrellisSegmentThreads;
         public bool SafeHeadroom = true;
         public bool AutoStart;
         public bool AutoReconnect = true;
         public bool MinimizeToTray;
         public bool LaunchAtStartup;
+        public bool PlayerUnlimitedTracks;
         public bool CheckUpdatesOnStartup = true;
         public string Language = "auto";
 
@@ -58,6 +60,9 @@ namespace AurallisCore.Desktop
             if (PcmBits != 24 && PcmBits != 32) PcmBits = 32;
             if (String.IsNullOrWhiteSpace(PcmShaper)) PcmShaper = "shaper-15";
             if (String.IsNullOrWhiteSpace(GpuDevice)) GpuDevice = "auto";
+            if (TrellisSegmentThreads != 0 && TrellisSegmentThreads != 4 &&
+                TrellisSegmentThreads != 6 && TrellisSegmentThreads != 8)
+                TrellisSegmentThreads = 0;
             if (String.IsNullOrWhiteSpace(OutputFamily)) OutputFamily = "44";
             if (String.IsNullOrWhiteSpace(One)) One = "aura-apod-minimax-Linear";
             if (String.IsNullOrWhiteSpace(Nx)) Nx = "aura-hires-clean-Inter";
@@ -132,6 +137,12 @@ namespace AurallisCore.Desktop
                     "--rate", Rate.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     "--modulator", SelectedModulator
                 });
+                if (TrellisSegmentThreads >= 2)
+                {
+                    parts.AddRange(new[] {
+                        "--trellis-segments", TrellisSegmentThreads.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    });
+                }
             }
             if (engineOutput == "native" && !String.IsNullOrWhiteSpace(Driver))
                 parts.AddRange(new[] { "--asio-driver", Driver });
