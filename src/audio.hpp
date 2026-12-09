@@ -58,8 +58,16 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+enum class AsioDsdOrder {
+    auto_detect,
+    msb1,
+    lsb1,
+    msb1_bswap32,
+    lsb1_bswap32
+};
+
 std::unique_ptr<AudioOut> open_native(const std::wstring& driver, unsigned dsd_rate, DsdQueue&,
-                                     bool packed_byte_units);
+                                     bool packed_byte_units, AsioDsdOrder dsd_order=AsioDsdOrder::auto_detect);
 std::unique_ptr<AudioOut> open_dop(const std::wstring& endpoint, unsigned dsd_rate, DsdQueue&);
 std::unique_ptr<AudioOut> open_native_pcm(const std::wstring& driver, unsigned pcm_rate, PcmQueue&);
 std::unique_ptr<AudioOut> open_wasapi_pcm(const std::wstring& endpoint, unsigned pcm_rate, unsigned bits, PcmQueue&);

@@ -1,8 +1,8 @@
-# Aurallis Core 1.2.5
+# Aurallis Core 1.2.6
 
 **[English (README.md)](README.md)** | **日本語**
 
-[![Version](https://img.shields.io/badge/release-v1.2.5-d4b06c?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v1.2.6-d4b06c?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1b2434?style=flat-square)](#動作要件)
 [![License](https://img.shields.io/badge/license-GPLv3-34d399?style=flat-square)](LICENSE)
 [![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64-7ab2f5?style=flat-square)](#aurallis-core-が追求した技術とこだわり)
@@ -46,7 +46,7 @@
 | **[REFERENCE_DSP.md](REFERENCE_DSP.md)** | 独自 `aura-*` フィルター・`Aurallis7` トレリス変調器・GPU／QoS 設計の技術仕様と実測監査データ |
 | **[FILTERS.md](FILTERS.md)** | 汎用多相 Sinc（`casc-sinc-*`）・長大 FFT Sinc（`sinc-64k〜4m`）・1 ループ ΔΣ 変調器の仕様 |
 | **[README.txt](README.txt)** | メモ帳でもすぐ読める簡易導入・操作ガイド |
-| **[CHANGELOG.md](CHANGELOG.md)** | リリース履歴・v1.2.5 変更内容 |
+| **[CHANGELOG.md](CHANGELOG.md)** | リリース履歴・v1.2.6 変更内容 |
 
 ### ファイル構成
 
@@ -75,7 +75,7 @@
 
 ### ステップ 1：ZIP を移動しないフォルダーへ展開する
 
-1. **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** から `AurallisCore-1.2.5-win-x64.zip` をダウンロードし、**右クリック →「プロパティ」** を開いて下部に「許可する」が出ていればチェックを入れて **「OK」** を押します。
+1. **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** から `AurallisCore-1.2.6-win-x64.zip` をダウンロードし、**右クリック →「プロパティ」** を開いて下部に「許可する」が出ていればチェックを入れて **「OK」** を押します。
 2. `C:\Tools\AurallisCore` や `ドキュメント\AurallisCore` など、**あとから場所を移動しないフォルダー** へ展開します。
    - ※仮想ドライバーを登録すると `bin\AurallisCoreDriver.dll` の絶対パスが Windows へ記録されます。展開先をあとから移動した場合は、再登録を行ってください。
 

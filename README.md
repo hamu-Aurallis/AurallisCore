@@ -2,7 +2,7 @@
 
 **English** | **[日本語 (Japanese)](README.ja.md)**
 
-[![Version](https://img.shields.io/badge/release-v1.2.5-d4b06c?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v1.2.6-d4b06c?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1b2434?style=flat-square)](#system-requirements)
 [![License](https://img.shields.io/badge/license-GPLv3-34d399?style=flat-square)](LICENSE)
 [![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64-7ab2f5?style=flat-square)](#why-aurallis-core)
@@ -45,7 +45,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 | **[FILTER_AND_MODULATOR_GUIDE.md](FILTER_AND_MODULATOR_GUIDE.md)** | Full Japanese filter, modulator & PCM shaper guide (日本語) |
 | **[REFERENCE_DSP.md](REFERENCE_DSP.md)** | Technical specifications & digital audit measurements (`aura-*`, `Aurallis7`, GPU FP64, QoS, FFT) |
 | **[FILTERS.md](FILTERS.md)** | Specifications for cascaded polyphase Sinc (`casc-sinc-*`), long FFT Sinc (`sinc-64k..4m`), and 1-loop ΔΣ modulators |
-| **[CHANGELOG.md](CHANGELOG.md)** | Release history & v1.2.5 release notes |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history & v1.2.6 release notes |
 
 ---
 
@@ -64,7 +64,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 ## Quick Start (4 Steps)
 
 ### Step 1: Download & Extract to a Permanent Folder
-1. Download `AurallisCore-1.2.5-win-x64.zip` from the **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** page.
+1. Download `AurallisCore-1.2.6-win-x64.zip` from the **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** page.
 2. Right-click the ZIP → **Properties** → check **Unblock** (if shown) → **OK**.
 3. Extract to a permanent location such as `C:\Tools\AurallisCore`.
    > *Note*: If you register the virtual ASIO driver, Windows records the absolute path to `bin\AurallisCoreDriver.dll`. If you move the folder later, simply re-run driver registration.

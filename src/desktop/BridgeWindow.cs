@@ -15,8 +15,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Aurallis Core")]
 [assembly: AssemblyDescription("Aurallis Core real-time audio upsampling and modulation engine")]
-[assembly: AssemblyVersion("1.2.5.0")]
-[assembly: AssemblyFileVersion("1.2.5.0")]
+[assembly: AssemblyVersion("1.2.6.0")]
+[assembly: AssemblyFileVersion("1.2.6.0")]
 
 namespace AurallisCore.Desktop
 {
@@ -336,7 +336,7 @@ namespace AurallisCore.Desktop
                 using (var gp = new Pen(goldLine, Math.Max(1.5f, 1.5f * sc)))
                     g.DrawLine(gp, accentX + 2f, header.Height - 1.5f, accentX + accentW, header.Height - 1.5f);
 
-                // Brand wordmark: A U R A L L I S | C O R E [1.2.5] (fully DPI-aware)
+                // Brand wordmark: A U R A L L I S | C O R E [1.2.6] (fully DPI-aware)
                 using (var brandGold = AurallisTheme.DisplayFont(15.0f, FontStyle.Bold))
                 using (var brandWhite = AurallisTheme.DisplayFont(15.0f, FontStyle.Regular))
                 using (var verFont = AurallisTheme.MonoFont(8.0f))
@@ -1539,6 +1539,7 @@ namespace AurallisCore.Desktop
                 sb.AppendLine("Input         : " + preferences.Input + (preferences.Input == "loopback" ? (" (process=" + preferences.CaptureProcess + ", cap=" + preferences.CaptureEndpoint + ", app=" + preferences.CaptureApp + ")") : ""));
                 sb.AppendLine("Output        : " + preferences.Output);
                 sb.AppendLine("ASIO Driver   : " + preferences.Driver);
+                sb.AppendLine("ASIO Compat   : DsdOrder=" + preferences.AsioDsdOrder + " / BufferUnits=" + preferences.AsioBufferUnits);
                 sb.AppendLine("WASAPI Out    : " + preferences.Endpoint);
                 sb.AppendLine("DSD Rate      : DSD" + preferences.Rate + " / Family=" + preferences.Family + " / Mod=" + preferences.SelectedModulator);
                 sb.AppendLine("PCM Settings  : MaxRate=" + preferences.PcmMaxRate + " / IntMult=" + preferences.PcmIntegerMultiple + " / Bits=" + preferences.PcmBits + " / Shaper=" + preferences.PcmShaper);
@@ -2028,6 +2029,9 @@ namespace AurallisCore.Desktop
                     "DACがこのDSDレートまたは系統に非対応です（レートを下げるか「44.1 kHz系に固定」をお試しください）。[",
                     "DAC does not support this DSD rate/family (try lowering rate or locking to 44.1 kHz family). [") + clean + "]";
             if (clean.IndexOf("Set Native DSD mode", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                clean.IndexOf("rejected Native DSD", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                clean.IndexOf("remained outside Native DSD", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                clean.IndexOf("changed to non-DSD", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 clean.IndexOf("Unsupported ASIO Native DSD packing", StringComparison.OrdinalIgnoreCase) >= 0)
                 return L10n.T(
                     "このASIOドライバでNative DSDを開始できませんでした（DoPまたはPCMモードをお試しください）。[",

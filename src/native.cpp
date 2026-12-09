@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -131,10 +133,79 @@ AsioDriver driver_from_registry(const std::wstring& name) {
     return driver;
 }
 
+const char* asio_dsd_order_name(AsioDsdOrder order) {
+    switch (order) {
+    case AsioDsdOrder::auto_detect: return "auto";
+    case AsioDsdOrder::msb1: return "msb1";
+    case AsioDsdOrder::lsb1: return "lsb1";
+    case AsioDsdOrder::msb1_bswap32: return "msb1-bswap32";
+    case AsioDsdOrder::lsb1_bswap32: return "lsb1-bswap32";
+    }
+    return "auto";
+}
+
+void resolve_dsd_packing(ASIOSampleType type,AsioDsdOrder order,bool& msb_out,bool& bswap32_out) {
+    switch (order) {
+    case AsioDsdOrder::auto_detect:
+        msb_out=(type==ASIOSTDSDInt8MSB1);
+        bswap32_out=false;
+        break;
+    case AsioDsdOrder::msb1:
+        msb_out=true;
+        bswap32_out=false;
+        break;
+    case AsioDsdOrder::lsb1:
+        msb_out=false;
+        bswap32_out=false;
+        break;
+    case AsioDsdOrder::msb1_bswap32:
+        msb_out=true;
+        bswap32_out=true;
+        break;
+    case AsioDsdOrder::lsb1_bswap32:
+        msb_out=false;
+        bswap32_out=true;
+        break;
+    }
+}
+
+void write_dsd_channel(uint8_t* dst,const BytePair* src,size_t n,size_t total,unsigned ch,bool msb,bool bswap32) {
+    const uint8_t sil=msb?0x69u:0x96u;
+    if (!bswap32) {
+        for (size_t i=0;i<n;++i) {
+            const uint8_t raw=ch==0?src[i].l:src[i].r;
+            dst[i]=msb?reverse_bits(raw):raw;
+        }
+        if (n<total) std::memset(dst+n,sil,total-n);
+        return;
+    }
+    const auto byte_at=[&](size_t idx) -> uint8_t {
+        if (idx>=n) return sil;
+        const uint8_t raw=ch==0?src[idx].l:src[idx].r;
+        return msb?reverse_bits(raw):raw;
+    };
+    const size_t aligned=total&~size_t(3);
+    for (size_t i=0;i<aligned;i+=4) {
+        dst[i+0]=byte_at(i+3);
+        dst[i+1]=byte_at(i+2);
+        dst[i+2]=byte_at(i+1);
+        dst[i+3]=byte_at(i+0);
+    }
+    for (size_t i=aligned;i<total;++i) dst[i]=byte_at(i);
+}
+
 void set_dsd(IASIO& driver,unsigned rate) {
     ASIOIoFormat format{};
     format.FormatType=kASIODSDFormat;
     asio_ok(driver.future(kAsioSetIoFormat,&format),"Set Native DSD mode",&driver);
+    if (format.FormatType!=kASIODSDFormat)
+        throw std::runtime_error("ASIO driver rejected Native DSD mode (FormatType="
+                                 +std::to_string(format.FormatType)+")");
+    ASIOIoFormat verify{};
+    const auto verify_res=driver.future(kAsioGetIoFormat,&verify);
+    if ((verify_res==ASE_OK || verify_res==ASE_SUCCESS) && verify.FormatType!=kASIODSDFormat)
+        throw std::runtime_error("ASIO driver remained outside Native DSD mode after kAsioSetIoFormat (FormatType="
+                                 +std::to_string(verify.FormatType)+")");
     const auto support=driver.canSampleRate(rate);
     if (support==ASE_NoClock)
         throw std::runtime_error("No ASIO clock at requested DSD rate "+std::to_string(rate)+
@@ -217,41 +288,73 @@ bool supported_asio_pcm_type(ASIOSampleType type) {
 
 class NativeOutput final : public AudioOut {
 public:
-    NativeOutput(const std::wstring& name,unsigned rate,DsdQueue& queue,bool packed_byte_units)
-        : driver_(driver_from_registry(name)), queue_(queue), rate_(rate) {
+    NativeOutput(const std::wstring& name,unsigned rate,DsdQueue& queue,bool packed_byte_units,AsioDsdOrder dsd_order)
+        : driver_(driver_from_registry(name)), queue_(queue), rate_(rate), dsd_order_(dsd_order) {
         long input=0,output=0,min=0,max=0,preferred=0,step=0;
-        asio_ok(driver_->getChannels(&input,&output),"Get ASIO channels");
+        asio_ok(driver_->getChannels(&input,&output),"Get ASIO channels",driver_.get());
         if (output<2) throw std::runtime_error("ASIO driver has no stereo output. Check that the DAC is connected.");
         set_dsd(*driver_,rate);
-        asio_ok(driver_->getBufferSize(&min,&max,&preferred,&step),"Get ASIO buffer size");
+        dsd_mode_set_=true;
+        asio_ok(driver_->getBufferSize(&min,&max,&preferred,&step),"Get ASIO buffer size",driver_.get());
         if (preferred<=0 || preferred<min || preferred>max || preferred>4194304)
             throw std::runtime_error("Invalid ASIO buffer size");
         for (long c=0;c<2;++c) {
             info_[c].channelNum=c;
             ASIOChannelInfo ci{};
             ci.channel=c;
-            asio_ok(driver_->getChannelInfo(&ci),"Get ASIO sample type");
+            asio_ok(driver_->getChannelInfo(&ci),"Get ASIO sample type",driver_.get());
             if (ci.type!=ASIOSTDSDInt8LSB1 && ci.type!=ASIOSTDSDInt8MSB1)
                 throw std::runtime_error("Unsupported ASIO Native DSD packing (type "+std::to_string(ci.type)+")");
-            msb_[c]=ci.type==ASIOSTDSDInt8MSB1;
+            reported_type_[c]=ci.type;
+            resolve_dsd_packing(ci.type,dsd_order_,msb_[c],bswap32_);
         }
         const unsigned divisor=packed_byte_units?1:8;
         if (preferred%divisor) throw std::runtime_error("ASIO packed DSD buffer size is not byte aligned");
         scratch_.resize(preferred/divisor);
+        const double buf_ms=1000.0*double(scratch_.size()*8)/double(rate_);
+        preroll_callbacks_=std::clamp<unsigned>(
+            static_cast<unsigned>(std::ceil(0.070*double(rate_)/double(scratch_.size()*8))),1u,32u);
+        preroll_remaining_.store(preroll_callbacks_,std::memory_order_relaxed);
         NativeOutput* empty=nullptr;
         if (!current_.compare_exchange_strong(empty,this))
             throw std::runtime_error("An ASIO output is already open");
         try {
-            asio_ok(driver_->createBuffers(info_,2,preferred,&callbacks_),"Create ASIO DSD buffers");
+            asio_ok(driver_->createBuffers(info_,2,preferred,&callbacks_),"Create ASIO DSD buffers",driver_.get());
             created_=true;
             for (long i=0;i<2;++i)
                 if (!info_[0].buffers[i] || !info_[1].buffers[i])
                     throw std::runtime_error("ASIO provided a null audio buffer");
+            for (long c=0;c<2;++c) {
+                ASIOChannelInfo ci{};
+                ci.channel=c;
+                asio_ok(driver_->getChannelInfo(&ci),"Re-check ASIO sample type after createBuffers",driver_.get());
+                if (ci.type!=ASIOSTDSDInt8LSB1 && ci.type!=ASIOSTDSDInt8MSB1)
+                    throw std::runtime_error("ASIO sample type changed to non-DSD after createBuffers (type "
+                                             +std::to_string(ci.type)+")");
+                if (ci.type!=reported_type_[c]) {
+                    std::cout<<"Native ASIO note: ch"<<c<<" sample type changed after createBuffers ("
+                             <<reported_type_[c]<<" -> "<<ci.type<<")\n";
+                    reported_type_[c]=ci.type;
+                    resolve_dsd_packing(ci.type,dsd_order_,msb_[c],bswap32_);
+                }
+            }
             post_output_=driver_->outputReady()==ASE_OK;
             for (long h=0;h<2;++h) fill(h,false);
+            char ms_buf[32]{};
+            std::snprintf(ms_buf,sizeof(ms_buf),"%.2f",buf_ms);
             std::cout<<"Native ASIO: "<<rate<<" bit/s/ch, reported buffer "<<preferred
-                     <<", "<<scratch_.size()<<" packed bytes/channel, packing "
-                     <<(msb_[0]?"MSB1":"LSB1")<<", outputReady="<<(post_output_?"yes":"no")<<"\n";
+                     <<" (min="<<min<<", max="<<max<<", gran="<<step<<", units="
+                     <<(packed_byte_units?"bytes":"bits")<<"), "<<scratch_.size()
+                     <<" packed bytes/ch ("<<ms_buf<<" ms/buf), ch0/1 type="
+                     <<reported_type_[0]<<"/"<<reported_type_[1]
+                     <<", packing "<<(msb_[0]?"MSB1":"LSB1")<<(bswap32_?"+bswap32":"")
+                     <<" (override="<<asio_dsd_order_name(dsd_order_)<<"), preroll="
+                     <<preroll_callbacks_<<" bufs, outputReady="<<(post_output_?"yes":"no")<<"\n";
+            if (!packed_byte_units && buf_ms<0.35) {
+                std::cout<<"Native ASIO warning: buffer duration ("<<ms_buf
+                         <<" ms) is unusually short for bit-unit reporting; if audio sounds noisy or distorted, "
+                         <<"try ASIO DSD Buffer Units = bytes (--asio-units bytes).\n";
+            }
         } catch (...) {
             close();
             throw;
@@ -259,8 +362,9 @@ public:
     }
     ~NativeOutput() override { close(); }
     void start() override {
+        preroll_remaining_.store(preroll_callbacks_,std::memory_order_relaxed);
         started_=true;
-        asio_ok(driver_->start(),"Start Native DSD");
+        asio_ok(driver_->start(),"Start Native DSD",driver_.get());
     }
     bool failed() const override { return failure_.load(); }
     uint64_t underruns() const override { return gaps_.load(); }
@@ -270,7 +374,11 @@ private:
     AsioDriver driver_;
     DsdQueue& queue_;
     unsigned rate_;
-    bool msb_[2]{},created_=false,started_=false,post_output_=false;
+    AsioDsdOrder dsd_order_=AsioDsdOrder::auto_detect;
+    ASIOSampleType reported_type_[2]{};
+    bool msb_[2]{},bswap32_=false,dsd_mode_set_=false,created_=false,started_=false,post_output_=false,closed_=false;
+    unsigned preroll_callbacks_=1;
+    std::atomic<unsigned> preroll_remaining_=0;
     std::atomic<bool> failure_=false;
     std::atomic<uint64_t> gaps_=0;
     ASIOBufferInfo info_[2]{};
@@ -309,23 +417,40 @@ private:
     void fill(long half,bool running) {
         size_t n=0;
         if (running && !failed()) {
-            n=queue_.take(scratch_);
-            if (n<scratch_.size()) ++gaps_;
+            const unsigned rem=preroll_remaining_.load(std::memory_order_relaxed);
+            if (rem>0) {
+                preroll_remaining_.store(rem-1,std::memory_order_relaxed);
+            } else {
+                n=queue_.take(scratch_);
+                if (n<scratch_.size()) ++gaps_;
+            }
         }
         const auto l=static_cast<uint8_t*>(info_[0].buffers[half]);
         const auto r=static_cast<uint8_t*>(info_[1].buffers[half]);
-        for (size_t i=0;i<n;++i) {
-            l[i]=msb_[0]?reverse_bits(scratch_[i].l):scratch_[i].l;
-            r[i]=msb_[1]?reverse_bits(scratch_[i].r):scratch_[i].r;
-        }
-        std::memset(l+n,msb_[0]?0x69:0x96,scratch_.size()-n);
-        std::memset(r+n,msb_[1]?0x69:0x96,scratch_.size()-n);
+        write_dsd_channel(l,scratch_.data(),n,scratch_.size(),0,msb_[0],bswap32_);
+        write_dsd_channel(r,scratch_.data(),n,scratch_.size(),1,msb_[1],bswap32_);
         if (running && post_output_) driver_->outputReady();
     }
     void close() {
-        if (started_) driver_->stop();
-        current_.store(nullptr);
-        if (created_) driver_->disposeBuffers();
+        if (closed_) return;
+        closed_=true;
+        if (started_) {
+            started_=false;
+            driver_->stop();
+        }
+        if (current_.load()==this) current_.store(nullptr);
+        if (created_) {
+            created_=false;
+            driver_->disposeBuffers();
+        }
+        if (dsd_mode_set_ && driver_.get()) {
+            dsd_mode_set_=false;
+            try {
+                ASIOIoFormat pcm_fmt{};
+                pcm_fmt.FormatType=kASIOPCMFormat;
+                driver_->future(kAsioSetIoFormat,&pcm_fmt);
+            } catch (...) {}
+        }
     }
 };
 
@@ -436,8 +561,8 @@ private:
 };
 }
 
-std::unique_ptr<AudioOut> open_native(const std::wstring& driver,unsigned rate,DsdQueue& queue,bool bytes) {
-    return std::make_unique<NativeOutput>(driver,rate,queue,bytes);
+std::unique_ptr<AudioOut> open_native(const std::wstring& driver,unsigned rate,DsdQueue& queue,bool bytes,AsioDsdOrder dsd_order) {
+    return std::make_unique<NativeOutput>(driver,rate,queue,bytes,dsd_order);
 }
 
 std::unique_ptr<AudioOut> open_native_pcm(const std::wstring& driver,unsigned rate,PcmQueue& queue) {
@@ -525,13 +650,16 @@ void diagnose_native(const std::wstring& name) {
     fmt.FormatType=kASIODSDFormat;
     const auto can_dsd=driver->future(kAsioCanDoIoFormat,&fmt);
     const auto set_dsd_res=driver->future(kAsioSetIoFormat,&fmt);
+    ASIOIoFormat verify_fmt{};
+    const auto get_dsd_fmt=driver->future(kAsioGetIoFormat,&verify_fmt);
     ASIOChannelInfo dci{};
     const auto dci_res=driver->getChannelInfo(&dci);
     long dmin=0,dmax=0,dpref=0,dgran=0;
     const auto dbuf_res=driver->getBufferSize(&dmin,&dmax,&dpref,&dgran);
     std::cout<<"DSD Mode       : can="<<err_str(can_dsd)<<", set="<<err_str(set_dsd_res)
+             <<" (outFmt="<<fmt.FormatType<<", getFmt="<<err_str(get_dsd_fmt)<<":"<<verify_fmt.FormatType<<")"
              <<", ch0 type="<<dci.type<<" ("<<err_str(dci_res)<<")"
-             <<", buf="<<dmin<<"/"<<dmax<<"/"<<dpref<<" ("<<err_str(dbuf_res)<<")\n";
+             <<", buf="<<dmin<<"/"<<dmax<<"/"<<dpref<<" gran="<<dgran<<" ("<<err_str(dbuf_res)<<")\n";
     if (set_dsd_res==ASE_OK || set_dsd_res==ASE_SUCCESS) {
         std::cout<<"DSD 44.1k fam  :";
         for (unsigned m : {64u,128u,256u,512u}) {

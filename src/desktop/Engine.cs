@@ -28,6 +28,8 @@ namespace AurallisCore.Desktop
         public string PcmShaper = "shaper-15";
         public string OutputDriver = "";
         public string OutputEndpoint = "";
+        public string AsioDsdOrder = "auto";
+        public string AsioBufferUnits = "bits";
         public string CaptureEndpoint = "default";
         public string CaptureApp = "";
         public bool CaptureProcess;
@@ -68,6 +70,11 @@ namespace AurallisCore.Desktop
             if (String.IsNullOrWhiteSpace(Nx)) Nx = "aura-hires-clean-Inter";
             if (String.IsNullOrWhiteSpace(Modulator)) Modulator = "sdm7-balanced";
             if (String.IsNullOrWhiteSpace(Modulator512)) Modulator512 = "sdm7-balanced-512";
+            if (AsioDsdOrder != "auto" && AsioDsdOrder != "msb1" && AsioDsdOrder != "lsb1" &&
+                AsioDsdOrder != "msb1-bswap32" && AsioDsdOrder != "lsb1-bswap32")
+                AsioDsdOrder = "auto";
+            if (AsioBufferUnits != "bits" && AsioBufferUnits != "bytes")
+                AsioBufferUnits = "bits";
         }
 
         internal bool IsPcm { get { return OutputMode == "pcm"; } }
@@ -146,6 +153,13 @@ namespace AurallisCore.Desktop
             }
             if (engineOutput == "native" && !String.IsNullOrWhiteSpace(Driver))
                 parts.AddRange(new[] { "--asio-driver", Driver });
+            if (!IsPcm && engineOutput == "native")
+            {
+                if (!String.IsNullOrWhiteSpace(AsioDsdOrder) && AsioDsdOrder != "auto")
+                    parts.AddRange(new[] { "--asio-dsd-order", AsioDsdOrder });
+                if (AsioBufferUnits == "bytes")
+                    parts.AddRange(new[] { "--asio-units", "bytes" });
+            }
             if ((engineOutput == "dop" || engineOutput == "wasapi") && !String.IsNullOrWhiteSpace(Endpoint))
                 parts.AddRange(new[] { "--output-device", Endpoint });
             if (!playerMode && Input == "loopback")

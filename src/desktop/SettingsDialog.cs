@@ -12,7 +12,7 @@ namespace AurallisCore.Desktop
 {
     internal sealed class SettingsPanel : Panel
     {
-        internal const string VersionString = "1.2.5";
+        internal const string VersionString = "1.2.6";
         private const string GitHubUrl = "https://github.com/hamu-Aurallis/AurallisCore";
         private const string BoothUrl = "https://hamu-aurallis.booth.pm/";
 
@@ -233,6 +233,8 @@ namespace AurallisCore.Desktop
         private readonly DarkComboBox family = new DarkComboBox("Family");
         private readonly DarkComboBox pcmBits = new DarkComboBox("PcmBits");
         private readonly DarkCheckBox pcmInteger = new DarkCheckBox("PcmIntegerMultiple", "");
+        private readonly DarkComboBox asioDsdOrder = new DarkComboBox("AsioDsdOrder");
+        private readonly DarkComboBox asioBufferUnits = new DarkComboBox("AsioBufferUnits");
         private readonly DarkStepper buffer = new DarkStepper("Buffer", 150, 2500, 50, " ms");
         private readonly DarkComboBox gpuDevice = new DarkComboBox("GpuDevice");
         private readonly DarkComboBox trellisSegments = new DarkComboBox("TrellisSegments");
@@ -252,6 +254,8 @@ namespace AurallisCore.Desktop
         private readonly Label sourceLabel = FieldLabel("");
         private readonly Label familyLabel = FieldLabel("");
         private readonly Label pcmBitsLabel = FieldLabel("");
+        private readonly Label asioDsdOrderLabel = FieldLabel("");
+        private readonly Label asioBufferUnitsLabel = FieldLabel("");
         private readonly Label bufferLabel = FieldLabel("");
         private readonly Label gpuDeviceLabel = FieldLabel("");
         private readonly Label trellisSegmentsLabel = FieldLabel("");
@@ -478,10 +482,10 @@ namespace AurallisCore.Desktop
                 Margin = Padding.Empty
             };
             settingsPage.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            settingsPage.RowStyles.Add(new RowStyle(SizeType.Percent, 46f));
-            settingsPage.RowStyles.Add(new RowStyle(SizeType.Percent, 54f));
+            settingsPage.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+            settingsPage.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
 
-            foreach (var box in new[] { input, sourceMode, source, output, endpoint, family, pcmBits, gpuDevice, trellisSegments, language })
+            foreach (var box in new[] { input, sourceMode, source, output, endpoint, family, pcmBits, asioDsdOrder, asioBufferUnits, gpuDevice, trellisSegments, language })
             {
                 box.Font = AurallisTheme.UiFont(9.0f);
                 box.ItemHeight = 22;
@@ -489,11 +493,11 @@ namespace AurallisCore.Desktop
 
             ioCard = new DarkCard("", "I/O & CLOCK");
             ioCard.Dock = DockStyle.Fill;
-            ioCard.Padding = new Padding(16, 38, 16, 8);
+            ioCard.Padding = new Padding(16, 36, 16, 6);
             ioCard.Margin = new Padding(0, 0, 0, 8);
             var ioGrid = MakeGrid(2);
-            ioGrid.RowCount = 4;
-            for (int r = 0; r < 4; r++) ioGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 25f));
+            ioGrid.RowCount = 5;
+            for (int r = 0; r < 5; r++) ioGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 20f));
             AddField(ioGrid, 0, 0, input, inputLabel);
             AddField(ioGrid, 1, 0, output, outputLabel);
             AddField(ioGrid, 0, 1, sourceMode, sourceModeLabel);
@@ -502,17 +506,20 @@ namespace AurallisCore.Desktop
             AddField(ioGrid, 1, 2, family, familyLabel);
             AddField(ioGrid, 0, 3, pcmBits, pcmBitsLabel);
 
-            var intHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = new Padding(12, 16, 0, 0) };
+            var intHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = new Padding(12, 14, 0, 0) };
             pcmInteger.Dock = DockStyle.Fill;
             intHost.Controls.Add(pcmInteger);
             ioGrid.Controls.Add(intHost, 1, 3);
+
+            AddField(ioGrid, 0, 4, asioDsdOrder, asioDsdOrderLabel);
+            AddField(ioGrid, 1, 4, asioBufferUnits, asioBufferUnitsLabel);
 
             ioCard.Body.Controls.Add(ioGrid);
             settingsPage.Controls.Add(ioCard, 0, 0);
 
             engCard = new DarkCard("", "BUFFER, GPU, TRAY & LANGUAGE");
             engCard.Dock = DockStyle.Fill;
-            engCard.Padding = new Padding(16, 38, 16, 8);
+            engCard.Padding = new Padding(16, 36, 16, 6);
             engCard.Margin = Padding.Empty;
             var engGrid = MakeGrid(2);
             engGrid.RowCount = 6;
@@ -718,6 +725,8 @@ namespace AurallisCore.Desktop
             familyLabel.Text = L10n.T("44.1/48kHz系統の設定", "44.1 / 48 kHz Clock Family");
             pcmBitsLabel.Text = L10n.T("量子化ビット深度（PCM）", "PCM Quantization Bit Depth");
             pcmInteger.Text = L10n.T("Baseレートの整数倍を守る", "Keep Integer Multiple of Base Rate");
+            asioDsdOrderLabel.Text = L10n.T("ASIO Native DSD ビット配列（互換設定）", "ASIO Native DSD Bit Order (Compat)");
+            asioBufferUnitsLabel.Text = L10n.T("ASIO DSD バッファ単位（互換設定）", "ASIO DSD Buffer Units (Compat)");
 
             bufferLabel.Text = L10n.T("初期バッファ（ms）", "Initial Buffer (ms)");
             gpuDeviceLabel.Text = L10n.T("GPU演算デバイス（CUDA / OpenCL FP64）", "GPU Compute Device (CUDA / OpenCL FP64)");
@@ -905,7 +914,11 @@ namespace AurallisCore.Desktop
                         PopulateChoices(endpoint, new[] { Item("", L10n.T("ASIOドライバが見つかりません", "No ASIO drivers found")) }, "");
                     else
                     {
-                        PopulateChoices(endpoint, devices.Drivers, preferences.Driver, !String.IsNullOrWhiteSpace(preferences.Driver));
+                        bool matchesEndpoint = !String.IsNullOrWhiteSpace(preferences.Driver) &&
+                            !devices.Drivers.Any(d => String.Equals(d.Value, preferences.Driver, StringComparison.OrdinalIgnoreCase)) &&
+                            devices.Endpoints.Any(ep => String.Equals(ep.Value, preferences.Driver, StringComparison.OrdinalIgnoreCase));
+                        string wantDriver = matchesEndpoint ? "" : preferences.Driver;
+                        PopulateChoices(endpoint, devices.Drivers, wantDriver, !String.IsNullOrWhiteSpace(wantDriver));
                         preferences.Driver = Selected(endpoint);
                     }
                 }
@@ -918,10 +931,29 @@ namespace AurallisCore.Desktop
                         PopulateChoices(endpoint, new[] { Item("", L10n.T("出力デバイスが見つかりません", "No output devices found")) }, "");
                     else
                     {
-                        PopulateChoices(endpoint, devices.Endpoints, preferences.Endpoint, !String.IsNullOrWhiteSpace(preferences.Endpoint));
+                        bool matchesDriver = !String.IsNullOrWhiteSpace(preferences.Endpoint) &&
+                            !devices.Endpoints.Any(ep => String.Equals(ep.Value, preferences.Endpoint, StringComparison.OrdinalIgnoreCase)) &&
+                            devices.Drivers.Any(d => String.Equals(d.Value, preferences.Endpoint, StringComparison.OrdinalIgnoreCase));
+                        string wantEndpoint = matchesDriver ? "" : preferences.Endpoint;
+                        PopulateChoices(endpoint, devices.Endpoints, wantEndpoint, !String.IsNullOrWhiteSpace(wantEndpoint));
                         preferences.Endpoint = Selected(endpoint);
                     }
                 }
+
+                string orderCode = String.IsNullOrWhiteSpace(preferences.AsioDsdOrder) ? "auto" : preferences.AsioDsdOrder;
+                PopulateChoices(asioDsdOrder, new[] {
+                    Item("auto", L10n.T("自動（ドライバ申告に従う・既定）", "Auto (Follow Driver · Default)")),
+                    Item("msb1", L10n.T("MSB1 固定（ビット反転あり）", "Force MSB1 (Bit-Reversed)")),
+                    Item("lsb1", L10n.T("LSB1 固定（ビット反転なし）", "Force LSB1 (Non-Reversed)")),
+                    Item("msb1-bswap32", L10n.T("MSB1 + 32-bit バイト反転", "MSB1 + 32-bit Byte Swap")),
+                    Item("lsb1-bswap32", L10n.T("LSB1 + 32-bit バイト反転", "LSB1 + 32-bit Byte Swap"))
+                }, orderCode);
+
+                string unitsCode = preferences.AsioBufferUnits == "bytes" ? "bytes" : "bits";
+                PopulateChoices(asioBufferUnits, new[] {
+                    Item("bits", L10n.T("標準（ビット単位・既定）", "Standard (Bit Units · Default)")),
+                    Item("bytes", L10n.T("バイト単位（一部非標準ドライバ向け）", "Byte Units (Non-Standard Drivers)"))
+                }, unitsCode);
 
                 buffer.Value = preferences.Buffer;
                 var gpus = new List<Choice> { Item("auto", L10n.T("自動選択（単体GPU優先）", "Auto (Prefer Discrete GPU)")) };
@@ -973,6 +1005,9 @@ namespace AurallisCore.Desktop
             family.Enabled = edit && (!isPcm || !preferences.PcmIntegerMultiple);
             pcmBits.Enabled = edit && isPcm;
             pcmInteger.Enabled = edit && isPcm;
+            bool nativeDsd = edit && !isPcm && preferences.Output == "native";
+            asioDsdOrder.Enabled = nativeDsd;
+            asioBufferUnits.Enabled = nativeDsd;
             buffer.Enabled = edit;
             gpuToggle.Enabled = edit && preferences.Input == "asio";
             gpuDevice.Enabled = edit && preferences.Input == "asio" && preferences.Cuda;
@@ -993,18 +1028,32 @@ namespace AurallisCore.Desktop
             if (populating) return;
             if (!isLocked())
             {
+                string prevOutput = preferences.Output;
+                string prevInput = preferences.Input;
+                bool prevCaptureProcess = preferences.CaptureProcess;
                 preferences.Input = Selected(input);
                 var outSel = Selected(output);
                 if (!String.IsNullOrEmpty(outSel)) preferences.Output = outSel;
-                preferences.CaptureProcess = Selected(sourceMode) == "process";
+                bool outputModeChanged = !String.Equals(prevOutput, preferences.Output, StringComparison.OrdinalIgnoreCase);
+                bool nextCaptureProcess = Selected(sourceMode) == "process";
+                bool sourceListChanged = !String.Equals(prevInput, preferences.Input, StringComparison.OrdinalIgnoreCase) ||
+                                         (prevCaptureProcess != nextCaptureProcess);
+                preferences.CaptureProcess = nextCaptureProcess;
                 int bits;
                 if (Int32.TryParse(Selected(pcmBits), out bits)) preferences.PcmBits = bits;
                 preferences.PcmIntegerMultiple = pcmInteger.Checked;
                 if (!preferences.IsPcm || !preferences.PcmIntegerMultiple)
                     preferences.Family = Selected(family);
-                if (preferences.Output == "native") preferences.Driver = Selected(endpoint);
-                else preferences.Endpoint = Selected(endpoint);
-                if (preferences.Input == "loopback")
+                if (!outputModeChanged)
+                {
+                    if (preferences.Output == "native") preferences.Driver = Selected(endpoint);
+                    else preferences.Endpoint = Selected(endpoint);
+                }
+                var chosenDsdOrder = Selected(asioDsdOrder);
+                if (!String.IsNullOrEmpty(chosenDsdOrder)) preferences.AsioDsdOrder = chosenDsdOrder;
+                var chosenAsioUnits = Selected(asioBufferUnits);
+                if (!String.IsNullOrEmpty(chosenAsioUnits)) preferences.AsioBufferUnits = chosenAsioUnits;
+                if (preferences.Input == "loopback" && !sourceListChanged)
                 {
                     if (preferences.CaptureProcess) preferences.CaptureApp = Selected(source);
                     else preferences.CaptureEndpoint = Selected(source);
@@ -1167,6 +1216,8 @@ namespace AurallisCore.Desktop
             endpoint.SelectedIndexChanged += (s, e) => OnFieldChanged(false, false, false);
             family.SelectedIndexChanged += (s, e) => OnFieldChanged(false, false, false);
             pcmBits.SelectedIndexChanged += (s, e) => OnFieldChanged(false, false, false);
+            asioDsdOrder.SelectedIndexChanged += (s, e) => OnFieldChanged(false, false, false);
+            asioBufferUnits.SelectedIndexChanged += (s, e) => OnFieldChanged(false, false, false);
             buffer.ValueChanged += (s, e) => OnFieldChanged(false, false, false);
             gpuToggle.CheckedChanged += (s, e) => OnFieldChanged(false, false, false);
             gpuDevice.SelectedIndexChanged += (s, e) => OnFieldChanged(false, false, false);

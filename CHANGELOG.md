@@ -2,6 +2,30 @@
 
 All notable changes to **Aurallis Core** are documented here.
 
+## [1.2.6] — Native ASIO DSD Playback Hardening, Compatibility Options & Output Mode Switch Fix
+
+### English
+- **Native ASIO DSD Playback Hardening**:
+  - Strictly verifies `kAsioSetIoFormat` transitions (`FormatType == kASIODSDFormat` + `kAsioGetIoFormat` read-back) and re-checks `getChannelInfo()` after `createBuffers()` to automatically follow drivers whose DSD sample type (`LSB1`/`MSB1`) settles after buffer allocation.
+  - Added ~70 ms of pure DSD silence pre-roll (`0x69`/`0x96`, excluded from underrun counts) immediately after `start()` so discrete 1-bit DACs and XMOS receivers lock cleanly before audio begins.
+  - Restores `kASIOPCMFormat` on clean teardown, expands startup & `--diagnose` telemetry (`min/max/gran`, `ms/buf`, `ch0/1 type`, `outFmt`/`getFmt`), and warns when bit-unit buffer duration is unusually short (`< 0.35 ms`).
+- **Native ASIO DSD Compatibility Options (`Settings` & CLI)**:
+  - Added **`ASIO Native DSD Bit Order (Compat)`** (`--asio-dsd-order`: `auto`, `msb1`, `lsb1`, `msb1-bswap32`, `lsb1-bswap32`) and **`ASIO DSD Buffer Units (Compat)`** (`--asio-units`: `bits`, `bytes`) in **Settings → I/O & Format Details** (active in DSD + Native ASIO mode) and included them in diagnostic reports.
+- **Bug Fix — Output Mode Switch (`Native ASIO` ↔ `DoP / WASAPI`)**:
+  - Fixed an issue where switching Output Mode from `Native ASIO` to `WASAPI Exclusive DoP` or `WASAPI PCM` overwrote the WASAPI output endpoint with the previously selected ASIO driver name (`WASAPI endpoint not found`). Existing affected configurations are also automatically healed on load.
+
+### 日本語
+- **Native ASIO DSD 再生の堅牢化**：
+  - `kAsioSetIoFormat` 呼び出し後の `FormatType == kASIODSDFormat` 確認と `kAsioGetIoFormat` 読み戻し検証を追加し、`createBuffers()` 後の `getChannelInfo()` 再確認によってバッファ生成後に `LSB1`/`MSB1` 申告が変化するドライバへ自動追従するようにしました。
+  - 再生開始（`start()`）直後に約 70 ms の純粋な DSD 無音プリロール（`0x69`/`0x96`・アンダーラン非加算）を送出し、ディスクリート 1-bit DAC や XMOS レシーバーのロック安定性を向上させました。
+  - 終了時の `kASIOPCMFormat` 復帰、開始ログおよび `--diagnose` 出力の拡張（`min/max/gran`・`ms/buf`・`ch0/1 type`・`outFmt`/`getFmt`）、異常短バッファ（`< 0.35 ms`）時の `--asio-units bytes` 案内を追加しました。
+- **Native ASIO DSD 互換性オプション（詳細設定 UI & CLI）**：
+  - **`詳細設定 → 入出力・フォーマット詳細`** に **`ASIO Native DSD ビット配列（互換設定）`**（`--asio-dsd-order`: `auto` / `msb1` / `lsb1` / `msb1-bswap32` / `lsb1-bswap32`）および **`ASIO DSD バッファ単位（互換設定）`**（`--asio-units`: `bits` / `bytes`）を追加しました（DSD＋Native ASIO 時のみ有効・診断レポート出力対応）。
+- **不具合修正 — 出力方式切替時の WASAPI 出力先上書き**：
+  - `Native ASIO` から `WASAPI排他 DoP` / `WASAPI PCM` へ切り替えた際に旧 ASIO ドライバ名が WASAPI 出力先へ誤保存されて `WASAPI endpoint not found` となる不具合を修正しました（既に該当状態となった設定ファイルも読み込み時に自動修復されます）。
+
+---
+
 ## [1.2.5] — Aurallis7 Multi-Core Acceleration, Unlimited Folder Tracks & Responsive Player Layout
 
 ### English

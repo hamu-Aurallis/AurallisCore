@@ -155,6 +155,7 @@ struct Settings {
     bool trellis_force_ecores=false,test_trellis_segments=false;
     unsigned modulator_limit=512;
     bool gpu=false,help=false,list=false,list_tsv=false,profiles=false,probe=false,diagnose=false,bench=false,self_test=false,dsp_test=false,asio_bytes=false,asio_specified=false;
+    AsioDsdOrder asio_dsd_order=AsioDsdOrder::auto_detect;
     std::wstring module;
 
     unsigned base(unsigned pcm) const {
@@ -282,6 +283,15 @@ Settings arguments(int argc,wchar_t** argv) {
             const auto units=value();
             if (units!=L"bits" && units!=L"bytes") throw std::runtime_error("Use bits or bytes for --asio-units");
             s.asio_bytes=units==L"bytes";
+        }
+        else if (key==L"--asio-dsd-order") {
+            const auto order=value();
+            if (order==L"auto") s.asio_dsd_order=AsioDsdOrder::auto_detect;
+            else if (order==L"msb1") s.asio_dsd_order=AsioDsdOrder::msb1;
+            else if (order==L"lsb1") s.asio_dsd_order=AsioDsdOrder::lsb1;
+            else if (order==L"msb1-bswap32") s.asio_dsd_order=AsioDsdOrder::msb1_bswap32;
+            else if (order==L"lsb1-bswap32") s.asio_dsd_order=AsioDsdOrder::lsb1_bswap32;
+            else throw std::runtime_error("Use auto, msb1, lsb1, msb1-bswap32 or lsb1-bswap32 for --asio-dsd-order");
         } else throw std::runtime_error("Unknown option. Use --help.");
     }
     if (s.dac!=L"generic")
@@ -330,7 +340,7 @@ Settings arguments(int argc,wchar_t** argv) {
 }
 
 void usage() {
-    std::cout<<R"help(Aurallis Core 1.2.5 (Windows x64)
+    std::cout<<R"help(Aurallis Core 1.2.6 (Windows x64)
   --list                    List ASIO drivers, WASAPI endpoints and FP64 GPUs
   --profiles                List filter, modulator and PCM shaper IDs
   --probe                   Check selected ASIO DSD/PCM rate without streaming
@@ -366,6 +376,8 @@ void usage() {
   --cuda / --gpu            Enable GPU FP64 polyphase and long-tier FDL (CUDA / OpenCL)
   --gpu-device "selector"   Select GPU ("auto", "cuda:0", "opencl:0", "Radeon", "Arc", etc.)
   --asio-driver "name"      Hardware ASIO driver name
+  --asio-dsd-order auto     Native ASIO DSD bit order override (auto|msb1|lsb1|msb1-bswap32|lsb1-bswap32)
+  --asio-units bits|bytes   Native ASIO DSD buffer size units (default bits)
   --output-device "id"      WASAPI exclusive output endpoint ID or name substring
   --capture-device "id"     Loopback source endpoint (default: Windows default)
   --capture-pid 1234        Process loopback instead of endpoint loopback
@@ -658,7 +670,9 @@ bool is_transient_dac_error(const std::string& raw) {
     const auto has=[&](std::string_view sub){ return lower.find(sub)!=std::string::npos; };
     if (has("at requested dsd rate") || has("at requested pcm rate") ||
         has("different dsd rate") || has("different pcm rate") ||
-        has("set native dsd mode") || has("unsupported asio") ||
+        has("set native dsd mode") || has("rejected native dsd") ||
+        has("remained outside native dsd") || has("unsupported asio") ||
+        has("changed to non-dsd") ||
         has("dop carrier") || has("driver not found") ||
         has("select a hardware asio") || has("use separate loopback"))
         return false;
@@ -1243,7 +1257,7 @@ private:
                 const auto tail_reserve=(s_.one.fft_taps || s_.nx.fft_taps)?size_t(out_rate_)*5/8:0;
                 queue_=std::make_unique<DsdQueue>(target_+out_rate_/4+tail_reserve);
                 try {
-                    output_=s_.output==L"native"?open_native(s_.asio,out_rate_,*queue_,s_.asio_bytes)
+                    output_=s_.output==L"native"?open_native(s_.asio,out_rate_,*queue_,s_.asio_bytes,s_.asio_dsd_order)
                                                  :open_dop(s_.playback,out_rate_,*queue_);
                 } catch (const std::exception& ex) {
                     if (s_.auto_reconnect && is_transient_dac_error(ex.what())) {
@@ -1766,7 +1780,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         if (s.diagnose) {
             std::cout<<"=== Engine Environment ===\n"
-                     <<"Version : 1.2.5\n"
+                     <<"Version : 1.2.6\n"
                      <<"AVX-512 : "<<(trellis_avx512_available()?"available":"not available")<<"\n";
             print_gpus(false);
             std::cout<<"\n=== Audio Devices ===\n";
