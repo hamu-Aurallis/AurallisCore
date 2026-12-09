@@ -12,7 +12,11 @@
 
 **Aurallis Core** is an open-source (GPLv3) Windows real-time audio DSP engine, **built-in direct FP64 music player**, and bit-perfect virtual ASIO driver. Play local audio files directly through the integrated **`Aurallis Core Player` (`PLAYER` tab)** — or receive stereo PCM from external players such as Qobuz, foobar2000, or Roon via the virtual ASIO driver or WASAPI Loopback — shape your sound with a full **64-bit FP64 Pre-DSP suite** (12-band PEQ, ISO 226 Dynamic Loudness, WAV Convolution, BS2B / Advanced ITD Crossfeed, and NOS Sinc Compensation), and perform studio-grade **1-bit DSD modulation (up to DSD512)** or **high-precision PCM upsampling (up to 705.6 / 768 kHz)** directly to your USB DAC via Native ASIO or WASAPI Exclusive.
 
-![Aurallis Core 1.2.5 Main Interface](docs/images/aurallis-main-en.png)
+![Aurallis Core — HOME (Signal Path, 32-Band Spectrum Analyzer & FP64 Digital Volume)](docs/images/aurallis-home.jpg)
+
+![Aurallis Core — PEQ / DSP (12-Band Parametric EQ, ITD Crossfeed, ISO 226 Loudness & FP64 Convolution)](docs/images/aurallis-peq-dsp.jpg)
+
+![Aurallis Core — PLAYER (Built-In Direct FP64 Music Player)](docs/images/aurallis-player.jpg)
 
 ---
 

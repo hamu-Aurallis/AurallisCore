@@ -12,7 +12,11 @@
 
 **Aurallis Core** は、内蔵のダイレクト音楽プレーヤー（**`Aurallis Core Player` / `PLAYER` タブ**）でローカル音源を直接再生したり、Qobuz・foobar2000 などの外部プレーヤーから仮想 ASIO ドライバ／WASAPI ループバック経由でステレオ PCM をビットパーフェクトに受け取り、全段 64-bit 浮動小数点（FP64）の **Pre-DSP（12 バンド PEQ・ISO 226 ラウドネス・WAV コンボリューション・BS2B / ITD クロスフィード・NOS 補償）**、**最高品位 1 ビット DSD 変換（最大 DSD512）** または **最大 705.6 / 768 kHz 高精細 PCM アップサンプリング** を行って USB DAC へ送り出す、Windows 向けオープンソース（GPLv3）のリアルタイム・オーディオ処理ソフトです。
 
-![Aurallis Core 1.2.5 メイン画面](docs/images/aurallis-main-ja.png)
+![Aurallis Core — HOME（シグナルパス・32バンドスペアナ・FP64高精度デジタルボリューム）](docs/images/aurallis-home.jpg)
+
+![Aurallis Core — PEQ / DSP（12バンドPEQ・ITDクロスフィード・ISO 226ラウドネス・FP64コンボリューション）](docs/images/aurallis-peq-dsp.jpg)
+
+![Aurallis Core — PLAYER（内蔵ダイレクトFP64音楽プレーヤー）](docs/images/aurallis-player.jpg)
 
 ---
 
