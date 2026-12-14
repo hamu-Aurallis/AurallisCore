@@ -1,16 +1,16 @@
-# Aurallis Core 1.2.6
+# Aurallis Core 1.3.0
 
 **[English (README.md)](README.md)** | **日本語**
 
-[![Version](https://img.shields.io/badge/release-v1.2.6-d4b06c?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v1.3.0-d4b06c?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1b2434?style=flat-square)](#動作要件)
 [![License](https://img.shields.io/badge/license-GPLv3-34d399?style=flat-square)](LICENSE)
 [![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64-7ab2f5?style=flat-square)](#aurallis-core-が追求した技術とこだわり)
 [![BOOTHで支援](https://img.shields.io/badge/support-BOOTH-fc4d50?style=flat-square)](https://hamu-aurallis.booth.pm/)
 
-**PC の圧倒的な FP64 演算力で、DAC の限界を引き出すリアルタイム DSP エンジン ＆ 内蔵ダイレクト FP64 音楽プレーヤー。**
+**PC の圧倒的な FP64 演算力で、DAC の限界を引き出すリアルタイム DSP エンジン・Aurallis Organic Engine ＆ 内蔵ダイレクト FP64 音楽プレーヤー。**
 
-**Aurallis Core** は、内蔵のダイレクト音楽プレーヤー（**`Aurallis Core Player` / `PLAYER` タブ**）でローカル音源を直接再生したり、Qobuz・foobar2000 などの外部プレーヤーから仮想 ASIO ドライバ／WASAPI ループバック経由でステレオ PCM をビットパーフェクトに受け取り、全段 64-bit 浮動小数点（FP64）の **Pre-DSP（12 バンド PEQ・ISO 226 ラウドネス・WAV コンボリューション・BS2B / ITD クロスフィード・NOS 補償）**、**最高品位 1 ビット DSD 変換（最大 DSD512）** または **最大 705.6 / 768 kHz 高精細 PCM アップサンプリング** を行って USB DAC へ送り出す、Windows 向けオープンソース（GPLv3）のリアルタイム・オーディオ処理ソフトです。
+**Aurallis Core** は、内蔵のダイレクト音楽プレーヤー（**`Aurallis Core Player` / `PLAYER` タブ**）でローカル音源を直接再生したり、Qobuz・foobar2000 などの外部プレーヤーから仮想 ASIO ドライバ／WASAPI ループバック経由でステレオ PCM をビットパーフェクトに受け取り、全段 64-bit 浮動小数点（FP64）の **Pre-DSP（12 バンド PEQ・ISO 226 ラウドネス・WAV コンボリューション・BS2B / ITD クロスフィード・NOS 補償）**、16× オーバーサンプリング段で動作する出力段アナログモデリング **「Aurallis Organic Engine」**、そして **最高品位 1 ビット DSD 変換（最大 DSD512）** または **最大 705.6 / 768 kHz 高精細 PCM アップサンプリング** を行って USB DAC へ送り出す、Windows 向けオープンソース（GPLv3）のリアルタイム・オーディオ処理ソフトです。
 
 ![Aurallis Core — HOME（シグナルパス・32バンドスペアナ・FP64高精度デジタルボリューム）](docs/images/aurallis-home.jpg)
 
@@ -30,6 +30,7 @@
   - 定常音は −220 dB 級の超高解像を維持したまま、ドラムや撥弦のアタック瞬間だけ無リンギング・ガウス経路へゼロ位相で切り替わる **非 LTI 過渡適応ハイブリッドフィルター**（`aura-analog-adaptive-transient`）。
   - 419 万タップの超長尺 Sinc を低遅延で畳み込む **NUPOLS 非均一分割 FFT 畳み込み**（`aura-sinc-4m-nupols`、阻止域 **`−252.1 dB`**）。
 - **先読みビーム探索トレリス変調器 `Aurallis7`（AVX-512・純 AVX2 ハイブリッド・マルチコア高速化対応）**：1 サンプル先の誤差だけを見る従来の貪欲 ΔΣ 変調器とは異なり、最大 8 本の候補パスを並列追跡しながら **48〜64 ビット先の未来を見通して最適な 1 ビット列を選抜**。可聴帯域ダイナミックレンジ **229 dB 超**・ノイズフロア変調（NFM）**1 dB 未満**・過負荷リセット 0 回を実時間達成します。純 AVX2 命令のみで動作するハイブリッド版 **`Aurallis7-256-AVX2`（2.91x）**・**`Aurallis7-512-AVX2`（1.39x）** に加え、オプトイン式の **100% 無改変パリティ整合マルチコア高速化**（`4 / 6 / 8` スレッド）により DSD512 変換速度を約 2 倍（`Aurallis7-512-super` `2.05〜2.11x` / `Aurallis7-512-avx2` `2.34x`）へ引き上げられます。
+- **出力段アナログモデリング「Aurallis Organic Engine」（`HOME` → `サウンドコントロール` 統合デッキ・v1.3.0 新搭載）**：DSD 時 16× グリッド（`705.6 / 768 kHz`）・PCM 時 `176.4 kHz` 以上で動作する全段 64-bit FP64 の直列 $C^\infty$ 出力段モデル（OFF 時および `176.4 kHz` 未満 PCM はビット完全バイパス、20 ms クリックレス切替）。**`aura-tube-warm`**（直熱三極管 SET 真空管風）・**`aura-tube-rich`**（A級パワー真空管＋大型鉄芯トランス風）・**`aura-classa-pure`**（ディスクリート純A級半導体アンプ風）の 3 トポロジーに加え、2 次ミラー容量高域 IMD 保護・出力トランス磁気飽和・カソード／B+ 電源呼吸・ON/OFF 可能な微細アナログ質感（`質感 ON / フラット 0.00 dB`）を搭載。8 位相エイリアシング **`−308.08 dBFS`**（768 kHz MAX）・CCIF 混変調 **`−112.17 dBFS`**・DSD512 速度低下ゼロを実測達成しています。
 - **64-bit FP64 Pre-DSP（`PEQ / DSP` タブ・ADI-2 スタイル専用画面）**：12 バンド パラメトリック EQ（10 プリセット枠・自動プリアンプ・Equalizer APO / AutoEQ `.txt`＆XML 読込/書出）、ボリューム連動 **ISO 226 ダイナミック・ラウドネス補正**（基準音量 `Vol-Ref` 以下 20 dB 区間で滑らかに自動補正・基準以上は完全バイパス）、64-bit 分割 FFT WAV コンボリューション（入力レート自動 FP64 リサンプリング）、切替式 10 段階 **BS2B 標準 / ITD 付き高度クロスフィード**（2 次頭部回折＋4 点エルミート分数遅延 `180〜315 µs`・モノラル低域 0.0 dB 維持）、**NOS DAC 用 65 タップ直線位相逆 Sinc FIR（`NOS補償`）**、L/R バランス（`-6〜+6 dB` 減衰専用）、極性反転（180°）を 12 ms クロスフェードのリアルタイム切替対応で統合。
 - **内蔵ダイレクト FP64 音楽プレーヤー（`Aurallis Core Player` / `PLAYER` タブ）**：仮想ドライバを経由せず **WAV**（8/16/24/32-bit PCM ＆ 32/64-bit float）/ **AIFF/AIFC** / **DSF（DSD64〜512）** / **FLAC** / **MP3** / **M4A (ALAC/AAC)** / **WMA** / **OGG** を全段 FP64 パイプラインへ直結再生。ジャケットタイル式アルバム一覧（`Hi-Res` バッジ）・大ジャケット詳細画面（`戻る` ボタン＆マウス戻る対応）・アルバム区切り曲一覧・ジャケット付きプレイリスト（`⋮` メニュー＆編集モード時 `＝` ドラッグ曲順編集・M3U/M3U8 対応）・UTF-8 / Shift-JIS / EUC-JP 等マルチ文字コード自動判別を搭載。
 - **最大 705.6 / 768 kHz PCM＋15 次マルチビット・ノイズシェーパー**：DSD 非対応 DAC や PCM 派のリスナーにも、同じ全フィルターと 24-bit 出力で **225.7 dB DR** を実現する 15 次シェーパー（`shaper-15`）を提供します。
@@ -46,7 +47,7 @@
 | **[REFERENCE_DSP.md](REFERENCE_DSP.md)** | 独自 `aura-*` フィルター・`Aurallis7` トレリス変調器・GPU／QoS 設計の技術仕様と実測監査データ |
 | **[FILTERS.md](FILTERS.md)** | 汎用多相 Sinc（`casc-sinc-*`）・長大 FFT Sinc（`sinc-64k〜4m`）・1 ループ ΔΣ 変調器の仕様 |
 | **[README.txt](README.txt)** | メモ帳でもすぐ読める簡易導入・操作ガイド |
-| **[CHANGELOG.md](CHANGELOG.md)** | リリース履歴・v1.2.6 変更内容 |
+| **[CHANGELOG.md](CHANGELOG.md)** | リリース履歴・v1.3.0 変更内容 |
 
 ### ファイル構成
 
@@ -75,7 +76,7 @@
 
 ### ステップ 1：ZIP を移動しないフォルダーへ展開する
 
-1. **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** から `AurallisCore-1.2.6-win-x64.zip` をダウンロードし、**右クリック →「プロパティ」** を開いて下部に「許可する」が出ていればチェックを入れて **「OK」** を押します。
+1. **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** から `AurallisCore-1.3.0-win-x64.zip` をダウンロードし、**右クリック →「プロパティ」** を開いて下部に「許可する」が出ていればチェックを入れて **「OK」** を押します。
 2. `C:\Tools\AurallisCore` や `ドキュメント\AurallisCore` など、**あとから場所を移動しないフォルダー** へ展開します。
    - ※仮想ドライバーを登録すると `bin\AurallisCoreDriver.dll` の絶対パスが Windows へ記録されます。展開先をあとから移動した場合は、再登録を行ってください。
 

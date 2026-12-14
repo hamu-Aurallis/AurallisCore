@@ -354,7 +354,11 @@ std::vector<double> interpolation_impulse(Filter f,unsigned input_rate,unsigned 
 
 struct Converter::Impl {
     explicit Impl(DspOptions o) : options(o) {
-        const auto intermediate=validate(o);
+        const auto intermediate_rate=validate(o);
+        if (!valid_amp_options(o.amp)) throw std::invalid_argument("Invalid tube amplifier settings");
+        intermediate=intermediate_rate;
+        amp_supported=!o.pcm_output || o.pcm_output_rate>=AmpOptions::minimum_pcm_rate;
+        amp_rate=o.pcm_output?intermediate:std::max(intermediate,o.base_rate*16u);
         init_volume_db=o.volume_db;
         output_sample_rate=o.pcm_output?double(o.pcm_output_rate):double(o.base_rate)*double(o.multiplier);
         const auto gain=(o.drive/.4)*std::pow(10.,o.volume_db/20.);
@@ -397,11 +401,23 @@ struct Converter::Impl {
                 nonuniform_delay=double(o.filter.fft_taps/2)/current_rate;
                 nonuniform_taps=o.filter.fft_taps;
             }
+            if (!o.pcm_output && current_rate>=o.base_rate*16u && uint64_t(current_rate)*10<uint64_t(intermediate)*9) {
+                amp_in_before_grid=true;
+                before_amp_index=0;
+                amp_rate=current_rate;
+            }
             for (;uint64_t(current_rate)*10<uint64_t(intermediate)*9;current_rate*=2) {
                 const unsigned ratio=std::max(1u,current_rate/o.input_rate);
                 const unsigned pairs=analog_short?analog_grid_pairs(ratio):reference_grid_pairs(ratio);
                 before_grid.emplace_back(pairs,analog_short?16.:24.);
                 before_delay=2*before_delay+2*pairs;
+                const unsigned next_rate=current_rate*2;
+                if (!o.pcm_output && !amp_in_before_grid && next_rate>=o.base_rate*16u &&
+                    uint64_t(next_rate)*10<uint64_t(intermediate)*9) {
+                    amp_in_before_grid=true;
+                    before_amp_index=before_grid.size();
+                    amp_rate=next_rate;
+                }
             }
             nonuniform_delay+=double(before_delay)/current_rate;
             if (current_rate!=intermediate || o.adaptive_clock) {
@@ -424,6 +440,7 @@ struct Converter::Impl {
         } else {
             primary=std::make_unique<Resampler>(o,intermediate);
         }
+        tube_stage=std::make_unique<TubeAmpStage>(amp_rate,amp_supported?o.amp:AmpOptions{});
         if (o.pcm_output) {
             pcm_quantizer=std::make_unique<PcmQuantizer>(o.pcm_output_rate,o.pcm_bits,o.pcm_shaper,gain);
         } else {
@@ -441,6 +458,11 @@ struct Converter::Impl {
         }
     }
     DspOptions options;
+    unsigned intermediate=0,amp_rate=0;
+    bool amp_supported=false,amp_in_before_grid=false;
+    size_t before_amp_index=0;
+    std::unique_ptr<TubeAmpStage> tube_stage;
+    std::vector<Frame> amp_scratch;
     std::unique_ptr<Resampler> primary;
     std::unique_ptr<PartitionedFir> long_fir;
     std::unique_ptr<NonuniformFir> nonuniform;
@@ -468,7 +490,7 @@ struct Converter::Impl {
     uint64_t delivered=0;
     double last_ppm=0;
     double total_fir_sec=0.;
-    double stage_fir_sec=0., stage_pre_dsp_sec=0., stage_mod_wait_sec=0.;
+    double stage_fir_sec=0., stage_amp_sec=0., stage_pre_dsp_sec=0., stage_mod_wait_sec=0.;
     double live_peak_fallback=0.;
     std::vector<BytePair> tail;
     std::vector<PcmFrame32> pcm_tail;
@@ -547,28 +569,61 @@ struct Converter::Impl {
         return gain_scratch;
     }
 
+    std::span<const Frame> apply_tube_stage(std::span<const Frame> frames) {
+        if (!tube_stage || !tube_stage->active() || frames.empty()) return frames;
+        const auto t0=std::chrono::steady_clock::now();
+        amp_scratch.assign(frames.begin(),frames.end());
+        tube_stage->process(amp_scratch);
+        stage_amp_sec+=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+        return amp_scratch;
+    }
+
     std::span<const Frame> interpolate(std::span<const Frame> frames,double ppm) {
+        const bool tube_active=tube_stage && tube_stage->active();
         if (adaptive_fir) {
             frames=adaptive_fir->run(frames);
-            for (auto& stage:before_grid) frames=stage.run(frames);
+            for (size_t i=0;i<before_grid.size();++i) {
+                if (tube_active && amp_in_before_grid && i==before_amp_index)
+                    frames=apply_tube_stage(frames);
+                frames=before_grid[i].run(frames);
+            }
+            if (tube_active && amp_in_before_grid && before_amp_index==before_grid.size())
+                frames=apply_tube_stage(frames);
             const auto skip=std::min<size_t>(before_delay,frames.size());
             before_delay-=static_cast<unsigned>(skip);
             frames=frames.subspan(skip);
         } else if (nonuniform) {
             frames=nonuniform->run(frames);
-            for (auto& stage:before_grid) frames=stage.run(frames);
+            for (size_t i=0;i<before_grid.size();++i) {
+                if (tube_active && amp_in_before_grid && i==before_amp_index)
+                    frames=apply_tube_stage(frames);
+                frames=before_grid[i].run(frames);
+            }
+            if (tube_active && amp_in_before_grid && before_amp_index==before_grid.size())
+                frames=apply_tube_stage(frames);
             const auto skip=std::min<size_t>(before_delay,frames.size());
             before_delay-=static_cast<unsigned>(skip);
             frames=frames.subspan(skip);
         } else if (long_fir) frames=long_fir->run(frames);
         if (primary) frames=primary->run(frames,ppm);
-        for (auto& stage:stages) frames=stage.run(frames);
+        size_t stage_index=0;
+        if (tube_active && !amp_in_before_grid && !frames.empty()) {
+            for (unsigned rate=intermediate;rate<amp_rate && stage_index<stages.size();rate*=2)
+                frames=stages[stage_index++].run(frames);
+            frames=apply_tube_stage(frames);
+        }
+        for (;stage_index<stages.size();++stage_index) frames=stages[stage_index].run(frames);
         return frames;
     }
 };
 
 Converter::Converter(DspOptions options) : impl(std::make_unique<Impl>(options)) {}
 Converter::~Converter()=default;
+void Converter::set_amp(const AmpOptions& options) {
+    if (!valid_amp_options(options)) throw std::invalid_argument("Invalid tube amplifier settings");
+    if (!impl->amp_supported || !impl->tube_stage) return;
+    impl->tube_stage->set_options(options);
+}
 void Converter::set_volume(double volume_db, bool muted) {
     auto& s=*impl;
     const double clamped=std::clamp(volume_db,-99.0,0.0);
@@ -593,6 +648,7 @@ std::span<const BytePair> Converter::process(std::span<const Frame> input, doubl
             /(8.L*s.options.input_rate*(1+trim*1e-6L));
     }
     const auto t_fir0=std::chrono::steady_clock::now();
+    const auto amp_before=s.stage_amp_sec;
     const auto raw_frames=s.interpolate(input,ppm);
     const auto t_fir1=std::chrono::steady_clock::now();
     const auto frames=s.apply_live_gain(raw_frames);
@@ -606,7 +662,7 @@ std::span<const BytePair> Converter::process(std::span<const Frame> input, doubl
         s.modulation_input.assign(frames.begin(),frames.end());
     }
     const auto t_pre1=std::chrono::steady_clock::now();
-    s.stage_fir_sec+=std::chrono::duration<double>(t_fir1-t_fir0).count();
+    s.stage_fir_sec+=std::chrono::duration<double>(t_fir1-t_fir0).count()-(s.stage_amp_sec-amp_before);
     s.stage_pre_dsp_sec+=std::chrono::duration<double>(t_pre1-t_fir1).count();
     s.total_fir_sec+=std::chrono::duration<double>(t_pre1-t_fir0).count();
     s.result.clear();
@@ -761,6 +817,7 @@ double Converter::mod_busy_seconds() const { return impl->modulation?impl->modul
 StageTimings Converter::stage_timings() const {
     return {
         impl->stage_fir_sec,
+        impl->stage_amp_sec,
         impl->stage_pre_dsp_sec,
         impl->stage_mod_wait_sec,
         impl->modulation?impl->modulation->trellis_seconds(0):0.,

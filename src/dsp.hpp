@@ -1,5 +1,7 @@
 #pragma once
 
+#include "amp_model.hpp"
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -60,10 +62,12 @@ struct DspOptions {
     unsigned trellis_segment_ms=250;    // segment length S (ms)
     unsigned trellis_warmup_ms=25;      // warmup length W (ms)
     bool trellis_force_ecores=false;    // optional E-core affinity for testing
+    AmpOptions amp{};
 };
 
 struct StageTimings {
     double fir_seconds=0.;
+    double amp_seconds=0.;
     double pre_dsp_seconds=0.;
     double mod_wait_seconds=0.;
     double trellis_l_seconds=0.;
@@ -81,6 +85,7 @@ public:
     std::span<const PcmFrame32> process_pcm(std::span<const Frame> input, double ppm = 0);
     std::span<const PcmFrame32> finish_pcm(const std::function<void()>& on_block={});
     void set_volume(double volume_db, bool muted = false);
+    void set_amp(const AmpOptions& options);
     void begin_fade_in(double duration_seconds = 0.015);
     void begin_fade_out(double duration_seconds = 0.015);
     bool gpu_active() const;

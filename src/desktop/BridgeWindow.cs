@@ -15,8 +15,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Aurallis Core")]
 [assembly: AssemblyDescription("Aurallis Core real-time audio upsampling and modulation engine")]
-[assembly: AssemblyVersion("1.2.6.0")]
-[assembly: AssemblyFileVersion("1.2.6.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
 
 namespace AurallisCore.Desktop
 {
@@ -110,6 +110,7 @@ namespace AurallisCore.Desktop
         private readonly Label oneLabel = FieldLabel("1x フィルター（44.1/48kHz）");
         private readonly Label nxLabel = FieldLabel("Nx フィルター（88.2kHz～）");
         private readonly Label modulatorLabel = FieldLabel("DSDモジュレーター");
+        private readonly TubeAmpDeckPanel tubeAmpDeck = new TubeAmpDeckPanel();
 
         // Precision Rotary Volume Dial & Mute
         private readonly RotaryVolumeDial volumeDial = new RotaryVolumeDial();
@@ -336,7 +337,7 @@ namespace AurallisCore.Desktop
                 using (var gp = new Pen(goldLine, Math.Max(1.5f, 1.5f * sc)))
                     g.DrawLine(gp, accentX + 2f, header.Height - 1.5f, accentX + accentW, header.Height - 1.5f);
 
-                // Brand wordmark: A U R A L L I S | C O R E [1.2.6] (fully DPI-aware)
+                // Brand wordmark: A U R A L L I S | C O R E [1.3.0] (fully DPI-aware)
                 using (var brandGold = AurallisTheme.DisplayFont(15.0f, FontStyle.Bold))
                 using (var brandWhite = AurallisTheme.DisplayFont(15.0f, FontStyle.Regular))
                 using (var verFont = AurallisTheme.MonoFont(8.0f))
@@ -510,15 +511,20 @@ namespace AurallisCore.Desktop
                 BackColor = Color.Transparent,
                 Margin = Padding.Empty
             };
-            dspGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
-            dspGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            dspGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46f));
+            dspGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54f));
             for (int r = 0; r < 4; r++) dspGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 25f));
 
             AddField(dspGrid, 0, 0, "出力フォーマット", mode, modeLabel);
             AddField(dspGrid, 1, 0, "DSDレート", rate, rateLabel);
-            AddField(dspGrid, 0, 1, "1x フィルター（44.1/48kHz）", one, oneLabel, 2);
-            AddField(dspGrid, 0, 2, "Nx フィルター（88.2kHz～）", nx, nxLabel, 2);
-            AddField(dspGrid, 0, 3, "DSDモジュレーター", modulator, modulatorLabel, 2);
+            AddField(dspGrid, 0, 1, "1x フィルター（44.1/48kHz）", one, oneLabel, 1);
+            AddField(dspGrid, 0, 2, "Nx フィルター（88.2kHz～）", nx, nxLabel, 1);
+            AddField(dspGrid, 0, 3, "DSDモジュレーター", modulator, modulatorLabel, 1);
+
+            tubeAmpDeck.Dock = DockStyle.Fill;
+            tubeAmpDeck.Margin = new Padding(10, 4, 0, 8);
+            dspGrid.Controls.Add(tubeAmpDeck, 1, 1);
+            dspGrid.SetRowSpan(tubeAmpDeck, 3);
 
             var dspHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
             dspGrid.Dock = DockStyle.None;
@@ -527,7 +533,7 @@ namespace AurallisCore.Desktop
                 if (WindowState == FormWindowState.Minimized || dspHost.ClientSize.Width <= 0 || dspHost.ClientSize.Height <= 0) return;
                 float sc = 1f;
                 using (var g = dspHost.CreateGraphics()) sc = AurallisTheme.DpiScale(g);
-                int maxH = AurallisTheme.S(340f, sc);
+                int maxH = AurallisTheme.S(360f, sc);
                 int gh = Math.Min(dspHost.ClientSize.Height, maxH);
                 int gy = Math.Max(0, (dspHost.ClientSize.Height - gh) / 2);
                 dspGrid.SetBounds(0, gy, dspHost.ClientSize.Width, gh);
@@ -1000,6 +1006,8 @@ namespace AurallisCore.Desktop
             if (peqDspView != null) peqDspView.ApplyLanguage();
             if (settingsView != null) settingsView.ApplyLanguage();
             if (playerView != null) playerView.ApplyLanguage();
+            tubeAmpDeck.ApplyLanguage();
+            tubeAmpDeck.SyncFromPreferences(preferences);
             if (layoutFooterAction != null) layoutFooterAction();
 
             populating = true;
@@ -1052,6 +1060,7 @@ namespace AurallisCore.Desktop
                 volumeDial.SetValueSilent(vol);
                 UpdateVolumeReadout();
                 UpdateDependent();
+                tubeAmpDeck.SyncFromPreferences(preferences);
             }
             finally { populating = false; }
             UpdateEnabled();
@@ -1134,6 +1143,7 @@ namespace AurallisCore.Desktop
             }
             rate.AccessibleName = rateLabel.Text;
             RefreshModulators();
+            tubeAmpDeck.SyncFromPreferences(preferences);
 
             // Auto-select first hardware driver/endpoint if empty
             if (preferences.Output == "native" && String.IsNullOrWhiteSpace(preferences.Driver) && devices.Drivers.Count > 0)
@@ -1151,6 +1161,7 @@ namespace AurallisCore.Desktop
             one.Enabled = liveEdit;
             nx.Enabled = liveEdit;
             modulator.Enabled = liveEdit;
+            tubeAmpDeck.Enabled = liveEdit;
             volumeDial.Enabled = liveEdit;
             muteBtn.Enabled = liveEdit;
             UpdateVolumeReadout();
@@ -1239,6 +1250,7 @@ namespace AurallisCore.Desktop
             };
             volumeDial.MuteToggled += (s, e) => ToggleMute();
             muteBtn.Click += (s, e) => ToggleMute();
+            tubeAmpDeck.SettingsChanged += (s, e) => OnTubeAmpChanged();
 
             startBtn.Click += (s, e) => StartSession();
             stopBtn.Click += (s, e) => StopSession();
@@ -1261,6 +1273,18 @@ namespace AurallisCore.Desktop
                 UpdateEnabled();
             };
             healthTimer.Start();
+        }
+
+        private void OnTubeAmpChanged()
+        {
+            tubeAmpDeck.WriteToPreferences(preferences);
+            if (active && !stopping)
+            {
+                engine.SendCommand("amp " + preferences.AmpArguments);
+                log.Write("LIVE", "TubeAmp -> " + preferences.AmpArguments);
+            }
+            UpdateDisplay();
+            Changed();
         }
 
         private void OnDspSettingsChanged()
@@ -1453,9 +1477,12 @@ namespace AurallisCore.Desktop
 
             string hr = preferences.SafeHeadroom ? "SafeHeadroom ON" : "SafeHeadroom OFF";
             string preSum = (active && !String.IsNullOrEmpty(livePreDspInfo)) ? livePreDspInfo : dspSettings.Summary();
-            statusDisplay.ProtectionInfo = String.IsNullOrEmpty(preSum)
-                ? (hr + " · " + L10n.T("Pre-DSP バイパス", "Pre-DSP Bypass"))
-                : (hr + " · " + preSum);
+            bool tubeActive = preferences.AmpEnabled && !(preferences.IsPcm && preferences.PcmMaxRate < 176400);
+            var protParts = new List<string> { hr };
+            if (tubeActive) protParts.Add(preferences.AmpMode);
+            if (!String.IsNullOrEmpty(preSum)) protParts.Add(preSum);
+            else if (!tubeActive) protParts.Add(L10n.T("Pre-DSP バイパス", "Pre-DSP Bypass"));
+            statusDisplay.ProtectionInfo = String.Join(" · ", protParts);
             statusDisplay.LiveSpeedX = (active && currentStateKind == "playing") ? liveSpeedX : 0.0;
             statusDisplay.LiveGrActive = false;
 
@@ -1544,6 +1571,7 @@ namespace AurallisCore.Desktop
                 sb.AppendLine("DSD Rate      : DSD" + preferences.Rate + " / Family=" + preferences.Family + " / Mod=" + preferences.SelectedModulator);
                 sb.AppendLine("PCM Settings  : MaxRate=" + preferences.PcmMaxRate + " / IntMult=" + preferences.PcmIntegerMultiple + " / Bits=" + preferences.PcmBits + " / Shaper=" + preferences.PcmShaper);
                 sb.AppendLine("Filters       : 1x=" + preferences.One + " / Nx=" + preferences.Nx);
+                sb.AppendLine("Tube Amp      : Enabled=" + preferences.AmpEnabled + " / Mode=" + preferences.AmpMode + " / Drive=" + preferences.AmpDrive + "% / Iron=" + preferences.AmpIron + "% / Harmonic=" + preferences.AmpHarmonic + "% / Voicing=" + preferences.AmpVoicing);
                 sb.AppendLine("DSP Options   : Volume=" + preferences.VolumeDb.ToString("0.0", CultureInfo.InvariantCulture) + " dB (Muted=" + muted + ") / Buffer=" + preferences.Buffer + " ms / GPU=" + preferences.Cuda + " (" + preferences.GpuDevice + ") / SafeHeadroom=" + preferences.SafeHeadroom + " / AutoReconnect=" + preferences.AutoReconnect + " / Tray=" + preferences.MinimizeToTray + " / Startup=" + preferences.LaunchAtStartup + " / PreDSP=" + (String.IsNullOrEmpty(dspSettings.Summary()) ? "Bypass" : dspSettings.Summary()));
                 sb.AppendLine("Last Args     : " + engine.LastArguments);
                 sb.AppendLine("Last Error    : " + lastErrorLine);

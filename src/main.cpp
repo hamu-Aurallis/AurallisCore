@@ -156,6 +156,7 @@ struct Settings {
     unsigned modulator_limit=512;
     bool gpu=false,help=false,list=false,list_tsv=false,profiles=false,probe=false,diagnose=false,bench=false,self_test=false,dsp_test=false,asio_bytes=false,asio_specified=false;
     AsioDsdOrder asio_dsd_order=AsioDsdOrder::auto_detect;
+    AmpOptions amp{};
     std::wstring module;
 
     unsigned base(unsigned pcm) const {
@@ -181,6 +182,7 @@ struct Settings {
         o.trellis_segment_ms=trellis_segment_ms;
         o.trellis_warmup_ms=trellis_warmup_ms;
         o.trellis_force_ecores=trellis_force_ecores;
+        o.amp=amp;
         if (mode==L"pcm") {
             o.pcm_output=true;
             o.pcm_output_rate=pcm_target_rate(pcm);
@@ -279,6 +281,17 @@ Settings arguments(int argc,wchar_t** argv) {
         else if (key==L"--trellis-warmup-ms") s.trellis_warmup_ms=integer(value(),0,200);
         else if (key==L"--trellis-ecores") s.trellis_force_ecores=true;
         else if (key==L"--test-trellis-segments") s.test_trellis_segments=true;
+        else if (key==L"--amp") {
+            const auto w=value();
+            std::string raw;
+            raw.reserve(w.size());
+            for (wchar_t ch : w) {
+                if (ch<0x20 || ch>0x7e) throw std::runtime_error("Invalid characters in --amp");
+                raw.push_back(static_cast<char>(ch));
+            }
+            if (!parse_amp_options(raw,s.amp))
+                throw std::runtime_error("Use --amp \"<0|1> <aura-tube-warm|aura-tube-rich|aura-classa-pure> <drive> <iron> <harmonic> <voicing>\"");
+        }
         else if (key==L"--asio-units") {
             const auto units=value();
             if (units!=L"bits" && units!=L"bytes") throw std::runtime_error("Use bits or bytes for --asio-units");
@@ -340,7 +353,7 @@ Settings arguments(int argc,wchar_t** argv) {
 }
 
 void usage() {
-    std::cout<<R"help(Aurallis Core 1.2.6 (Windows x64)
+    std::cout<<R"help(Aurallis Core 1.3.0 (Windows x64)
   --list                    List ASIO drivers, WASAPI endpoints and FP64 GPUs
   --profiles                List filter, modulator and PCM shaper IDs
   --probe                   Check selected ASIO DSD/PCM rate without streaming
@@ -369,6 +382,7 @@ void usage() {
   --live-control            Accept live volume/mute/filter/modulator/predsp commands on stdin
   --auto-reconnect          Automatically wait and reconnect when DAC disconnects or resets
   --predsp-file "path"      Load 64-bit Pre-DSP config (PEQ, WAV convolution, crossfeed, balance)
+  --amp "0 aura-tube-warm 45 40 50 1"  Vacuum Tube Stage (enabled mode drive iron harmonic voicing)
   --headroom-off            Disable the stereo-linked true-peak protection
   --serial-modulation       Measure without overlapping interpolation and modulation
   --no-pcore-pin            Do not restrict DSP threads to P-cores on hybrid CPUs
@@ -493,7 +507,7 @@ void benchmark(const Settings& s) {
     print_dsp_stats(engine);
     std::cout<<" | GPU FDL blocks "<<engine.gpu_fdl_blocks()<<" | checksum "<<guard<<"\n";
     const auto st=engine.stage_timings();
-    std::cout<<"Stages: FIR "<<st.fir_seconds<<" s, pre-DSP "<<st.pre_dsp_seconds
+    std::cout<<"Stages: FIR "<<st.fir_seconds<<" s, amp "<<st.amp_seconds<<" s, pre-DSP "<<st.pre_dsp_seconds
              <<" s, mod-wait "<<st.mod_wait_seconds<<" s, trellis-L "<<st.trellis_l_seconds
              <<" s, trellis-R "<<st.trellis_r_seconds<<" s | proc CPU "<<proc_cpu_sec
              <<" s ("<<(elapsed>0.?proc_cpu_sec/elapsed:0.)<<" cores avg)";
@@ -653,12 +667,15 @@ struct LiveControlState {
     bool suspended=false;
     uint64_t predsp_gen=0;
     PreDspConfig predsp{};
+    uint64_t amp_gen=0;
+    AmpOptions amp{};
 
     explicit LiveControlState(const Settings& s)
         : volume_db(s.volume_db),muted(s.muted),one(s.one),nx(s.nx),
           one_name(s.one_name),nx_name(s.nx_name),mod_name(s.modulator_name),
           pcm_shaper_name(s.pcm_shaper_name),noise(s.noise),pcm_shaper(s.pcm_shaper),
-          seg_threads(s.trellis_segment_threads),seg_ecores(s.trellis_force_ecores) {
+          seg_threads(s.trellis_segment_threads),seg_ecores(s.trellis_force_ecores),
+          amp(s.amp) {
         if (!s.predsp_file.empty()) predsp=PreDspConfig::load_file(s.predsp_file);
     }
 };
@@ -749,9 +766,10 @@ public:
     }
 
     void apply_live_updates(double trim) {
-        bool do_suspend=false,do_resume=false,vol_changed=false,dsp_changed=false,predsp_changed=false;
+        bool do_suspend=false,do_resume=false,vol_changed=false,dsp_changed=false,predsp_changed=false,amp_changed=false;
         double new_vol=s_.volume_db;
         bool new_muted=live_muted_;
+        AmpOptions new_amp=s_.amp;
         Filter new_one=s_.one,new_nx=s_.nx;
         std::string new_one_name=s_.one_name,new_nx_name=s_.nx_name;
         NoiseShaper new_noise=s_.noise;
@@ -795,9 +813,18 @@ public:
                 new_predsp=live_.predsp;
                 predsp_changed=true;
             }
+            if (live_.amp_gen!=applied_amp_gen_) {
+                applied_amp_gen_=live_.amp_gen;
+                new_amp=live_.amp;
+                amp_changed=true;
+            }
         }
         if (do_suspend) enter_suspend();
         if (do_resume) exit_suspend();
+        if (amp_changed) {
+            s_.amp=new_amp;
+            if (converter_) converter_->set_amp(s_.amp);
+        }
         if (vol_changed) {
             s_.volume_db=new_vol;
             live_muted_=new_muted;
@@ -1020,7 +1047,7 @@ private:
     size_t target_=0;
     uint64_t format_bytes_=0;
     uint64_t last_consumed_=0;
-    uint64_t applied_vol_gen_=0,applied_dsp_gen_=0,applied_power_gen_=0,applied_predsp_gen_=0;
+    uint64_t applied_vol_gen_=0,applied_dsp_gen_=0,applied_power_gen_=0,applied_predsp_gen_=0,applied_amp_gen_=0;
     PreDspConfig predsp_cfg_{};
     PreDspProcessor predsp_{};
     Clock::time_point last_progress_=Clock::now();
@@ -1629,6 +1656,13 @@ int stream(const Settings& s) {
                 live.suspended=false;
                 ++live.power_gen;
                 worker.wake();
+            } else if (cmd=="amp" && !arg.empty()) {
+                AmpOptions next{};
+                if (!parse_amp_options(arg,next)) return;
+                std::lock_guard guard(live.lock);
+                live.amp=next;
+                ++live.amp_gen;
+                worker.wake();
             } else if (cmd=="predsp" && !arg.empty()) {
                 const auto* u8b=reinterpret_cast<const char8_t*>(arg.data());
                 const std::filesystem::path p(u8b,u8b+arg.size());
@@ -1780,7 +1814,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         if (s.diagnose) {
             std::cout<<"=== Engine Environment ===\n"
-                     <<"Version : 1.2.6\n"
+                     <<"Version : 1.3.0\n"
                      <<"AVX-512 : "<<(trellis_avx512_available()?"available":"not available")<<"\n";
             print_gpus(false);
             std::cout<<"\n=== Audio Devices ===\n";

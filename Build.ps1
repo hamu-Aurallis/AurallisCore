@@ -47,7 +47,7 @@ $exports = Join-Path $Source 'virtual_asio.def'
 & $Compiler @flags -shared $virtual $exports -o $asio -lole32 -luuid -lwinmm -lavrt
 if ($LASTEXITCODE) { throw 'Virtual ASIO build failed' }
 
-$files = @('main.cpp','dsp.cpp','modulation.cpp','trellis.cpp','fft_fir.cpp','nonuniform_fir.cpp','reference_fir.cpp','cuda_fir.cpp','native.cpp','wasapi.cpp','self_test.cpp') |
+$files = @('main.cpp','amp_model.cpp','dsp.cpp','modulation.cpp','trellis.cpp','fft_fir.cpp','nonuniform_fir.cpp','reference_fir.cpp','cuda_fir.cpp','native.cpp','wasapi.cpp','self_test.cpp') |
     ForEach-Object { Join-Path $Source $_ }
 $wide = New-TemporaryFile
 try {
@@ -64,8 +64,8 @@ $desktop = Join-Path $Source 'desktop'
 $manifest = Join-Path $desktop 'app.manifest'
 $icon = Join-Path $desktop 'aurallis.ico'
 $gui = Join-Path $PSScriptRoot 'AurallisCore.exe'
-$guiSources = @('Strings.cs','DspConfig.cs','Updater.cs','Engine.cs','ThemeControls.cs','PeqDspPanel.cs','AudioTagReader.cs','PlayerPanel.cs','SettingsDialog.cs','BridgeWindow.cs') | ForEach-Object { Join-Path $desktop $_ }
-$cscArgs = @('/nologo','/target:winexe','/platform:x64','/optimize+','/codepage:65001',"/win32manifest:$manifest","/out:$gui",'/r:System.Windows.Forms.dll','/r:System.Drawing.dll')
+$guiSources = @('Strings.cs','DspConfig.cs','Updater.cs','Engine.cs','ThemeControls.cs','TubeAmpPanel.cs','PeqDspPanel.cs','AudioTagReader.cs','PlayerPanel.cs','SettingsDialog.cs','BridgeWindow.cs') | ForEach-Object { Join-Path $desktop $_ }
+$cscArgs = @('/nologo','/warn:4','/target:winexe','/platform:x64','/optimize+','/codepage:65001',"/win32manifest:$manifest","/out:$gui",'/r:System.Windows.Forms.dll','/r:System.Drawing.dll')
 if (Test-Path -LiteralPath $icon) { $cscArgs += "/win32icon:$icon" }
 & $Csc @cscArgs @guiSources
 if ($LASTEXITCODE) { throw 'Desktop settings build failed' }

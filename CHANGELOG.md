@@ -2,6 +2,34 @@
 
 All notable changes to **Aurallis Core** are documented here.
 
+## [1.3.0] — Aurallis Organic Engine (64-bit FP64 Output-Stage Analog Modeling & HOME Deck)
+
+### English
+- **Aurallis Organic Engine (`HOME` → `Sound Control` integrated deck)**:
+  - Added a 64-bit FP64 series output-stage analog modeling engine running at the 16× oversampled grid (`705.6 / 768 kHz` for DSD, `>= 176.4 kHz` for PCM; bit-exact bypass when OFF or on `< 176.4 kHz` PCM, clickless 20 ms live ramps).
+  - Features a 4-stage $C^\infty$ physical chain: series Class-A output stage with 2-pole Miller HF IMD protection, SET/oriented-core low-mid magnetic saturation (30–400 Hz, monotonic `H2 > H3 > H4 > H5`), auto-level-compensated cathode/B+ micro-dynamics (`±0.02 dB` unity gain), and toggleable Cytomic TPT SVF **Analog Voicing** (`Voicing` / strict `0.00 dB` `Flat FR`).
+  - **Three Output Stage Topologies**:
+    - `aura-tube-warm` (Warm SET triode tube — lush H2 warmth and silky vocals)
+    - `aura-tube-rich` (Class-A power tube + heavy iron core — dense 3D body and punch)
+    - `aura-classa-pure` (Discrete pure Class-A solid-state — ultra-low IMD, airy clarity)
+  - Verified `< -300 dBFS` 8-phase aliasing (`-308.08 dBFS` at 768 kHz MAX / `-302.99 dBFS` at 384 kHz MAX), `-112 dBFS` CCIF 19+20 kHz IMD, and virtually zero real-time overhead on DSD512 (`2.55× → 2.56×`).
+- **Tactile HOME Deck UI**:
+  - Embedded directly inside `Sound Control` with master one-click `ON/OFF` power switch, power-linked `Voicing / Flat FR` toggle (auto-locked flat when OFF and restores prior preference on ON), topology-linked vector visuals (`SET` 300B tube / `POWER` KT88 tube / `CLASS A` discrete heatsink module), and 3 machined rotary knobs (`TUBE/IRON/H2↔H3` or `BIAS/BODY/H2↔H3`) with green sweet-spot guides and double-click optimal reset.
+
+### 日本語
+- **Aurallis Organic Engine（64-bit FP64 出力段アナログモデリング）を新搭載**：
+  - 既存 FP64 アップサンプリング経路の 16× グリッド（DSD 時 `705.6 / 768 kHz`、PCM 時 `176.4 kHz` 以上）で動作する直列 $C^\infty$ 出力段モデルを実装しました（OFF 時および `176.4 kHz` 未満 PCM はビット完全バイパス、再生中のライブ切替・調整は 20 ms クリックレス）。
+  - 2 次ミラー容量高域保護により高域の混変調（SMPTE / CCIF IMD）を抑えつつ、30〜400 Hz の出力トランス磁気飽和・有機的な H2/H3 密度・ユニティゲイン補償付きカソード／B+ 電源呼吸・ON/OFF 可能な微細アナログ質感（Cytomic TPT SVF、OFF 時は線形周波数特性 0.00 dB 完全フラット）を実現しています。
+  - **3 つの出力段トポロジー**：
+    - `aura-tube-warm（艶・温かみ）`：直熱三極管 SET 真空管風
+    - `aura-tube-rich（太さ・立体感）`：A級パワー真空管＋大型鉄芯トランス風
+    - `aura-classa-pure（純A級・高透明）`：ディスクリート純A級半導体アンプ風
+  - 8 位相エイリアシング **`-308.08 dBFS`**（768 kHz MAX）・CCIF 19+20 kHz 混変調 **`-112.17 dBFS`**・DSD512 変換速度低下ゼロ（`2.55× → 2.56×`）を達成。
+- **HOME 統合デッキ UI**：
+  - `サウンドコントロール` 右下に一括 ON/OFF 電源スイッチ・電源連動の `質感 ON / フラット` 切替（OFF 時はフラット固定＆操作ロック、再 ON 時に直前設定を自動復帰）・トポロジー連動ビジュアル（`SET` 300B 管 / `POWER` パワー管 / `CLASS A` 純A級半導体）・推奨範囲ガイド＆ダブルクリック最適値リセット付き精密ロータリーノブ 3 基を統合しました。
+
+---
+
 ## [1.2.6] — Native ASIO DSD Playback Hardening, Compatibility Options & Output Mode Switch Fix
 
 ### English

@@ -50,6 +50,12 @@ namespace AurallisCore.Desktop
         public bool PlayerUnlimitedTracks;
         public bool CheckUpdatesOnStartup = true;
         public string Language = "auto";
+        public bool AmpEnabled;
+        public string AmpMode = "aura-tube-warm";
+        public int AmpDrive = 45;
+        public int AmpIron = 40;
+        public int AmpHarmonic = 50;
+        public bool AmpVoicing = true;
 
         internal void Migrate()
         {
@@ -75,6 +81,27 @@ namespace AurallisCore.Desktop
                 AsioDsdOrder = "auto";
             if (AsioBufferUnits != "bits" && AsioBufferUnits != "bytes")
                 AsioBufferUnits = "bits";
+            if (AmpMode == "aura-tube-pure") AmpMode = "aura-classa-pure";
+            if (AmpMode != "aura-tube-warm" && AmpMode != "aura-tube-rich" && AmpMode != "aura-classa-pure")
+                AmpMode = "aura-tube-warm";
+            if (AmpDrive < 0 || AmpDrive > 100) AmpDrive = 45;
+            if (AmpIron < 0 || AmpIron > 100) AmpIron = 40;
+            if (AmpHarmonic < 0 || AmpHarmonic > 100) AmpHarmonic = 50;
+        }
+
+        internal string AmpArguments
+        {
+            get
+            {
+                return String.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "{0} {1} {2} {3} {4} {5}",
+                    AmpEnabled ? 1 : 0,
+                    AmpMode,
+                    AmpDrive,
+                    AmpIron,
+                    AmpHarmonic,
+                    AmpVoicing ? 1 : 0);
+            }
         }
 
         internal bool IsPcm { get { return OutputMode == "pcm"; } }
@@ -176,6 +203,7 @@ namespace AurallisCore.Desktop
                     parts.AddRange(new[] { "--gpu-device", GpuDevice });
             }
             if (!SafeHeadroom) parts.Add("--headroom-off");
+            if (AmpEnabled) parts.AddRange(new[] { "--amp", AmpArguments });
             return String.Join(" ", parts.Select(Engine.Quote));
         }
     }
