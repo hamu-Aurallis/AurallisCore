@@ -87,10 +87,31 @@ Com<IMMDeviceCollection> render_devices(IMMDeviceEnumerator& e) {
     check_hr(e.EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE,&raw),"List active WASAPI render devices");
     return Com<IMMDeviceCollection>(raw);
 }
+Com<IMMDeviceCollection> capture_devices(IMMDeviceEnumerator& e) {
+    IMMDeviceCollection* raw=nullptr;
+    check_hr(e.EnumAudioEndpoints(eCapture,DEVICE_STATE_ACTIVE,&raw),"List active WASAPI capture devices");
+    return Com<IMMDeviceCollection>(raw);
+}
 Com<IMMDevice> device_at(IMMDeviceCollection& c,unsigned i) {
     IMMDevice* raw=nullptr;
     check_hr(c.Item(i,&raw),"Read WASAPI device");
     return Com<IMMDevice>(raw);
+}
+Com<IMMDevice> find_in_collection(IMMDeviceCollection& collection,const std::wstring& requested,bool& duplicate) {
+    unsigned count=0;
+    check_hr(collection.GetCount(&count),"Count WASAPI endpoints");
+    const auto match=lowercase(requested);
+    Com<IMMDevice> found;
+    duplicate=false;
+    for (unsigned i=0;i<count;++i) {
+        auto device=device_at(collection,i);
+        if (lowercase(device_id(*device))==match) return device;
+        if (!match.empty() && lowercase(device_name(*device)).find(match)!=std::wstring::npos) {
+            if (found) duplicate=true;
+            found=std::move(device);
+        }
+    }
+    return found;
 }
 Com<IMMDevice> find_endpoint(const std::wstring& requested) {
     auto e=enumerator();
@@ -100,21 +121,38 @@ Com<IMMDevice> find_endpoint(const std::wstring& requested) {
         return Com<IMMDevice>(raw);
     }
     auto collection=render_devices(*e);
-    unsigned count=0;
-    check_hr(collection->GetCount(&count),"Count playback endpoints");
-    const auto match=lowercase(requested);
-    Com<IMMDevice> found;
     bool duplicate=false;
-    for (unsigned i=0;i<count;++i) {
-        auto device=device_at(*collection,i);
-        if (lowercase(device_id(*device))==match) return device;
-        if (!match.empty() && lowercase(device_name(*device)).find(match)!=std::wstring::npos) {
-            if (found) duplicate=true;
-            found=std::move(device);
-        }
-    }
+    auto found=find_in_collection(*collection,requested,duplicate);
     if (!found || duplicate) throw std::runtime_error("WASAPI endpoint not found or ambiguous. Use --list.");
     return found;
+}
+Com<IMMDevice> find_capture_endpoint(const std::wstring& requested,bool& out_is_loopback) {
+    auto e=enumerator();
+    if (requested.empty() || requested==L"default") {
+        out_is_loopback=true;
+        IMMDevice* raw=nullptr;
+        check_hr(e->GetDefaultAudioEndpoint(eRender,eMultimedia,&raw),"Get default loopback endpoint");
+        return Com<IMMDevice>(raw);
+    }
+    if (requested==L"default-capture") {
+        out_is_loopback=false;
+        IMMDevice* raw=nullptr;
+        check_hr(e->GetDefaultAudioEndpoint(eCapture,eMultimedia,&raw),"Get default capture endpoint");
+        return Com<IMMDevice>(raw);
+    }
+    bool dup_r=false;
+    auto rcol=render_devices(*e);
+    if (auto found=find_in_collection(*rcol,requested,dup_r); found && !dup_r) {
+        out_is_loopback=true;
+        return found;
+    }
+    bool dup_c=false;
+    auto ccol=capture_devices(*e);
+    if (auto found=find_in_collection(*ccol,requested,dup_c); found && !dup_c) {
+        out_is_loopback=false;
+        return found;
+    }
+    throw std::runtime_error("WASAPI input/loopback endpoint not found or ambiguous. Use --list.");
 }
 Com<IAudioClient> activate(IMMDevice& d) {
     IAudioClient* raw=nullptr;
@@ -458,6 +496,7 @@ Com<IAudioClient> activate_process(unsigned pid) {
 
 struct Capture::Impl {
     explicit Impl(const std::wstring& endpoint,unsigned pid) {
+        bool is_loopback=true;
         if (pid) {
             client=activate_process(pid);
             format.wFormatTag=WAVE_FORMAT_PCM;
@@ -467,16 +506,16 @@ struct Capture::Impl {
             format.nBlockAlign=4;
             format.nAvgBytesPerSec=176400;
         } else {
-            auto device=find_endpoint(endpoint);
+            auto device=find_capture_endpoint(endpoint,is_loopback);
             client=activate(*device);
             WAVEFORMATEX* raw=nullptr;
-            check_hr(client->GetMixFormat(&raw),"Read loopback mix format");
+            check_hr(client->GetMixFormat(&raw),"Read WASAPI input mix format");
             mix.reset(raw);
             format=*mix;
         }
 
-        if (format.nChannels!=2 || !supported_pcm(format.nSamplesPerSec))
-            throw std::runtime_error("Loopback requires a stereo mix format at 32–192 kHz");
+        if ((format.nChannels!=1 && format.nChannels!=2) || !supported_pcm(format.nSamplesPerSec))
+            throw std::runtime_error("WASAPI input requires a mono/stereo mix format at 32–192 kHz");
         floating=format.wFormatTag==WAVE_FORMAT_IEEE_FLOAT;
         bool pcm=format.wFormatTag==WAVE_FORMAT_PCM;
         if (format.wFormatTag==WAVE_FORMAT_EXTENSIBLE && format.cbSize>=22 && mix) {
@@ -486,15 +525,15 @@ struct Capture::Impl {
         }
         if ((floating && format.wBitsPerSample!=32)
             || (!floating && (!pcm || (format.wBitsPerSample!=16 && format.wBitsPerSample!=24 && format.wBitsPerSample!=32))))
-            throw std::runtime_error("Unsupported WASAPI PCM loopback format");
-        constexpr DWORD flags=AUDCLNT_STREAMFLAGS_LOOPBACK|AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+            throw std::runtime_error("Unsupported WASAPI PCM input format");
+        const DWORD flags=(is_loopback?AUDCLNT_STREAMFLAGS_LOOPBACK:0u)|AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
         check_hr(client->Initialize(AUDCLNT_SHAREMODE_SHARED,flags,0,0,mix?mix.get():&format,nullptr),
-            "Initialize WASAPI loopback");
+            is_loopback?"Initialize WASAPI loopback":"Initialize WASAPI capture");
         event.value=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         if (!event) throw std::runtime_error("Create WASAPI capture event");
         check_hr(client->SetEventHandle(event),"Set WASAPI capture event");
         capture=service<IAudioCaptureClient>(*client);
-        check_hr(client->Start(),"Start WASAPI loopback");
+        check_hr(client->Start(),is_loopback?"Start WASAPI loopback":"Start WASAPI capture");
     }
     ~Impl() { client->Stop(); }
 
@@ -531,7 +570,13 @@ struct Capture::Impl {
             const unsigned bytes=format.wBitsPerSample/8;
             for (unsigned i=0;i<count;++i) {
                 const auto at=silent?nullptr:data+i*format.nBlockAlign;
-                pending.push_back(silent?Frame{}:Frame{sample(at),sample(at+bytes)});
+                if (silent) pending.push_back(Frame{});
+                else if (format.nChannels==1) {
+                    const double s=sample(at);
+                    pending.push_back(Frame{s,s});
+                } else {
+                    pending.push_back(Frame{sample(at),sample(at+bytes)});
+                }
             }
             check_hr(capture->ReleaseBuffer(count),"Release WASAPI capture packet");
         }
@@ -559,7 +604,15 @@ std::unique_ptr<AudioOut> open_wasapi_pcm(const std::wstring& endpoint,unsigned 
 }
 
 bool same_endpoint(const std::wstring& first,const std::wstring& second) {
-    return device_id(*find_endpoint(first))==device_id(*find_endpoint(second));
+    try {
+        bool is_lb=true;
+        auto a=find_capture_endpoint(first,is_lb);
+        if (!is_lb) return false;
+        auto b=find_endpoint(second);
+        return device_id(*a)==device_id(*b);
+    } catch (...) {
+        return false;
+    }
 }
 
 bool wasapi_available(const std::wstring& endpoint) {
@@ -599,5 +652,21 @@ void list_devices(bool machine_readable) {
             std::cout<<"  "<<name<<"\n    "<<utf8(device_id(*device))<<"\n";
         }
     }
+    try {
+        auto cap_devices=capture_devices(*e);
+        unsigned cap_count=0;
+        check_hr(cap_devices->GetCount(&cap_count),"Count WASAPI capture endpoints");
+        if (!machine_readable && cap_count>0) std::cout<<"WASAPI capture endpoints:\n";
+        for (unsigned i=0;i<cap_count;++i) {
+            auto device=device_at(*cap_devices,i);
+            auto name=utf8(device_name(*device));
+            if (machine_readable) {
+                for (auto& c:name) if (c=='\t' || c=='\n' || c=='\r') c=' ';
+                std::cout<<"WASAPI_IN\t"<<utf8(device_id(*device))<<"\t"<<name<<"\n";
+            } else {
+                std::cout<<"  "<<name<<"\n    "<<utf8(device_id(*device))<<"\n";
+            }
+        }
+    } catch (...) {}
 }
 }

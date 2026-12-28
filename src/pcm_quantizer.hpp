@@ -7,13 +7,21 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
-#include <immintrin.h>
+#include <limits>
 #include <numbers>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace dsd {
 
 // Multi-bit PCM quantizer with 24/32-bit output, 64-bit SplitMix64 independent L/R
-// TPDF dither, and high-order monic error-feedback noise shapers (5th / 9th / 15th order).
+// TPDF dither, high-order monic error-feedback noise shapers (5th / 9th / 15th order),
+// M=4 look-ahead multi-bit trellis shaper (shaper-trellis), and R-2R Major-Carry
+// zero-cross dispersal shaper (shaper-r2r).
 class PcmQuantizer {
 public:
     PcmQuantizer(unsigned output_rate, unsigned bits, PcmShaper shaper, double gain)
@@ -25,6 +33,29 @@ public:
           min_code_(bits_ == 24 ? -8388608.0 : -2147483648.0),
           max_code_(bits_ == 24 ? 8388607.0 : 2147483647.0) {
         init_ntf(output_rate);
+        if (shaper_ == PcmShaper::trellis) {
+            for (unsigned ch = 0; ch < 2; ++ch) reset_trellis(trellis_[ch]);
+        }
+    }
+
+    // Stream-aligned emit API: returns false only during initial trellis look-ahead warmup (15 samples),
+    // ensuring 0-sample offset alignment and exact block-size invariance across Converter::process_pcm / finish_pcm.
+    bool quantize_emit(Frame input, PcmFrame32& out) {
+        if (shaper_ == PcmShaper::trellis) {
+            const double l_in = std::isfinite(input.l) ? input.l : 0.0;
+            const double r_in = std::isfinite(input.r) ? input.r : 0.0;
+            peak_ = std::max({peak_, std::abs(l_in), std::abs(r_in)});
+            const double xl = l_in * gain_ * levels_;
+            const double xr = r_in * gain_ * levels_;
+            int32_t ql = 0, qr = 0;
+            const bool ready_l = step_trellis(0, xl, ql);
+            const bool ready_r = step_trellis(1, xr, qr);
+            if (!ready_l || !ready_r) return false;
+            out = {ql, qr};
+            return true;
+        }
+        out = quantize(input);
+        return true;
     }
 
     PcmFrame32 quantize(Frame input) {
@@ -37,14 +68,63 @@ public:
         if (order_ == 0) {
             return {quantize_plain(xl, 0), quantize_plain(xr, 1)};
         }
+        if (shaper_ == PcmShaper::r2r_zerocross) {
+            return quantize_r2r(xl, xr);
+        }
+        if (shaper_ == PcmShaper::trellis) {
+            int32_t ql = 0, qr = 0;
+            (void)step_trellis(0, xl, ql);
+            (void)step_trellis(1, xr, qr);
+            return {ql, qr};
+        }
 
+#if defined(__aarch64__)
+        const double xv[2] = {xl, xr};
+        const float64x2_t x = vld1q_f64(xv);
+        float64x2_t fb = vdupq_n_f64(0.0);
+        for (unsigned i = 0; i < pairs_; ++i)
+            fb = vaddq_f64(fb, states_[2 * i]);
+        fb = vaddq_f64(fb, states_[2 * pairs_]);
+
+        const uint64x2_t ok = vandq_u64(
+            vcgeq_f64(fb, vdupq_n_f64(-65536.0)),
+            vcleq_f64(fb, vdupq_n_f64(65536.0)));
+        if ((vgetq_lane_u64(ok, 0) & vgetq_lane_u64(ok, 1)) == 0) {
+            for (auto& s : states_) s = vdupq_n_f64(0.0);
+            ++resets_;
+            fb = vdupq_n_f64(0.0);
+        }
+
+        const float64x2_t t = vaddq_f64(x, fb);
+        alignas(16) double tv[2];
+        vst1q_f64(tv, t);
+        const double dl = tpdf(0);
+        const double dr = tpdf(1);
+        double ql = std::nearbyint(tv[0] + dl);
+        double qr = std::nearbyint(tv[1] + dr);
+        if (ql < min_code_ || ql > max_code_) { ++overloads_; ql = std::clamp(ql, min_code_, max_code_); }
+        if (qr < min_code_ || qr > max_code_) { ++overloads_; qr = std::clamp(qr, min_code_, max_code_); }
+
+        const double qv[2] = {ql, qr};
+        const float64x2_t q = vld1q_f64(qv);
+        float64x2_t e = vsubq_f64(q, t);
+        for (unsigned i = 0; i < pairs_; ++i) {
+            const float64x2_t v = vaddq_f64(e, states_[2 * i]);
+            const float64x2_t tmp = vfmaq_f64(states_[2 * i + 1], vdupq_n_f64(b1_[i]), e);
+            states_[2 * i] = vfmsq_f64(tmp, vdupq_n_f64(a1_[i]), v);
+            states_[2 * i + 1] = vfmsq_f64(e, vdupq_n_f64(a2_[i]), v);
+            e = v;
+        }
+        auto& last_state = states_[2 * pairs_];
+        last_state = vfmaq_f64(vnegq_f64(e), vdupq_n_f64(last_), vaddq_f64(e, last_state));
+        return {pack_code(ql), pack_code(qr)};
+#elif defined(__x86_64__) || defined(_M_X64)
         const __m128d x = _mm_setr_pd(xl, xr);
         __m128d fb = _mm_setzero_pd();
         for (unsigned i = 0; i < pairs_; ++i)
             fb = _mm_add_pd(fb, states_[2 * i]);
         fb = _mm_add_pd(fb, states_[2 * pairs_]);
 
-        // Guard against pathological state divergence (should never trigger in multi-bit).
         if (_mm_movemask_pd(_mm_and_pd(_mm_cmpge_pd(fb, _mm_set1_pd(-65536.0)),
                                        _mm_cmple_pd(fb, _mm_set1_pd(65536.0)))) != 3) {
             for (auto& s : states_) s = _mm_setzero_pd();
@@ -73,8 +153,40 @@ public:
         }
         auto& last_state = states_[2 * pairs_];
         last_state = _mm_fmsub_pd(_mm_set1_pd(last_), _mm_add_pd(e, last_state), e);
-
         return {pack_code(ql), pack_code(qr)};
+#else
+        double fbl = 0.0, fbr = 0.0;
+        for (unsigned i = 0; i < pairs_; ++i) {
+            fbl += states_[2 * i].l;
+            fbr += states_[2 * i].r;
+        }
+        fbl += states_[2 * pairs_].l;
+        fbr += states_[2 * pairs_].r;
+        if (!(fbl >= -65536.0 && fbl <= 65536.0 && fbr >= -65536.0 && fbr <= 65536.0)) {
+            for (auto& s : states_) s = {0.0, 0.0};
+            ++resets_;
+            fbl = fbr = 0.0;
+        }
+        const double tl = xl + fbl, tr = xr + fbr;
+        double ql = std::nearbyint(tl + tpdf(0));
+        double qr = std::nearbyint(tr + tpdf(1));
+        if (ql < min_code_ || ql > max_code_) { ++overloads_; ql = std::clamp(ql, min_code_, max_code_); }
+        if (qr < min_code_ || qr > max_code_) { ++overloads_; qr = std::clamp(qr, min_code_, max_code_); }
+        double el = ql - tl, er = qr - tr;
+        for (unsigned i = 0; i < pairs_; ++i) {
+            const double vl = el + states_[2 * i].l;
+            const double vr = er + states_[2 * i].r;
+            states_[2 * i].l = std::fma(b1_[i], el, states_[2 * i + 1].l) - a1_[i] * vl;
+            states_[2 * i].r = std::fma(b1_[i], er, states_[2 * i + 1].r) - a1_[i] * vr;
+            states_[2 * i + 1].l = el - a2_[i] * vl;
+            states_[2 * i + 1].r = er - a2_[i] * vr;
+            el = vl; er = vr;
+        }
+        auto& ls = states_[2 * pairs_];
+        ls.l = last_ * (el + ls.l) - el;
+        ls.r = last_ * (er + ls.r) - er;
+        return {pack_code(ql), pack_code(qr)};
+#endif
     }
 
     uint64_t overloads() const { return overloads_; }
@@ -84,17 +196,55 @@ public:
 
 private:
     static constexpr unsigned max_pairs = 7; // up to 15th order (shaper-15)
+    static constexpr unsigned trellis_beams = 4;
+    static constexpr unsigned trellis_len = 16;
+
+    struct TrellisBeam {
+        std::array<double, 7> s{};
+        double oob_prev = 0.0;
+        double cost = std::numeric_limits<double>::infinity();
+        std::array<int32_t, trellis_len> hist{};
+    };
+    struct TrellisChannelState {
+        std::array<TrellisBeam, trellis_beams> beams{};
+        unsigned pos = 0;
+        unsigned age = 0;
+    };
+
     unsigned bits_, shift_;
     PcmShaper shaper_;
     double gain_, levels_, min_code_, max_code_;
     unsigned order_ = 0, pairs_ = 0;
     std::array<double, max_pairs> a1_{}, a2_{}, b1_{};
     double last_ = 0.0;
+#if defined(__aarch64__)
+    alignas(16) std::array<float64x2_t, 2 * max_pairs + 1> states_{};
+#elif defined(__x86_64__) || defined(_M_X64)
     alignas(16) std::array<__m128d, 2 * max_pairs + 1> states_{};
+#else
+    std::array<Frame, 2 * max_pairs + 1> states_{};
+#endif
+    // Scalar states for R-2R zero-cross mode and M=4 look-ahead trellis mode
+    std::array<std::array<double, 2 * max_pairs + 1>, 2> r2r_states_{};
+    double r2r_prev_q_[2] = {1.0, 1.0};
+    std::array<TrellisChannelState, 2> trellis_{};
+
     uint64_t seed_[2] = {0x9b27a14f6c3d8215ull, 0xd41e583b7a0f9623ull};
     double prev_u_[2] = {0.0, 0.0};
     uint64_t overloads_ = 0, resets_ = 0;
     double peak_ = 0.0;
+
+    static void reset_trellis(TrellisChannelState& tc) {
+        for (auto& b : tc.beams) {
+            b.s.fill(0.0);
+            b.oob_prev = 0.0;
+            b.cost = std::numeric_limits<double>::infinity();
+            b.hist.fill(0);
+        }
+        tc.beams[0].cost = 0.0;
+        tc.pos = 0;
+        tc.age = 0;
+    }
 
     uint64_t random(unsigned ch) {
         constexpr uint64_t step[2] = {0x9e3779b97f4a7c15ull, 0xd1342543de82ef95ull};
@@ -104,7 +254,6 @@ private:
         return z ^ (z >> 31);
     }
 
-    // 1.0 LSB peak-to-peak TPDF in [-1.0, +1.0)
     double tpdf(unsigned ch) {
         const uint64_t z = random(ch);
         const double u1 = static_cast<double>(static_cast<uint32_t>(z)) * 0x1p-32 - 0.5;
@@ -112,7 +261,6 @@ private:
         return u1 + u2;
     }
 
-    // High-pass triangular dither (1st-order difference of uniform in [-0.5, +0.5))
     double shaped_tpdf(unsigned ch) {
         const double u = static_cast<double>(random(ch) >> 11) * 0x1p-53 - 0.5;
         const double d = u - prev_u_[ch];
@@ -137,27 +285,206 @@ private:
         return pack_code(q);
     }
 
+    // R-2R NOS Ladder DAC Major-Carry (0 <-> -1) Zero-Cross Dispersal Shaper:
+    // Penalizes MSB major-carry transitions across 0/-1 during quiet/low-level passages while
+    // feeding the exact quantization error e = q - t back into the high-order monic NTF loop so
+    // dispersal energy is completely noise-shaped out of the audio band.
+    int32_t quantize_r2r_ch(double x_lsb, unsigned ch) {
+        auto& st = r2r_states_[ch];
+        double fb = 0.0;
+        for (unsigned i = 0; i < pairs_; ++i) fb += st[2 * i];
+        fb += st[2 * pairs_];
+        if (!(fb >= -65536.0 && fb <= 65536.0)) {
+            st.fill(0.0);
+            ++resets_;
+            fb = 0.0;
+        }
+        const double t = x_lsb + fb;
+        const double target = t + tpdf(ch);
+        double q = std::nearbyint(target);
+        if (std::abs(t) < 5.5) {
+            const double prev_q = r2r_prev_q_[ch];
+            const double q_fl = std::floor(target);
+            double best_q = q;
+            double best_cost = std::numeric_limits<double>::infinity();
+            for (int offset = -3; offset <= 4; ++offset) {
+                const double cand = q_fl + static_cast<double>(offset);
+                if (std::abs(cand - t) > 3.5) continue;
+                const double de = cand - target;
+                const bool crosses_msb = (prev_q >= 0.0 && cand < 0.0) || (prev_q < 0.0 && cand >= 0.0);
+                const bool on_carry_edge = (cand == 0.0 || cand == -1.0);
+                const double cost = de * de + (crosses_msb ? 5.5 : 0.0) + (on_carry_edge ? 0.50 : 0.0);
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best_q = cand;
+                }
+            }
+            q = best_q;
+        }
+        if (q < min_code_ || q > max_code_) {
+            ++overloads_;
+            q = std::clamp(q, min_code_, max_code_);
+        }
+        r2r_prev_q_[ch] = q;
+
+        double e = q - t;
+        for (unsigned i = 0; i < pairs_; ++i) {
+            const double v = e + st[2 * i];
+            st[2 * i] = std::fma(b1_[i], e, st[2 * i + 1]) - a1_[i] * v;
+            st[2 * i + 1] = e - a2_[i] * v;
+            e = v;
+        }
+        auto& ls = st[2 * pairs_];
+        ls = last_ * (e + ls) - e;
+        return pack_code(q);
+    }
+
+    PcmFrame32 quantize_r2r(double xl, double xr) {
+        return {quantize_r2r_ch(xl, 0), quantize_r2r_ch(xr, 1)};
+    }
+
+    // M=4 Multi-Bit Look-Ahead Trellis Noise Shaper (L=16 traceback, 0.25 LSB TPDF dither, OOB penalty):
+    // Evaluates {floor, ceil} per beam (8 candidates -> top 4) minimizing weighted quantization error,
+    // NTF state energy, and ultrasonic OOB step energy simultaneously.
+    bool step_trellis(unsigned ch, double x_lsb, int32_t& emitted_out) {
+        auto& tc = trellis_[ch];
+        constexpr double inf = std::numeric_limits<double>::infinity();
+        constexpr double dither_scale = 0.25; // 4x reduced TPDF dither enabled by M=4 look-ahead
+        constexpr double state_weight = 0.035;
+        constexpr double oob_weight = 0.06;
+
+        struct Candidate {
+            unsigned parent = 0;
+            int32_t packed = 0;
+            double cost = inf;
+            double oob_cur = 0.0;
+            std::array<double, 7> s{};
+        };
+        std::array<Candidate, trellis_beams * 2> cands{};
+        const double d = dither_scale * tpdf(ch);
+        double best_cost = inf;
+        unsigned best_idx = 0;
+
+        for (unsigned b = 0; b < trellis_beams; ++b) {
+            const auto& bm = tc.beams[b];
+            if (!std::isfinite(bm.cost)) continue;
+            double fb = 0.0;
+            for (unsigned i = 0; i < pairs_; ++i) fb += bm.s[2 * i];
+            fb += bm.s[2 * pairs_];
+            if (!(fb >= -65536.0 && fb <= 65536.0)) continue;
+            const double t = x_lsb + fb;
+            const double q0_raw = std::floor(t + d);
+            for (unsigned c = 0; c < 2; ++c) {
+                double q = q0_raw + static_cast<double>(c);
+                bool ov = false;
+                if (q < min_code_ || q > max_code_) {
+                    q = std::clamp(q, min_code_, max_code_);
+                    ov = true;
+                }
+                const double e0 = q - t;
+                double e = e0;
+                Candidate& dst = cands[b * 2 + c];
+                dst.parent = b;
+                dst.packed = pack_code(q);
+                double state_eng = 0.0;
+                for (unsigned i = 0; i < pairs_; ++i) {
+                    const double v = e + bm.s[2 * i];
+                    dst.s[2 * i] = std::fma(b1_[i], e, bm.s[2 * i + 1]) - a1_[i] * v;
+                    dst.s[2 * i + 1] = e - a2_[i] * v;
+                    state_eng += dst.s[2 * i] * dst.s[2 * i];
+                    e = v;
+                }
+                dst.s[2 * pairs_] = last_ * (e + bm.s[2 * pairs_]) - e;
+                state_eng += dst.s[2 * pairs_] * dst.s[2 * pairs_];
+
+                const double q_err = q - x_lsb;
+                const double oob_diff = q_err - bm.oob_prev;
+                dst.oob_cur = q_err;
+                dst.cost = bm.cost + e0 * e0 + state_weight * state_eng + oob_weight * oob_diff * oob_diff
+                         + (ov ? 16.0 : 0.0);
+                if (dst.cost < best_cost) {
+                    best_cost = dst.cost;
+                    best_idx = b * 2 + c;
+                }
+            }
+        }
+
+        if (!std::isfinite(best_cost)) {
+            ++resets_;
+            double q = std::nearbyint(x_lsb);
+            if (q < min_code_ || q > max_code_) {
+                ++overloads_;
+                q = std::clamp(q, min_code_, max_code_);
+            }
+            const int32_t pk = pack_code(q);
+            const bool ready = (tc.age >= trellis_len);
+            emitted_out = ready ? tc.beams[0].hist[tc.pos] : pk;
+            reset_trellis(tc);
+            tc.beams[0].hist[0] = pk;
+            tc.pos = 1 % trellis_len;
+            tc.age = ready ? trellis_len : 1;
+            return ready;
+        }
+
+        const bool ready = (tc.age >= trellis_len);
+        const unsigned emit_slot = tc.pos;
+        const int32_t emitted = ready ? tc.beams[cands[best_idx].parent].hist[emit_slot] : 0;
+        const unsigned next_age = std::min(tc.age + 1, trellis_len);
+
+        // Traceback root pruning: all surviving beams must agree on the emitted sample
+        if (ready) {
+            for (auto& cand : cands) {
+                if (std::isfinite(cand.cost) && tc.beams[cand.parent].hist[emit_slot] != emitted) {
+                    cand.cost = inf;
+                }
+            }
+        }
+
+        // Select top M=4 lowest-cost candidates out of 8
+        std::array<unsigned, trellis_beams * 2> order_idx{0, 1, 2, 3, 4, 5, 6, 7};
+        std::partial_sort(order_idx.begin(), order_idx.begin() + trellis_beams, order_idx.end(),
+                          [&](unsigned a, unsigned b) { return cands[a].cost < cands[b].cost; });
+
+        std::array<TrellisBeam, trellis_beams> next_beams{};
+        for (unsigned k = 0; k < trellis_beams; ++k) {
+            const auto& win = cands[order_idx[k]];
+            if (!std::isfinite(win.cost)) {
+                next_beams[k].cost = inf;
+                continue;
+            }
+            next_beams[k].s = win.s;
+            next_beams[k].oob_prev = win.oob_cur;
+            next_beams[k].cost = win.cost - best_cost;
+            next_beams[k].hist = tc.beams[win.parent].hist;
+            next_beams[k].hist[tc.pos] = win.packed;
+        }
+        tc.beams = next_beams;
+        tc.pos = (tc.pos + 1) % trellis_len;
+        tc.age = next_age;
+        emitted_out = emitted;
+        return ready;
+    }
+
     void init_ntf(unsigned rate) {
         if (shaper_ == PcmShaper::none || shaper_ == PcmShaper::tpdf || shaper_ == PcmShaper::shaped_tpdf) {
             order_ = 0;
             return;
         }
-        // Select safe order & H_inf peak for the given PCM output rate.
-        unsigned target_order = shaper_ == PcmShaper::shaper15 ? 15u
-                              : shaper_ == PcmShaper::shaper9  ? 9u
-                                                               : 5u;
+        unsigned target_order = shaper_ == PcmShaper::shaper15      ? 15u
+                              : shaper_ == PcmShaper::shaper9       ? 9u
+                              : shaper_ == PcmShaper::r2r_zerocross ? 9u
+                              : shaper_ == PcmShaper::trellis       ? 7u
+                                                                    : 5u;
         if (target_order == 15 && rate < 352800) target_order = rate >= 176400 ? 9u : 5u;
         if (target_order == 9 && rate < 176400) target_order = 5u;
-        if (rate < 88200) {
-            // At 44.1/48 kHz output, keep gentle 3rd-order shaping for unconditional stability.
-            target_order = 3u;
-        }
+        if (target_order == 7 && rate < 176400) target_order = 5u;
+        if (rate < 88200) target_order = 3u;
         order_ = target_order;
         pairs_ = (order_ - 1) / 2;
 
-        // Optimal Gauss-Legendre positive zero nodes on [0, 1]
         constexpr std::array<double, 1> nodes3 = {0.7745966692};
         constexpr std::array<double, 2> nodes5 = {0.5384693101, 0.9061798459};
+        constexpr std::array<double, 3> nodes7 = {0.4058451514, 0.7415311856, 0.9491079123};
         constexpr std::array<double, 4> nodes9 = {0.3242534234, 0.6133714327, 0.8360311073, 0.9681602395};
         constexpr std::array<double, 7> nodes15 = {
             0.2011940940, 0.3941513471, 0.5709721726, 0.7244177314,
@@ -167,6 +494,7 @@ private:
         const double zero_band = std::min(21500.0, 0.24 * static_cast<double>(rate));
         const double target_peak = order_ >= 15 ? 2.25
                                  : order_ >= 9  ? (rate >= 352800 ? 2.05 : 1.85)
+                                 : order_ >= 7  ? (rate >= 352800 ? 1.95 : 1.80)
                                  : order_ >= 5  ? (rate >= 176400 ? 1.80 : 1.60)
                                                 : 1.45;
 
@@ -175,6 +503,7 @@ private:
         for (unsigned i = 0; i < pairs_; ++i) {
             const double node = order_ == 15 ? nodes15[i]
                               : order_ == 9  ? nodes9[i]
+                              : order_ == 7  ? nodes7[i]
                               : order_ == 5  ? nodes5[i]
                                              : nodes3[i];
             const double angle = 2.0 * pi * zero_band * node / static_cast<double>(rate);

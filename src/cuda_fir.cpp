@@ -463,6 +463,60 @@ struct FdlRunner : Kernel {
         return ready;
     }
 };
+
+struct FdlDdRunner : Kernel {
+    DeviceBuffer weights, history, output;
+    HostBuffer pinned_input, pinned_output;
+    unsigned bins, period, partitions = 0;
+
+    FdlDdRunner(const std::filesystem::path& file, std::span<const DdComplex> coefficients,
+                unsigned size, unsigned length, int ordinal)
+        : Kernel(file, "nupols_fdl_dd", ordinal), bins(size), period(length) {
+        if (!ready) return;
+        const CurrentContext current(context.get());
+        auto& api = context->api;
+        if (!current || !std::has_single_bit(period) || period > bins || !bins ||
+            coefficients.empty() || coefficients.size() % bins ||
+            coefficients.size() > std::numeric_limits<unsigned>::max()) {
+            ready = false;
+            return;
+        }
+        partitions = static_cast<unsigned>(coefficients.size() / bins);
+        ready = weights.ensure(api, coefficients.size_bytes()) &&
+                history.ensure(api, size_t(period) * partitions * sizeof(DdComplex)) &&
+                output.ensure(api, size_t(bins) * sizeof(DdComplex)) &&
+                pinned_input.ensure(api, size_t(period) * sizeof(DdComplex)) &&
+                pinned_output.ensure(api, size_t(bins) * sizeof(DdComplex)) &&
+                api.upload(weights.ptr, coefficients.data(), coefficients.size_bytes()) == 0;
+    }
+    ~FdlDdRunner() {
+        const CurrentContext current(context.get());
+        if (!current) return;
+        auto& api = context->api;
+        if (stream) api.stream_sync(stream);
+        for (auto* b : {&pinned_input, &pinned_output}) if (b->ptr) api.host_free(b->ptr);
+        for (auto* b : {&weights, &history, &output}) if (b->ptr) api.free(b->ptr);
+    }
+
+    bool run(std::span<const DdComplex> in, unsigned slot, unsigned count,
+             std::span<DdComplex> out) {
+        if (!ready || in.size() != period || out.size() != bins || slot >= partitions ||
+            !count || count > partitions) return false;
+        const CurrentContext current(context.get());
+        if (!current) { ready = false; return false; }
+        auto& api = context->api;
+        const auto destination = history.ptr + size_t(slot) * in.size_bytes();
+        std::memcpy(pinned_input.ptr, in.data(), in.size_bytes());
+        void* args[] = {&weights.ptr, &history.ptr, &output.ptr, &bins, &period, &slot, &partitions, &count};
+        constexpr unsigned threads = 128;
+        const bool submitted = api.upload_async(destination, pinned_input.ptr, in.size_bytes(), stream) == 0 &&
+            api.launch(kernel, (bins + threads - 1) / threads, 1, 1, threads, 1, 1, 0, stream, args, nullptr) == 0 &&
+            api.download_async(pinned_output.ptr, output.ptr, out.size_bytes(), stream) == 0;
+        ready = api.stream_sync(stream) == 0 && submitted;
+        if (ready) std::memcpy(out.data(), pinned_output.ptr, out.size_bytes());
+        return ready;
+    }
+};
 } // namespace cuda_backend
 
 // ============================================================================
@@ -1046,6 +1100,98 @@ struct FdlRunner {
         return ready;
     }
 };
+
+struct FdlDdRunner {
+    std::shared_ptr<SharedContext> context;
+    QueueHandle queue = nullptr;
+    KernelHandle kernel = nullptr;
+    MemHandle weights = nullptr;
+    DeviceBuffer history, output;
+    PinnedBuffer pinned_input, pinned_output;
+    unsigned bins = 0, period = 0, partitions = 0;
+    bool ready = false;
+
+    FdlDdRunner(std::span<const DdComplex> coefficients, unsigned size, unsigned length, unsigned ordinal)
+        : context(get_context(ordinal)), bins(size), period(length) {
+        if (!context || !std::has_single_bit(period) || period > bins || !bins ||
+            coefficients.empty() || coefficients.size() % bins ||
+            coefficients.size() > std::numeric_limits<unsigned>::max())
+            return;
+        partitions = static_cast<unsigned>(coefficients.size() / bins);
+        const size_t history_bytes = size_t(period) * partitions * sizeof(DdComplex);
+        const size_t out_bytes = size_t(bins) * sizeof(DdComplex);
+        const size_t in_bytes = size_t(period) * sizeof(DdComplex);
+        if (context->max_alloc_bytes &&
+            (coefficients.size_bytes() > context->max_alloc_bytes || history_bytes > context->max_alloc_bytes))
+            return;
+
+        auto& api = context->api;
+        queue = api.make_queue(context->context, context->device);
+        if (!queue) return;
+        ClInt err = -1;
+        kernel = api.create_kernel(context->program, "nupols_fdl_dd", &err);
+        if (!kernel || err != kSuccess) return;
+        weights = api.create_buffer(context->context, kMemReadOnly | kMemCopyHostPtr,
+                                    coefficients.size_bytes(),
+                                    const_cast<DdComplex*>(coefficients.data()), &err);
+        if (!weights || err != kSuccess) return;
+
+        ready = history.ensure(*context, kMemReadWrite, history_bytes) &&
+                output.ensure(*context, kMemWriteOnly, out_bytes) &&
+                pinned_input.ensure(*context, queue, kMapWrite, in_bytes) &&
+                pinned_output.ensure(*context, queue, kMapRead, out_bytes);
+    }
+
+    ~FdlDdRunner() {
+        if (!context) return;
+        auto& api = context->api;
+        if (queue) api.finish(queue);
+        for (auto* p : {&pinned_input, &pinned_output}) p->release(*context, queue);
+        for (auto* d : {&history, &output}) d->release(*context);
+        if (weights) api.release_mem(weights);
+        if (kernel) api.release_kernel(kernel);
+        if (queue) api.release_queue(queue);
+    }
+
+    std::string backend_name() const {
+        if (!ready || !context) return {};
+        return "OpenCL [" + context->device_label + "]";
+    }
+
+    bool run(std::span<const DdComplex> in, unsigned slot, unsigned count,
+             std::span<DdComplex> out) {
+        if (!ready || in.size() != period || out.size() != bins || slot >= partitions ||
+            !count || count > partitions)
+            return false;
+        auto& api = context->api;
+        const size_t offset = size_t(slot) * in.size_bytes();
+        std::memcpy(pinned_input.ptr, in.data(), in.size_bytes());
+
+        const ClUint bins_arg = bins, period_arg = period, slot_arg = slot;
+        const ClUint part_arg = partitions, count_arg = count;
+        constexpr size_t local = 128;
+        const size_t global = ((size_t(bins) + local - 1) / local) * local;
+
+        const bool args_ok =
+            api.set_arg(kernel, 0, sizeof(MemHandle), &weights) == kSuccess &&
+            api.set_arg(kernel, 1, sizeof(MemHandle), &history.mem) == kSuccess &&
+            api.set_arg(kernel, 2, sizeof(MemHandle), &output.mem) == kSuccess &&
+            api.set_arg(kernel, 3, sizeof(ClUint), &bins_arg) == kSuccess &&
+            api.set_arg(kernel, 4, sizeof(ClUint), &period_arg) == kSuccess &&
+            api.set_arg(kernel, 5, sizeof(ClUint), &slot_arg) == kSuccess &&
+            api.set_arg(kernel, 6, sizeof(ClUint), &part_arg) == kSuccess &&
+            api.set_arg(kernel, 7, sizeof(ClUint), &count_arg) == kSuccess;
+
+        const bool submitted = args_ok &&
+            api.enqueue_write(queue, history.mem, kFalse, offset, in.size_bytes(), pinned_input.ptr, 0, nullptr, nullptr) == kSuccess &&
+            api.enqueue_nd(queue, kernel, 1, nullptr, &global, &local, 0, nullptr, nullptr) == kSuccess &&
+            api.enqueue_read(queue, output.mem, kFalse, 0, out.size_bytes(), pinned_output.ptr, 0, nullptr, nullptr) == kSuccess;
+
+        ready = api.finish(queue) == kSuccess && submitted;
+        if (ready) std::memcpy(out.data(), pinned_output.ptr, out.size_bytes());
+        return ready;
+    }
+};
 } // namespace opencl_backend
 } // namespace
 
@@ -1156,6 +1302,57 @@ CudaFdl::~CudaFdl() = default;
 bool CudaFdl::active() const { return p_->active(); }
 std::string CudaFdl::backend_name() const { return p_->backend_name(); }
 bool CudaFdl::run(std::span<const Complex> input, unsigned slot, unsigned active, std::span<Complex> output) {
+    return p_->run(input, slot, active, output);
+}
+
+struct CudaFdlDd::Impl {
+    std::unique_ptr<cuda_backend::FdlDdRunner> cuda;
+    std::unique_ptr<opencl_backend::FdlDdRunner> opencl;
+
+    Impl(const std::filesystem::path& file, std::span<const DdComplex> weights,
+         unsigned bins, unsigned period, const wchar_t* selector) {
+        const auto sel = parse_selector(narrow_utf8(selector));
+
+        for (const int ord : cuda_backend::matching_ordinals(sel)) {
+            auto candidate = std::make_unique<cuda_backend::FdlDdRunner>(file, weights, bins, period, ord);
+            if (candidate->ready) {
+                cuda = std::move(candidate);
+                return;
+            }
+        }
+        for (const unsigned ord : opencl_backend::matching_ordinals(sel)) {
+            auto candidate = std::make_unique<opencl_backend::FdlDdRunner>(weights, bins, period, ord);
+            if (candidate->ready) {
+                opencl = std::move(candidate);
+                return;
+            }
+        }
+    }
+
+    bool active() const {
+        return (cuda && cuda->ready) || (opencl && opencl->ready);
+    }
+
+    std::string backend_name() const {
+        if (cuda && cuda->ready) return cuda->backend_name();
+        if (opencl && opencl->ready) return opencl->backend_name();
+        return {};
+    }
+
+    bool run(std::span<const DdComplex> in, unsigned slot, unsigned active_count, std::span<DdComplex> out) {
+        if (cuda && cuda->ready) return cuda->run(in, slot, active_count, out);
+        if (opencl && opencl->ready) return opencl->run(in, slot, active_count, out);
+        return false;
+    }
+};
+
+CudaFdlDd::CudaFdlDd(const std::filesystem::path& file, std::span<const DdComplex> weights,
+                     unsigned bins, unsigned period, const wchar_t* selector)
+    : p_(std::make_unique<Impl>(file, weights, bins, period, selector)) {}
+CudaFdlDd::~CudaFdlDd() = default;
+bool CudaFdlDd::active() const { return p_->active(); }
+std::string CudaFdlDd::backend_name() const { return p_->backend_name(); }
+bool CudaFdlDd::run(std::span<const DdComplex> input, unsigned slot, unsigned active, std::span<DdComplex> output) {
     return p_->run(input, slot, active, output);
 }
 }

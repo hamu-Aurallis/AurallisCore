@@ -7,7 +7,7 @@ param(
     [string]$Python = 'python.exe',
     [ValidatePattern('^[a-zA-Z0-9_-]+$')]
     [string]$Arch = 'x86-64-v3',
-    [string]$Csc = (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe')
+    [switch]$UiOnly
 )
 $ErrorActionPreference = 'Stop'
 if ($Nvcc -and $NvrtcDll) { throw 'Specify either -Nvcc or -NvrtcDll.' }
@@ -17,6 +17,7 @@ if ([string]::IsNullOrWhiteSpace($Compiler)) {
     $cmd = Get-Command 'clang++.exe' -ErrorAction SilentlyContinue
     if ($cmd) { $candidates += $cmd.Source }
     $candidates += @(
+        'C:\Users\jun88\Documents\Codex\2026-12-05\new-chat\work\llvm-mingw-20260616-ucrt-x86_64\bin\clang++.exe',
         'C:\llvm-mingw\bin\clang++.exe',
         (Join-Path $env:USERPROFILE 'scoop\apps\llvm-mingw\current\bin\clang++.exe')
     )
@@ -39,36 +40,65 @@ $Source = Join-Path $PSScriptRoot 'src'
 $Sdk = Join-Path $PSScriptRoot 'vendor\asio'
 $flags = @('-std=c++20','-O3',"-march=$Arch",'-D_WIN32_WINNT=0x0A00',
            '-Wall','-Wextra','-static',"-I$Sdk")
-$asio = Join-Path $Destination 'AurallisCoreDriver.dll'
-$exe = Join-Path $Destination 'AurallisCoreEngine.exe'
 
-$virtual = Join-Path $Source 'virtual_asio.cpp'
-$exports = Join-Path $Source 'virtual_asio.def'
-& $Compiler @flags -shared $virtual $exports -o $asio -lole32 -luuid -lwinmm -lavrt
-if ($LASTEXITCODE) { throw 'Virtual ASIO build failed' }
+if (!$UiOnly) {
+    $asio = Join-Path $Destination 'AurallisCoreDriver.dll'
+    $exe = Join-Path $Destination 'AurallisCoreEngine.exe'
 
-$files = @('main.cpp','amp_model.cpp','dsp.cpp','modulation.cpp','trellis.cpp','fft_fir.cpp','nonuniform_fir.cpp','reference_fir.cpp','cuda_fir.cpp','native.cpp','wasapi.cpp','self_test.cpp') |
-    ForEach-Object { Join-Path $Source $_ }
-$wide = New-TemporaryFile
-try {
-    & $Compiler @flags -mavx512f -mavx512dq -mavx512vl -c (Join-Path $Source 'trellis_avx512.cpp') -o $wide.FullName
-    if ($LASTEXITCODE) { throw 'AVX-512 trellis build failed' }
-    & $Compiler @flags -municode @files -x none $wide.FullName -o $exe -lole32 -luuid -lmmdevapi -lavrt -ladvapi32 -lksuser -lmfplat -lmfreadwrite -lmfuuid
-    if ($LASTEXITCODE) { throw 'Bridge executable build failed' }
-} finally {
-    Remove-Item -LiteralPath $wide.FullName
+    Write-Output 'Building bin\AurallisCoreDriver.dll...'
+    $virtual = Join-Path $Source 'virtual_asio.cpp'
+    $exports = Join-Path $Source 'virtual_asio.def'
+    & $Compiler @flags -shared $virtual $exports -o $asio -lole32 -luuid -lwinmm -lavrt
+    if ($LASTEXITCODE) { throw 'Virtual ASIO build failed' }
+
+    Write-Output 'Building bin\AurallisCoreEngine.exe...'
+    $files = @('main.cpp','dr_flac_impl.cpp','amp_model.cpp','spatial_engine.cpp','dsp.cpp','modulation.cpp','trellis.cpp','fft_fir.cpp','nonuniform_fir.cpp','reference_fir.cpp','cuda_fir.cpp','native.cpp','wasapi.cpp','self_test.cpp') |
+        ForEach-Object { Join-Path $Source $_ }
+    $wide = New-TemporaryFile
+    try {
+        & $Compiler @flags -mavx512f -mavx512dq -mavx512vl -c (Join-Path $Source 'trellis_avx512.cpp') -o $wide.FullName
+        if ($LASTEXITCODE) { throw 'AVX-512 trellis build failed' }
+        & $Compiler @flags -municode @files -x none $wide.FullName -o $exe -lole32 -luuid -lmmdevapi -lavrt -ladvapi32 -lksuser -lmfplat -lmfreadwrite -lmfuuid
+        if ($LASTEXITCODE) { throw 'Engine executable build failed' }
+    } finally {
+        Remove-Item -LiteralPath $wide.FullName
+    }
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $Destination 'AurallisCore.exe') -Force
+
+    $ddCl = Join-Path $Source 'nupols_fdl_dd.cl'
+    if (Test-Path -LiteralPath $ddCl -PathType Leaf) {
+        Write-Output 'Building bin\nupols_fdl_dd.ptx (106-bit Double-Double CUDA PTX)...'
+        $ddPtx = Join-Path $Destination 'nupols_fdl_dd.ptx'
+        & $Compiler -x cl --target=nvptx64-nvidia-cuda -march=sm_70 -Xclang -target-feature -Xclang +ptx70 -ffp-contract=off -O3 -S $ddCl -o $ddPtx
+        if ($LASTEXITCODE) { throw '106-bit Double-Double CUDA PTX build failed' }
+    }
 }
-Copy-Item -LiteralPath $exe -Destination (Join-Path $Destination 'AurallisCore.exe') -Force
 
-$desktop = Join-Path $Source 'desktop'
-$manifest = Join-Path $desktop 'app.manifest'
-$icon = Join-Path $desktop 'aurallis.ico'
+Write-Output 'Building AurallisCore.exe (Native C++20 GPU UI: D3D11 / D2D1.1 / DirectWrite / DirectComposition)...'
+$desktopDir = Join-Path $Source 'desktop'
+$binDir = Split-Path -Parent $Compiler
+$windres = Join-Path $binDir 'llvm-windres.exe'
+if (!(Test-Path -LiteralPath $windres -PathType Leaf)) {
+    $windres = Join-Path $binDir 'windres.exe'
+}
 $gui = Join-Path $PSScriptRoot 'AurallisCore.exe'
-$guiSources = @('Strings.cs','DspConfig.cs','Updater.cs','Engine.cs','ThemeControls.cs','TubeAmpPanel.cs','PeqDspPanel.cs','AudioTagReader.cs','PlayerPanel.cs','SettingsDialog.cs','BridgeWindow.cs') | ForEach-Object { Join-Path $desktop $_ }
-$cscArgs = @('/nologo','/warn:4','/target:winexe','/platform:x64','/optimize+','/codepage:65001',"/win32manifest:$manifest","/out:$gui",'/r:System.Windows.Forms.dll','/r:System.Drawing.dll')
-if (Test-Path -LiteralPath $icon) { $cscArgs += "/win32icon:$icon" }
-& $Csc @cscArgs @guiSources
-if ($LASTEXITCODE) { throw 'Desktop settings build failed' }
+$resObj = Join-Path $PSScriptRoot 'app.res.o'
+
+Push-Location $desktopDir
+try {
+    & $windres -i 'app.rc' -O coff -o $resObj
+    if ($LASTEXITCODE) { throw 'Desktop UI resource compilation failed' }
+
+    & $Compiler -std=c++20 -O3 "-march=$Arch" -Wall -Wextra -municode -mwindows -static `
+        -D_WIN32_WINNT=0x0A00 `
+        'main.cpp' $resObj -o $gui `
+        -ld3d11 -ldxgi -ld2d1 -ldwrite -ldcomp -ldwmapi -lwindowscodecs `
+        -lole32 -luuid -lshell32 -lcomdlg32 -luser32 -lgdi32 -ladvapi32 -lwinhttp -lbcrypt -lwinmm
+    if ($LASTEXITCODE) { throw 'Desktop GPU UI build failed' }
+} finally {
+    Pop-Location
+    if (Test-Path -LiteralPath $resObj) { Remove-Item -LiteralPath $resObj -Force }
+}
 
 if ($Nvcc -or $NvrtcDll) {
     foreach ($name in @('polyphase','nupols_fdl')) {
@@ -82,4 +112,6 @@ if ($Nvcc -or $NvrtcDll) {
         if ($LASTEXITCODE) { throw "CUDA PTX build failed: $name" }
     }
 }
-Write-Output 'Build succeeded: AurallisCore.exe, bin\AurallisCoreEngine.exe, bin\AurallisCore.exe, bin\AurallisCoreDriver.dll'
+
+$fi = Get-Item -LiteralPath $gui
+Write-Output ("Build succeeded: AurallisCore.exe ({0:N0} bytes), bin\AurallisCoreEngine.exe, bin\AurallisCore.exe, bin\AurallisCoreDriver.dll" -f $fi.Length)

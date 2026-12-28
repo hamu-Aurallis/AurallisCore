@@ -26,10 +26,12 @@
 #include <memory>
 #include <mutex>
 #include <numbers>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -353,7 +355,7 @@ Settings arguments(int argc,wchar_t** argv) {
 }
 
 void usage() {
-    std::cout<<R"help(Aurallis Core 1.3.0 (Windows x64)
+    std::cout<<R"help(Aurallis Core 2.0.0 (Windows x64)
   --list                    List ASIO drivers, WASAPI endpoints and FP64 GPUs
   --profiles                List filter, modulator and PCM shaper IDs
   --probe                   Check selected ASIO DSD/PCM rate without streaming
@@ -413,11 +415,12 @@ void print_dsp_stats(const Converter& engine) {
 }
 
 std::string fir_backend(const Converter& engine) {
-    if (!engine.gpu_active()) return "CPU FP64 FIR";
+    const char* prec=engine.accepts_dd_input()?"106-bit":"FP64";
+    if (!engine.gpu_active()) return std::string("CPU ")+prec+" FIR";
     auto prefix=engine.gpu_backend();
     if (prefix.empty()) prefix="GPU";
     if (engine.gpu_fdl_active())
-        return engine.gpu_polyphase_active()?(prefix+" FP64 FDL + polyphase"):(prefix+" FP64 FDL");
+        return engine.gpu_polyphase_active()?(prefix+" "+prec+" FDL + polyphase"):(prefix+" "+prec+" FDL");
     return prefix+" FP64 polyphase";
 }
 
@@ -667,6 +670,10 @@ struct LiveControlState {
     bool suspended=false;
     uint64_t predsp_gen=0;
     PreDspConfig predsp{};
+    uint64_t track_norm_gen=0;
+    bool has_track_loudness=false;
+    double track_lufs=-14.0;
+    double track_peak=1.0;
     uint64_t amp_gen=0;
     AmpOptions amp{};
 
@@ -756,20 +763,65 @@ public:
     bool is_reconnecting() const { return reconnecting_; }
     bool is_suspended() const { return suspended_; }
     unsigned pcm_rate() const { return pcm_; }
-    size_t queued() const { return pcm_queue_?pcm_queue_->available():queue_?queue_->available():0; }
+    size_t hw_queued() const { return pcm_queue_?pcm_queue_->available():queue_?queue_->available():0; }
+    size_t staged_size() const { return s_.mode==L"pcm"?stage_pcm_.size():stage_dsd_.size(); }
+    size_t queued() const { return hw_queued()+staged_size(); }
     size_t free_space() const { return pcm_queue_?pcm_queue_->free():queue_?queue_->free():0; }
     size_t target() const { return target_; }
     bool clock_running() const { return output_started_; }
+    bool spec_clock_running() const { return output_started_ && !need_prebuffer_; }
+    double speaker_position_seconds() const {
+        if (!out_rate_) return 0.;
+        const double hw_sec = output_
+            ? (pcm_queue_ ? (2.0 * double(output_->chunk()) / double(out_rate_))
+                          : (2.0 * 8.0 * double(output_->chunk()) / double(out_rate_)))
+            : 0.025;
+        return output_units_to_seconds(double(output_consumed())) - hw_sec - 0.020;
+    }
+    uint64_t output_consumed() const {
+        return pcm_queue_?pcm_queue_->consumed():queue_?queue_->consumed():0;
+    }
+    uint64_t output_generation() const { return output_gen_; }
+    unsigned output_rate() const { return out_rate_; }
+    bool is_pcm_mode() const { return s_.mode==L"pcm"; }
+    double seconds_to_output_units(double sec) const {
+        if (!out_rate_ || sec<=0.) return 0.;
+        return is_pcm_mode()?(sec*double(out_rate_)):(sec*double(out_rate_)/8.);
+    }
+    double output_units_to_seconds(double units) const {
+        if (!out_rate_ || units<=0.) return 0.;
+        return is_pcm_mode()?(units/double(out_rate_)):(units*8./double(out_rate_));
+    }
+    double converter_internal_delay_seconds() const {
+        if (!converter_) return 0.;
+        double fir_sec=converter_->fir_delay_seconds();
+        double mod_sec=0.005;
+        if (s_.mode!=L"pcm") {
+            if (converter_->segment_parallel_modulation())
+                mod_sec=converter_->modulation_buffered_seconds();
+            else
+                mod_sec=converter_->parallel_modulation()?0.080:0.008;
+        }
+        return fir_sec+mod_sec;
+    }
+    void apply_gapless_track_loudness(bool has_lufs,double lufs,double peak) {
+        has_track_lufs_=has_lufs;
+        track_lufs_=lufs;
+        track_peak_=peak;
+        if (pcm_) apply_effective_loudness_norm(false);
+    }
     bool needs_pcm() const {
         if (suspended_ || reconnecting_) return true;
         return (!queue_ && !pcm_queue_) || queued()<target_;
     }
 
     void apply_live_updates(double trim) {
-        bool do_suspend=false,do_resume=false,vol_changed=false,dsp_changed=false,predsp_changed=false,amp_changed=false;
+        bool do_suspend=false,do_resume=false,vol_changed=false,dsp_changed=false,predsp_changed=false,amp_changed=false,track_norm_changed=false;
         double new_vol=s_.volume_db;
         bool new_muted=live_muted_;
         AmpOptions new_amp=s_.amp;
+        bool new_has_trk_lufs=has_track_lufs_;
+        double new_trk_lufs=track_lufs_,new_trk_peak=track_peak_;
         Filter new_one=s_.one,new_nx=s_.nx;
         std::string new_one_name=s_.one_name,new_nx_name=s_.nx_name;
         NoiseShaper new_noise=s_.noise;
@@ -813,6 +865,13 @@ public:
                 new_predsp=live_.predsp;
                 predsp_changed=true;
             }
+            if (live_.track_norm_gen!=applied_track_norm_gen_) {
+                applied_track_norm_gen_=live_.track_norm_gen;
+                new_has_trk_lufs=live_.has_track_loudness;
+                new_trk_lufs=live_.track_lufs;
+                new_trk_peak=live_.track_peak;
+                track_norm_changed=true;
+            }
             if (live_.amp_gen!=applied_amp_gen_) {
                 applied_amp_gen_=live_.amp_gen;
                 new_amp=live_.amp;
@@ -834,14 +893,24 @@ public:
                 if (predsp_cfg_.loudness_enabled) emit_stdout("@predsp\t"+predsp_.summary()+"\n");
             }
         }
+        if (track_norm_changed) {
+            has_track_lufs_=new_has_trk_lufs;
+            track_lufs_=new_trk_lufs;
+            track_peak_=new_trk_peak;
+            if (!predsp_changed && pcm_) {
+                apply_effective_loudness_norm(true);
+            }
+        }
         if (predsp_changed) {
             predsp_cfg_=new_predsp;
             if (pcm_) {
-                predsp_.configure(predsp_cfg_,pcm_,true,s_.volume_db);
+                PreDspConfig eff=effective_predsp_cfg();
+                predsp_.configure(eff,pcm_,true,s_.volume_db);
                 const auto sum=predsp_.summary();
                 emit_stdout("@predsp\t"+sum+"\n");
                 if (!sum.empty()) emit_stdout("Pre-DSP live updated: "+sum+"\n");
                 else emit_stdout("Pre-DSP live updated: Bypass\n");
+                emit_norm_telemetry(true);
             }
         }
         if (dsp_changed) {
@@ -881,14 +950,34 @@ public:
             if (!running() || !start_format(rate)) return;
         }
         const auto t_pre0=Clock::now();
-        const auto processed=predsp_.process(frames);
-        const double pre_sec=std::chrono::duration<double>(Clock::now()-t_pre0).count();
         const double vol_gain=live_muted_?0.:std::pow(10.,s_.volume_db/20.);
-        spectrum_.push(pcm_,processed,vol_gain);
-        last_frame_=processed.back();
-        if (s_.mode==L"pcm") put_pcm(converter_->process_pcm(processed,trim));
-        else put(converter_->process(processed,trim));
-        report_speed(frames.size(),pre_sec,Clock::now());
+        const double block_audio_sec=converter_base_out_sec_+converter_in_sec_;
+        const double trim_eff=std::clamp(trim,-1500.,1500.);
+        converter_in_sec_+=double(frames.size())/(double(pcm_)*(1.+trim_eff*1e-6));
+        if (predsp_.is_dd106() && converter_->accepts_dd_input()) {
+            const auto processed_dd=predsp_.process_dd(frames);
+            const double pre_sec=std::chrono::duration<double>(Clock::now()-t_pre0).count();
+            // Collapse a visualization copy only; audio flows untouched in 106-bit DdFrame into Converter!
+            thread_local std::vector<Frame> vis_frames;
+            vis_frames.resize(processed_dd.size());
+            for (size_t i=0;i<processed_dd.size();++i)
+                vis_frames[i]={processed_dd[i].l.hi+processed_dd[i].l.lo,
+                               processed_dd[i].r.hi+processed_dd[i].r.lo};
+            spectrum_.push_synced(pcm_,vis_frames,vol_gain,block_audio_sec);
+            last_frame_=vis_frames.back();
+            if (s_.mode==L"pcm") put_pcm(converter_->process_pcm_dd(processed_dd,trim));
+            else put(converter_->process_dd(processed_dd,trim));
+            report_speed(frames.size(),pre_sec,Clock::now());
+        } else {
+            const auto processed=predsp_.process(frames);
+            const double pre_sec=std::chrono::duration<double>(Clock::now()-t_pre0).count();
+            spectrum_.push_synced(pcm_,processed,vol_gain,block_audio_sec);
+            last_frame_=processed.back();
+            if (s_.mode==L"pcm") put_pcm(converter_->process_pcm(processed,trim));
+            else put(converter_->process(processed,trim));
+            report_speed(frames.size(),pre_sec,Clock::now());
+        }
+        emit_norm_telemetry(false);
         report_backend_change();
         start_when_ready();
     }
@@ -899,8 +988,9 @@ public:
 
     double queued_seconds() const {
         if (!out_rate_) return 0.;
-        return pcm_queue_ ? (double(pcm_queue_->available()) / double(out_rate_))
-                          : (double(queue_->available()) * 8. / double(out_rate_));
+        const double q=double(queued());
+        return pcm_queue_ ? (q / double(out_rate_))
+                          : (q * 8. / double(out_rate_));
     }
 
     double pipeline_latency_seconds() const {
@@ -923,14 +1013,67 @@ public:
         return q_sec + fir_sec + mod_sec + hw_sec + 0.030;
     }
 
+    // Pop-free immediate stop for player seek / pause / manual track switch:
+    // Uses POST-FIR cosine fade-out (~12 ms) so long-tap filters (e.g. aura-dpss-gauss-xl, sinc-4m)
+    // NEVER dump multi-second stale FIR tails into the output queue on track switches or seeks.
+    void fast_fade_stop(double trim) {
+        if (!converter_) {
+            discard_staging();
+            return;
+        }
+        if (need_prebuffer_ || (output_started_ && hw_queued() == 0)) {
+            discard_staging();
+            report_backend_change();
+            print_dsp_stats(*converter_);
+            std::cout<<"\n";
+            converter_.reset();
+            last_frame_={};
+            reset_speed_meter();
+            return;
+        }
+        if (!live_muted_ && output_ && !output_->failed() && pcm_) {
+            converter_->begin_fade_out(0.012);
+            const size_t ramp_n=std::clamp<size_t>(pcm_/55,256,3072);
+            std::vector<Frame> ramp(ramp_n,last_frame_);
+            const size_t est_out=(s_.mode==L"pcm")
+                ?(ramp_n*out_rate_/pcm_+512)
+                :(ramp_n*out_rate_/(8*pcm_)+512);
+            wait_queue_space(est_out);
+            if (running() && free_space()>=est_out) {
+                if (s_.mode==L"pcm") put_pcm(converter_->process_pcm(ramp,trim));
+                else {
+                    put(converter_->process(ramp,trim));
+                    if (converter_->parallel_modulation()) {
+                        std::array<Frame,128> flush{};
+                        const size_t est_f=flush.size()*out_rate_/(8*pcm_)+256;
+                        wait_queue_space(est_f);
+                        if (running() && free_space()>=est_f)
+                            put(converter_->process(flush,trim));
+                    }
+                }
+            }
+        }
+        discard_staging();
+        report_backend_change();
+        print_dsp_stats(*converter_);
+        std::cout<<"\n";
+        converter_.reset();
+        last_frame_={};
+        reset_speed_meter();
+    }
+
     // Pop-free idle stop:
-    // - If the hardware queue already drained to silence, discard stale converter state so
-    //   a delayed FIR tail never bursts into a silent DAC.
+    // - If the hardware queue already drained to silence (and nothing is staged), discard stale
+    //   converter state so a delayed FIR tail never bursts into a silent DAC.
     // - Otherwise, append a velvety ~12 ms half-cosine fade-out from the last PCM sample plus
     //   ~30 ms of zero-mean settling before draining the FIR tail seamlessly onto the active queue.
     void soft_finish(double trim) {
-        if (!converter_) return;
+        if (!converter_) {
+            flush_staging();
+            return;
+        }
         if (output_started_ && queued() == 0) {
+            discard_staging();
             report_backend_change();
             print_dsp_stats(*converter_);
             std::cout<<"\n";
@@ -961,16 +1104,35 @@ public:
     }
 
     void finish() {
-        if (!converter_) return;
+        if (!converter_) {
+            flush_staging();
+            return;
+        }
         if (s_.mode==L"pcm") {
-            put_pcm(converter_->finish_pcm());
+            converter_->finish_pcm_streaming([&](std::span<const PcmFrame32> chunk) -> bool {
+                if (!running() || (output_ && output_->failed()) || reconnecting_ || suspended_) return false;
+                put_pcm(chunk);
+                start_when_ready();
+                dispatch_messages();
+                check();
+                return running() && !(output_ && output_->failed()) && !reconnecting_ && !suspended_;
+            });
         } else {
-            put(converter_->finish());
-            if (s_.output==L"dop" && (format_bytes_&1)) {
+            converter_->finish_streaming([&](std::span<const BytePair> chunk) -> bool {
+                if (!running() || (output_ && output_->failed()) || reconnecting_ || suspended_) return false;
+                put(chunk);
+                start_when_ready();
+                dispatch_messages();
+                check();
+                return running() && !(output_ && output_->failed()) && !reconnecting_ && !suspended_;
+            });
+            if (running() && queue_ && !reconnecting_ && !suspended_ &&
+                s_.output==L"dop" && ((format_bytes_+stage_dsd_.size())&1)) {
                 const BytePair quiet{0x96,0x96};
                 put(std::span<const BytePair>(&quiet,1));
             }
         }
+        flush_staging();
         report_backend_change();
         print_dsp_stats(*converter_);
         std::cout<<"\n";
@@ -1046,15 +1208,23 @@ private:
     unsigned pcm_=0,base_=0,out_rate_=0;
     size_t target_=0;
     uint64_t format_bytes_=0;
+    uint64_t output_gen_=0;
     uint64_t last_consumed_=0;
-    uint64_t applied_vol_gen_=0,applied_dsp_gen_=0,applied_power_gen_=0,applied_predsp_gen_=0,applied_amp_gen_=0;
+    bool need_prebuffer_=false;
+    std::vector<BytePair> stage_dsd_;
+    std::vector<PcmFrame32> stage_pcm_;
+    uint64_t applied_vol_gen_=0,applied_dsp_gen_=0,applied_power_gen_=0,applied_predsp_gen_=0,applied_amp_gen_=0,applied_track_norm_gen_=0;
     PreDspConfig predsp_cfg_{};
     PreDspProcessor predsp_{};
+    bool has_track_lufs_=false;
+    double track_lufs_=-14.0,track_peak_=1.0;
+    Clock::time_point last_norm_emit_=Clock::now();
     Clock::time_point last_progress_=Clock::now();
     Clock::time_point next_retry_=Clock::now();
     Clock::time_point last_speed_emit_=Clock::now();
     double speed_audio_sec_=0.,speed_pre_sec_=0.,speed_ema_=0.;
     double prev_fir_sec_=0.,prev_mod_sec_=0.;
+    double converter_base_out_sec_=0.,converter_in_sec_=0.;
     bool output_started_=false;
     bool live_muted_=false;
     bool reconnecting_=false;
@@ -1097,7 +1267,56 @@ private:
         }
     }
 
+    void discard_staging() {
+        need_prebuffer_=false;
+        stage_dsd_.clear();
+        stage_pcm_.clear();
+    }
+
+    void flush_staging() {
+        if (!need_prebuffer_) return;
+        need_prebuffer_=false;
+        const double live_base=output_units_to_seconds(double(output_consumed())+double(hw_queued()));
+        converter_base_out_sec_=live_base;
+        spectrum_.rebase_audio_sec(live_base);
+        if (!stage_dsd_.empty() && queue_) {
+            size_t off=0;
+            while (off<stage_dsd_.size() && running()) {
+                const size_t avail_free=queue_->free();
+                if (!avail_free) {
+                    if (output_ && output_->failed()) break;
+                    dispatch_messages();
+                    std::this_thread::sleep_for(2ms);
+                    continue;
+                }
+                const size_t n=std::min(avail_free,stage_dsd_.size()-off);
+                queue_->push(std::span<const BytePair>(stage_dsd_.data()+off,n));
+                format_bytes_+=n;
+                off+=n;
+            }
+            stage_dsd_.clear();
+        }
+        if (!stage_pcm_.empty() && pcm_queue_) {
+            size_t off=0;
+            while (off<stage_pcm_.size() && running()) {
+                const size_t avail_free=pcm_queue_->free();
+                if (!avail_free) {
+                    if (output_ && output_->failed()) break;
+                    dispatch_messages();
+                    std::this_thread::sleep_for(2ms);
+                    continue;
+                }
+                const size_t n=std::min(avail_free,stage_pcm_.size()-off);
+                pcm_queue_->push(std::span<const PcmFrame32>(stage_pcm_.data()+off,n));
+                format_bytes_+=n;
+                off+=n;
+            }
+            stage_pcm_.clear();
+        }
+    }
+
     void release_output() {
+        discard_staging();
         converter_.reset();
         output_.reset();
         queue_.reset();
@@ -1183,7 +1402,10 @@ private:
             }
         }
         converter_=std::move(next);
+        converter_base_out_sec_=output_units_to_seconds(double(output_consumed())+double(queued()));
+        converter_in_sec_=0.;
         backend_=fir_backend(*converter_);
+        last_progress_=Clock::now();
         reset_speed_meter();
         emit_route_telemetry(next_opts);
         std::cout<<"Hot-swapped DSP converter seamlessly.\n";
@@ -1214,15 +1436,55 @@ private:
     }
 
     void put(std::span<const BytePair> data) {
-        if (!data.empty()) {
-            queue_->push(data);
-            format_bytes_+=data.size();
+        if (data.empty()) return;
+        if (need_prebuffer_) {
+            stage_dsd_.insert(stage_dsd_.end(),data.begin(),data.end());
+            if (stage_dsd_.size()>=target_) flush_staging();
+            return;
+        }
+        size_t off=0;
+        while (off<data.size() && running()) {
+            if (!queue_) break;
+            const size_t avail_free=queue_->free();
+            if (!avail_free) {
+                start_when_ready(true);
+                if (output_ && output_->failed()) break;
+                dispatch_messages();
+                check();
+                if (reconnecting_ || suspended_ || !queue_) break;
+                std::this_thread::sleep_for(2ms);
+                continue;
+            }
+            const size_t n=std::min(avail_free,data.size()-off);
+            queue_->push(data.subspan(off,n));
+            format_bytes_+=n;
+            off+=n;
         }
     }
     void put_pcm(std::span<const PcmFrame32> data) {
-        if (!data.empty()) {
-            pcm_queue_->push(data);
-            format_bytes_+=data.size();
+        if (data.empty()) return;
+        if (need_prebuffer_) {
+            stage_pcm_.insert(stage_pcm_.end(),data.begin(),data.end());
+            if (stage_pcm_.size()>=target_) flush_staging();
+            return;
+        }
+        size_t off=0;
+        while (off<data.size() && running()) {
+            if (!pcm_queue_) break;
+            const size_t avail_free=pcm_queue_->free();
+            if (!avail_free) {
+                start_when_ready(true);
+                if (output_ && output_->failed()) break;
+                dispatch_messages();
+                check();
+                if (reconnecting_ || suspended_ || !pcm_queue_) break;
+                std::this_thread::sleep_for(2ms);
+                continue;
+            }
+            const size_t n=std::min(avail_free,data.size()-off);
+            pcm_queue_->push(data.subspan(off,n));
+            format_bytes_+=n;
+            off+=n;
         }
     }
     void start_when_ready(bool force=false) {
@@ -1234,6 +1496,46 @@ private:
             last_progress_=Clock::now();
         }
     }
+    PreDspConfig effective_predsp_cfg() const {
+        PreDspConfig eff=predsp_cfg_;
+        const bool player_mode=(s_.input==L"player");
+        if (eff.loudness_norm_enabled) {
+            if (eff.loudness_norm_mode==0) {
+                // Per-Track mode: strictly Player playback only!
+                if (!player_mode) {
+                    eff.loudness_norm_enabled=false;
+                } else if (has_track_lufs_) {
+                    constexpr double kPeakCeil=0.8912509381337456;
+                    const double raw_db=std::clamp(eff.loudness_norm_target_lufs,-23.0,-10.0)-track_lufs_;
+                    const double max_safe=(track_peak_>1e-6)?(20.0*std::log10(kPeakCeil/track_peak_)):6.0;
+                    eff.loudness_norm_track_gain_db=std::clamp(std::min(raw_db,max_safe),-18.0,6.0);
+                } else {
+                    eff.loudness_norm_track_gain_db=0.0;
+                }
+            }
+        }
+        return eff;
+    }
+
+    void apply_effective_loudness_norm(bool reset_state) {
+        const PreDspConfig eff=effective_predsp_cfg();
+        predsp_.configure_loudness_norm_only(eff.loudness_norm_enabled,eff.loudness_norm_mode,
+                                             eff.loudness_norm_target_lufs,eff.loudness_norm_track_gain_db,reset_state);
+        emit_norm_telemetry(true);
+    }
+
+    void emit_norm_telemetry(bool force) {
+        const auto now=Clock::now();
+        if (!force && (now-last_norm_emit_)<250ms) return;
+        last_norm_emit_=now;
+        char b[64];
+        std::snprintf(b,sizeof(b),"@norm\t%.2f,%d,%d\n",
+                      predsp_.loudness_norm_gain_db(),
+                      predsp_.loudness_norm_active()?1:0,
+                      predsp_cfg_.loudness_norm_mode);
+        emit_stdout(b);
+    }
+
     bool start_format(unsigned rate) {
         reset_speed_meter();
         const auto settings=s_.dsp(rate);
@@ -1260,13 +1562,15 @@ private:
             output_.reset();
             queue_.reset();
             pcm_queue_.reset();
+            discard_staging();
             output_started_=false;
+            ++output_gen_;
             base_=settings.base_rate;
             out_rate_=desired_out_rate;
             const unsigned eff_latency_ms=(s_.input==L"player")?std::min<unsigned>(s_.latency_ms,300u):s_.latency_ms;
             if (is_pcm) {
                 target_=static_cast<size_t>(eff_latency_ms)*out_rate_/1000;
-                const auto tail_reserve=(s_.one.fft_taps || s_.nx.fft_taps)?size_t(out_rate_)*5:0;
+                const auto tail_reserve=(s_.one.fft_taps || s_.nx.fft_taps)?size_t(out_rate_)*2:0;
                 pcm_queue_=std::make_unique<PcmQueue>(target_+out_rate_/2+tail_reserve);
                 try {
                     output_=s_.output==L"native"
@@ -1281,7 +1585,7 @@ private:
                 }
             } else {
                 target_=static_cast<size_t>(eff_latency_ms)*out_rate_/8000;
-                const auto tail_reserve=(s_.one.fft_taps || s_.nx.fft_taps)?size_t(out_rate_)*5/8:0;
+                const auto tail_reserve=(s_.one.fft_taps || s_.nx.fft_taps)?size_t(out_rate_)*2/8:0;
                 queue_=std::make_unique<DsdQueue>(target_+out_rate_/4+tail_reserve);
                 try {
                     output_=s_.output==L"native"?open_native(s_.asio,out_rate_,*queue_,s_.asio_bytes,s_.asio_dsd_order)
@@ -1297,17 +1601,48 @@ private:
         }
         pcm_=rate;
         format_bytes_=0;
-        predsp_.configure(predsp_cfg_,pcm_,false,s_.volume_db);
+        {
+            const PreDspConfig eff=effective_predsp_cfg();
+            predsp_.configure(eff,pcm_,false,s_.volume_db);
+        }
         std::cout<<"@predsp\t"<<predsp_.summary()<<"\n";
+        emit_norm_telemetry(true);
         if (live_muted_) next->set_volume(s_.volume_db,true);
         else if (output_started_) next->begin_fade_in(0.018);
+        // When starting a fresh stream onto an already-running silent DAC (hw_queued==0),
+        // pre-buffer target_ before publishing to the live queue so the first block never
+        // plays as a brief isolated snippet followed by an underrun gap.
+        if (output_started_ && hw_queued()==0) {
+            discard_staging();
+            need_prebuffer_=true;
+        }
         converter_=std::move(next);
+        converter_base_out_sec_=output_units_to_seconds(double(output_consumed())+double(queued()));
+        converter_in_sec_=0.;
         backend_=fir_backend(*converter_);
+        last_progress_=Clock::now();
         reset_speed_meter();
         emit_route_telemetry(settings);
         state(output_started_?"playing":"buffering");
         return true;
     }
+};
+
+struct GaplessBoundary {
+    uint64_t token=0;
+    AudioTrackInfo info{};
+    double prev_duration_sec=0.;
+    double duration_sec=0.;
+    bool has_lufs=false;
+    double lufs=-14.0;
+    double peak=1.0;
+    bool rate_changed=false;
+};
+
+struct AudibleTransitionInfo {
+    bool active=false;
+    double prev_duration_sec=0.;
+    double seconds_remaining=0.;
 };
 
 class DspWorker {
@@ -1328,13 +1663,47 @@ public:
     }
 
     void flush_for_player() {
+        uint64_t want=0;
         {
             std::lock_guard guard(mutex_);
             blocks_.clear();
             queued_seconds_=0.;
             ++flush_gen_;
+            want=flush_gen_;
+            pending_audible_info_={};
         }
         changed_.notify_one();
+        // Wait briefly for DspWorker to finish its fast post-FIR fade-out and clear converter state
+        // before the main thread pushes the next track's frames (eliminates track-transition races).
+        std::unique_lock guard(mutex_);
+        flush_done_cv_.wait_for(guard,250ms,[&]{
+            return stop_.load() || completed_flush_gen_>=want || error_!=nullptr;
+        });
+    }
+
+    void push_eof_drain() {
+        std::lock_guard guard(mutex_);
+        Block b;
+        b.eof_drain=true;
+        blocks_.push_back(std::move(b));
+        changed_.notify_one();
+    }
+
+    void push_gapless_boundary(const GaplessBoundary& gb) {
+        std::lock_guard guard(mutex_);
+        Block b;
+        b.boundary=gb;
+        blocks_.push_back(std::move(b));
+        changed_.notify_one();
+    }
+
+    AudibleTransitionInfo pending_transition_info() {
+        std::lock_guard guard(mutex_);
+        return pending_audible_info_;
+    }
+
+    uint64_t last_audible_advance_token() const {
+        return last_audible_token_.load(std::memory_order_acquire);
     }
 
     void wake() { changed_.notify_one(); }
@@ -1346,10 +1715,14 @@ public:
         if (hold_input_.load(std::memory_order_relaxed)) {
             // While waiting for DAC reconnection or system suspend, discard backlog so player stays healthy.
             while (!blocks_.empty() && queued_seconds_+duration>0.25) {
-                queued_seconds_=std::max(0.,queued_seconds_-double(blocks_.front().frames.size())/blocks_.front().rate);
+                if (blocks_.front().rate>0)
+                    queued_seconds_=std::max(0.,queued_seconds_-double(blocks_.front().frames.size())/blocks_.front().rate);
                 blocks_.pop_front();
             }
-            blocks_.push_back({rate,{frames.begin(),frames.end()}});
+            Block b;
+            b.rate=rate;
+            b.frames.assign(frames.begin(),frames.end());
+            blocks_.push_back(std::move(b));
             queued_seconds_+=duration;
             changed_.notify_one();
             return;
@@ -1358,13 +1731,17 @@ public:
             // Gracefully drop stale queued PCM blocks instead of crashing the engine on transient stalls.
             size_t dropped=0;
             while (!blocks_.empty() && queued_seconds_+duration>2.) {
-                queued_seconds_=std::max(0.,queued_seconds_-double(blocks_.front().frames.size())/blocks_.front().rate);
+                if (blocks_.front().rate>0)
+                    queued_seconds_=std::max(0.,queued_seconds_-double(blocks_.front().frames.size())/blocks_.front().rate);
                 blocks_.pop_front();
                 ++dropped;
             }
             std::cout<<"Warning: PCM backlog exceeded 8 s; dropped "<<dropped<<" stale block(s) to recover.\n";
         }
-        blocks_.push_back({rate,{frames.begin(),frames.end()}});
+        Block b;
+        b.rate=rate;
+        b.frames.assign(frames.begin(),frames.end());
+        blocks_.push_back(std::move(b));
         queued_seconds_+=duration;
         changed_.notify_one();
     }
@@ -1391,13 +1768,21 @@ public:
     void close() {
         stop_=true;
         changed_.notify_all();
+        flush_done_cv_.notify_all();
         if (thread_.joinable()) thread_.join();
     }
     int visual_latency_ms() const { return latency_ms_.load(std::memory_order_relaxed); }
     void emit_spectrum() {
-        spectrum_.maybe_emit_with(emit_stdout,
-                                  spec_delay_ms_.load(std::memory_order_relaxed),
-                                  output_started_.load(std::memory_order_relaxed));
+        const bool clk=spec_clock_active_.load(std::memory_order_relaxed);
+        double spk_sec=spec_anchor_sec_.load(std::memory_order_relaxed);
+        if (clk) {
+            const int64_t now_us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+            const int64_t anc_us=spec_anchor_us_.load(std::memory_order_relaxed);
+            if (anc_us>0 && now_us>anc_us) {
+                spk_sec+=std::min(0.10,double(now_us-anc_us)*1e-6);
+            }
+        }
+        spectrum_.maybe_emit_synced(emit_stdout,spk_sec,clk);
     }
     void rethrow_error() {
         std::exception_ptr error;
@@ -1406,21 +1791,47 @@ public:
     }
 
 private:
-    struct Block { unsigned rate=0; std::vector<Frame> frames; };
+    struct Block {
+        unsigned rate=0;
+        std::vector<Frame> frames;
+        std::optional<GaplessBoundary> boundary;
+        bool eof_drain=false;
+    };
+    struct PendingAudible {
+        uint64_t output_gen=0;
+        uint64_t trigger_consumed=0;
+        bool fire_on_gen_change=false;
+        GaplessBoundary boundary{};
+    };
     bool asio_;
     LiveControlState& live_;
-    std::atomic<bool> stop_{false},clock_ready_{false},hold_input_{false},idle_drained_{true},output_started_{false};
-    std::atomic<double> fill_{0.},trim_{0.};
+    std::atomic<bool> stop_{false},clock_ready_{false},hold_input_{false},idle_drained_{true},output_started_{false},spec_clock_active_{false};
+    std::atomic<double> fill_{0.},trim_{0.},spec_anchor_sec_{0.};
+    std::atomic<int64_t> spec_anchor_us_{0};
     std::atomic<int> latency_ms_{0},spec_delay_ms_{0};
+    std::atomic<uint64_t> last_audible_token_{0};
     dsd::RealtimeSpectrum spectrum_;
     std::mutex mutex_;
     std::condition_variable changed_;
+    std::condition_variable flush_done_cv_;
     std::deque<Block> blocks_;
     uint64_t flush_gen_=0;
+    uint64_t completed_flush_gen_=0;
+    AudibleTransitionInfo pending_audible_info_{};
     double queued_seconds_=0,smoothed_=0;
     Clock::time_point last_clock_update_=Clock::now();
     std::exception_ptr error_;
     std::thread thread_;
+
+    void emit_gapless_advance(const GaplessBoundary& gb) {
+        char tbuf[256];
+        std::snprintf(tbuf,sizeof(tbuf),"%llu,%u,%u,%u,%.2f,%s,%u",
+            static_cast<unsigned long long>(gb.token),
+            gb.info.sample_rate,gb.info.channels,gb.info.bits_per_sample,
+            gb.duration_sec,gb.info.codec.c_str(),gb.info.bitrate_kbps);
+        emit_stdout(std::string("@gapless_advance\t")+tbuf+"\n");
+        last_audible_token_.store(gb.token,std::memory_order_release);
+    }
 
     void run(const Settings& settings) {
         try {
@@ -1432,10 +1843,41 @@ private:
             auto last=Clock::now();
             bool waiting=true;
             uint64_t applied_flush_gen=0;
+            std::deque<PendingAudible> pending_audible;
+
+            auto update_audible_transitions=[&]() {
+                while (!pending_audible.empty()) {
+                    const auto& front=pending_audible.front();
+                    const bool gen_changed=(playback.output_generation()!=front.output_gen);
+                    const bool reached=(gen_changed && front.fire_on_gen_change)
+                        || (!gen_changed && playback.output_consumed()>=front.trigger_consumed)
+                        || (!gen_changed && !playback.has_converter() && playback.queued()==0);
+                    if (!reached) break;
+                    emit_gapless_advance(front.boundary);
+                    pending_audible.pop_front();
+                }
+                AudibleTransitionInfo info{};
+                if (!pending_audible.empty()) {
+                    const auto& front=pending_audible.front();
+                    info.active=true;
+                    info.prev_duration_sec=front.boundary.prev_duration_sec;
+                    if (playback.output_generation()==front.output_gen) {
+                        const uint64_t cur=playback.output_consumed();
+                        const uint64_t rem=(front.trigger_consumed>cur)?(front.trigger_consumed-cur):0;
+                        info.seconds_remaining=playback.output_units_to_seconds(double(rem));
+                    } else {
+                        info.seconds_remaining=0.;
+                    }
+                }
+                std::lock_guard guard(mutex_);
+                pending_audible_info_=info;
+            };
+
             while (playback.running()) {
                 dispatch_messages();
                 playback.apply_live_updates(asio_?0.:trim_.load());
                 playback.check();
+                update_audible_transitions();
                 hold_input_.store(playback.is_reconnecting() || playback.is_suspended(),std::memory_order_relaxed);
                 const auto target=playback.target();
                 fill_.store(target?double(playback.queued())/target:0.);
@@ -1449,42 +1891,94 @@ private:
                 {
                     std::unique_lock guard(mutex_);
                     changed_.wait_for(guard,2ms,[&]{
-                        return stop_.load() || flush_gen_!=applied_flush_gen || (accept && !blocks_.empty());
+                        return stop_.load() || flush_gen_!=applied_flush_gen ||
+                               (!blocks_.empty() && (accept || blocks_.front().boundary.has_value() || blocks_.front().eof_drain));
                     });
                     if (flush_gen_!=applied_flush_gen) {
                         applied_flush_gen=flush_gen_;
                         do_flush=true;
                     } else {
                         input_pending=!blocks_.empty();
-                        if (input_pending && accept) {
+                        if (input_pending && (accept || blocks_.front().boundary.has_value() || blocks_.front().eof_drain)) {
                             next=std::move(blocks_.front());
                             blocks_.pop_front();
-                            queued_seconds_=std::max(0.,queued_seconds_-double(next.frames.size())/next.rate);
+                            if (next.rate>0)
+                                queued_seconds_=std::max(0.,queued_seconds_-double(next.frames.size())/next.rate);
                         }
                     }
                     q_in_sec=queued_seconds_;
                 }
                 const double pipe_sec=playback.pipeline_latency_seconds();
-                const int pipe_ms=std::clamp(static_cast<int>(std::lround(1000.0*pipe_sec)),0,7000);
-                const int est_ms=std::clamp(static_cast<int>(std::lround(1000.0*(pipe_sec+q_in_sec))),0,7000);
+                const int pipe_ms=std::clamp(static_cast<int>(std::lround(1000.0*pipe_sec)),0,25000);
+                const int est_ms=std::clamp(static_cast<int>(std::lround(1000.0*(pipe_sec+q_in_sec))),0,25000);
                 spec_delay_ms_.store(pipe_ms,std::memory_order_relaxed);
                 output_started_.store(playback.clock_running(),std::memory_order_relaxed);
+                spec_anchor_sec_.store(playback.speaker_position_seconds(),std::memory_order_relaxed);
+                spec_anchor_us_.store(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count(),std::memory_order_relaxed);
+                spec_clock_active_.store(playback.spec_clock_running(),std::memory_order_relaxed);
                 latency_ms_.store(est_ms,std::memory_order_relaxed);
                 if (!playback.running()) break;
                 if (do_flush) {
-                    if (playback.has_converter()) playback.soft_finish(0.);
+                    playback.fast_fade_stop(0.);
+                    pending_audible.clear();
                     playback.reset_spectrum();
                     idle_drained_.store(true,std::memory_order_relaxed);
                     waiting=true;
                     state("waiting");
+                    {
+                        std::lock_guard guard(mutex_);
+                        completed_flush_gen_=applied_flush_gen;
+                        pending_audible_info_={};
+                    }
+                    flush_done_cv_.notify_all();
+                    continue;
+                }
+                if (next.boundary.has_value()) {
+                    const auto& gb=*next.boundary;
+                    if (gb.rate_changed) {
+                        // Different sample rate: drain outgoing track cleanly before rate switch,
+                        // and record transition right at the end of the outgoing audio.
+                        if (playback.has_converter()) playback.finish();
+                        const uint64_t ahead=static_cast<uint64_t>(playback.queued());
+                        pending_audible.push_back({
+                            playback.output_generation(),
+                            playback.output_consumed()+ahead,
+                            true,
+                            gb
+                        });
+                    } else {
+                        // True 0-sample gapless boundary: converter & DAC remain 100% continuous!
+                        const double delay_units=playback.seconds_to_output_units(playback.converter_internal_delay_seconds());
+                        const uint64_t ahead=static_cast<uint64_t>(playback.queued())+
+                                             static_cast<uint64_t>(std::llround(std::max(0.,delay_units)));
+                        pending_audible.push_back({
+                            playback.output_generation(),
+                            playback.output_consumed()+ahead,
+                            false,
+                            gb
+                        });
+                    }
+                    playback.apply_gapless_track_loudness(gb.has_lufs,gb.lufs,gb.peak);
+                    update_audible_transitions();
+                    continue;
+                }
+                if (next.eof_drain) {
+                    // Immediate natural-EOF drain while output queue still has full buffer cushion
+                    // (eliminates 250 ms idle wait that caused long-tap tail underruns).
+                    if (playback.has_converter()) playback.soft_finish(asio_?0.:trim_.load());
+                    last=Clock::now()-idle_drain_ms;
                     continue;
                 }
                 if (next.rate) {
                     idle_drained_.store(false,std::memory_order_relaxed);
                     playback.feed(next.rate,next.frames,asio_?0.:trim_.load());
-                    const int post_ms=std::clamp(static_cast<int>(std::lround(1000.0*playback.pipeline_latency_seconds())),0,7000);
+                    update_audible_transitions();
+                    const int post_ms=std::clamp(static_cast<int>(std::lround(1000.0*playback.pipeline_latency_seconds())),0,25000);
                     spec_delay_ms_.store(post_ms,std::memory_order_relaxed);
                     output_started_.store(playback.clock_running(),std::memory_order_relaxed);
+                    spec_anchor_sec_.store(playback.speaker_position_seconds(),std::memory_order_relaxed);
+                    spec_anchor_us_.store(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count(),std::memory_order_relaxed);
+                    spec_clock_active_.store(playback.spec_clock_running(),std::memory_order_relaxed);
                     if (!playback.is_reconnecting() && !playback.is_suspended()) {
                         last=Clock::now();
                         waiting=false;
@@ -1498,6 +1992,7 @@ private:
                 if (input_pending || Clock::now()-last<idle_drain_ms) continue;
                 if (playback.has_converter()) playback.soft_finish(asio_?0.:trim_.load());
                 if (!playback.queued()) {
+                    update_audible_transitions();
                     idle_drained_.store(true,std::memory_order_relaxed);
                     if (!waiting) {
                         state("waiting");
@@ -1507,10 +2002,247 @@ private:
             }
             playback.summary();
         } catch (...) {
-            std::lock_guard guard(mutex_);
-            error_=std::current_exception();
+            {
+                std::lock_guard guard(mutex_);
+                error_=std::current_exception();
+            }
+            flush_done_cv_.notify_all();
         }
     }
+};
+
+struct TrackSpec {
+    uint64_t token=0;
+    std::filesystem::path path;
+    bool use_range=false;
+    double start_sec=0.0;
+    double end_sec=0.0;
+    bool valid() const { return !path.empty(); }
+};
+
+struct LufsResult {
+    bool ok=false;
+    double lufs=-14.0;
+    double peak=1.0;
+};
+
+// Isolated 3-point ITU-R BS.1770-4 K-weighted track loudness scan using its own dedicated AudioFileReader
+// so the active playback reader is NEVER sought away from 0.0 (eliminates mid-track Media Foundation seek glitches).
+LufsResult analyze_track_loudness_isolated(const TrackSpec& spec,bool allow_scan,
+                                           std::mutex& cache_mu,
+                                           std::unordered_map<std::wstring,std::pair<double,double>>& lufs_cache) {
+    LufsResult res{};
+    std::wstring key=spec.path.wstring();
+    if (spec.use_range) {
+        wchar_t rb[64];
+        std::swprintf(rb,64,L"@%.3f-%.3f",spec.start_sec,spec.end_sec);
+        key+=rb;
+    }
+    {
+        std::lock_guard lk(cache_mu);
+        if (auto it=lufs_cache.find(key); it!=lufs_cache.end()) {
+            res.ok=true; res.lufs=it->second.first; res.peak=it->second.second;
+            return res;
+        }
+    }
+    if (!allow_scan) return res;
+    try {
+        dsd::AudioFileReader scan_reader;
+        scan_reader.open(spec.path);
+        if (spec.use_range) scan_reader.set_range(spec.start_sec,spec.end_sec);
+        const auto& ti=scan_reader.info();
+        const double dur=scan_reader.duration_seconds();
+        if (ti.sample_rate<8000) return res;
+
+        dsd::detail::Biquad64 ks{},kh{};
+        dsd::detail::LoudnessNormalizer64::design_k_weighting_pair(ti.sample_rate,ks,kh);
+        std::vector<double> starts;
+        if (dur<=15.0) starts={0.0};
+        else starts={dur*0.20, dur*0.48, dur*0.72};
+        const auto deadline=Clock::now()+320ms;
+        const size_t blk_frames=std::max<size_t>(256,static_cast<size_t>(0.4*double(ti.sample_rate)));
+        const size_t want_frames=static_cast<size_t>(1.6*double(ti.sample_rate));
+        std::vector<double> blk_p;
+        std::vector<Frame> tmp;
+        double pk=0.0;
+        for (double st : starts) {
+            if (Clock::now()>=deadline) break;
+            if (st>0.1) scan_reader.seek(st);
+            ks.z1l=ks.z2l=ks.z1r=ks.z2r=0.0;
+            kh.z1l=kh.z2l=kh.z1r=kh.z2r=0.0;
+            size_t read_tot=0, cnt=0;
+            double acc=0.0;
+            while (read_tot<want_frames && Clock::now()<deadline) {
+                const size_t got=scan_reader.read(tmp,std::min<size_t>(4096,want_frames-read_tot));
+                if (!got) break;
+                read_tot+=got;
+                for (const auto& f : tmp) {
+                    pk=std::max({pk,std::abs(f.l),std::abs(f.r)});
+                    const Frame kf=kh.process(ks.process(f));
+                    acc+=kf.l*kf.l+kf.r*kf.r;
+                    if (++cnt>=blk_frames) {
+                        blk_p.push_back(acc/double(cnt));
+                        acc=0.0; cnt=0;
+                    }
+                }
+            }
+            if (cnt>=blk_frames/2) blk_p.push_back(acc/double(cnt));
+        }
+        std::vector<double> g1;
+        for (double pwr : blk_p) if (pwr>1.17e-7) g1.push_back(pwr);
+        if (!g1.empty()) {
+            double m1=0.0; for (double v:g1) m1+=v; m1/=double(g1.size());
+            const double rel_thr=m1*0.1;
+            double m2=0.0; size_t c2=0;
+            for (double v:g1) if (v>=rel_thr) { m2+=v; ++c2; }
+            const double final_p=(c2>0)?(m2/double(c2)):m1;
+            res.lufs=std::clamp(-0.691+10.0*std::log10(std::max(final_p,1e-12)),-60.0,0.0);
+            res.peak=std::clamp(pk,0.0,1.0);
+            res.ok=true;
+            std::lock_guard lk(cache_mu);
+            lufs_cache[key]={res.lufs,res.peak};
+        }
+    } catch (...) {}
+    return res;
+}
+
+struct PreloadedTrack {
+    TrackSpec spec{};
+    std::unique_ptr<dsd::AudioFileReader> reader;
+    AudioTrackInfo info{};
+    double duration_sec=0.0;
+    LufsResult lufs{};
+    bool contiguous_cue=false;
+};
+
+class GaplessPreloader {
+public:
+    GaplessPreloader(std::mutex& cache_mu,
+                     std::unordered_map<std::wstring,std::pair<double,double>>& lufs_cache)
+        : cache_mu_(cache_mu), lufs_cache_(lufs_cache) {}
+    ~GaplessPreloader() { clear(); }
+    GaplessPreloader(const GaplessPreloader&)=delete;
+    GaplessPreloader& operator=(const GaplessPreloader&)=delete;
+
+    void set_target(const TrackSpec& next_spec) {
+        clear();
+        std::lock_guard lk(mu_);
+        target_=next_spec;
+        has_target_=next_spec.valid();
+        triggered_=false;
+    }
+
+    void clear() {
+        std::thread old_thr;
+        {
+            std::lock_guard lk(mu_);
+            ++gen_;
+            has_target_=false;
+            triggered_=false;
+            ready_.reset();
+            old_thr=std::move(worker_);
+        }
+        if (old_thr.joinable()) old_thr.join();
+    }
+
+    bool has_target() {
+        std::lock_guard lk(mu_);
+        return has_target_;
+    }
+
+    void maybe_start(const TrackSpec& cur_spec,const AudioTrackInfo& cur_info,double cur_file_total_dur,
+                     double cur_pos_sec,double cur_dur_sec,bool need_lufs_scan,bool force_now) {
+        TrackSpec snap_target;
+        uint64_t snap_gen=0;
+        std::thread old_thr;
+        {
+            std::lock_guard lk(mu_);
+            if (!has_target_ || triggered_) return;
+            const bool should_start=force_now ||
+                (cur_dur_sec>0.5 ? ((cur_dur_sec-cur_pos_sec)<=15.0) : (cur_pos_sec>=2.0));
+            if (!should_start) return;
+            triggered_=true;
+            in_flight_=true;
+            snap_target=target_;
+            snap_gen=gen_;
+            old_thr=std::move(worker_);
+        }
+        if (old_thr.joinable()) old_thr.join();
+
+        const bool is_contiguous_cue =
+            snap_target.use_range && cur_spec.use_range &&
+            cur_spec.end_sec>0.0 &&
+            std::abs(snap_target.start_sec-cur_spec.end_sec)<0.02 &&
+            _wcsicmp(snap_target.path.c_str(),cur_spec.path.c_str())==0;
+
+        std::thread t([this,snap_target,snap_gen,is_contiguous_cue,cur_info,cur_file_total_dur,need_lufs_scan]() {
+            const HRESULT com_hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+            auto out=std::make_unique<PreloadedTrack>();
+            out->spec=snap_target;
+            out->contiguous_cue=is_contiguous_cue;
+            bool ok=false;
+            try {
+                if (is_contiguous_cue) {
+                    out->info=cur_info;
+                    const double s=std::max(0.0,snap_target.start_sec);
+                    out->duration_sec=(snap_target.end_sec>s)
+                        ?(snap_target.end_sec-s)
+                        :std::max(0.0,cur_file_total_dur-s);
+                    out->lufs=analyze_track_loudness_isolated(snap_target,need_lufs_scan,cache_mu_,lufs_cache_);
+                    ok=true;
+                } else {
+                    auto rdr=std::make_unique<dsd::AudioFileReader>();
+                    rdr->open(snap_target.path);
+                    if (snap_target.use_range) rdr->set_range(snap_target.start_sec,snap_target.end_sec);
+                    out->info=rdr->info();
+                    out->duration_sec=rdr->duration_seconds();
+                    out->reader=std::move(rdr);
+                    out->lufs=analyze_track_loudness_isolated(snap_target,need_lufs_scan,cache_mu_,lufs_cache_);
+                    ok=true;
+                }
+            } catch (...) {
+                ok=false;
+            }
+            {
+                std::lock_guard lk(mu_);
+                if (ok && gen_==snap_gen) ready_=std::move(out);
+                in_flight_=false;
+            }
+            cv_.notify_all();
+            if (SUCCEEDED(com_hr)) CoUninitialize();
+        });
+        std::unique_lock lk(mu_);
+        if (gen_==snap_gen) worker_=std::move(t);
+        else {
+            lk.unlock();
+            t.join();
+        }
+    }
+
+    std::unique_ptr<PreloadedTrack> take_ready(std::chrono::milliseconds wait_ms) {
+        std::unique_lock lk(mu_);
+        if (in_flight_ && wait_ms.count()>0) {
+            cv_.wait_for(lk,wait_ms,[this]{ return !in_flight_; });
+        }
+        if (!ready_) return nullptr;
+        auto out=std::move(ready_);
+        has_target_=false;
+        triggered_=false;
+        return out;
+    }
+
+private:
+    std::mutex& cache_mu_;
+    std::unordered_map<std::wstring,std::pair<double,double>>& lufs_cache_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    uint64_t gen_=0;
+    TrackSpec target_{};
+    bool has_target_=false;
+    bool triggered_=false;
+    bool in_flight_=false;
+    std::unique_ptr<PreloadedTrack> ready_;
+    std::thread worker_;
 };
 
 int stream(const Settings& s) {
@@ -1557,21 +2289,48 @@ int stream(const Settings& s) {
     LiveControlState live(s);
     DspWorker worker(s,live);
     LiveStdinReader stdin_reader(s.live_control || player_mode);
-    dsd::AudioFileReader player_reader;
+    std::unique_ptr<dsd::AudioFileReader> player_reader;
+    std::mutex lufs_cache_mu;
+    std::unordered_map<std::wstring,std::pair<double,double>> lufs_cache;
+    GaplessPreloader preloader(lufs_cache_mu,lufs_cache);
+    TrackSpec decoding_spec{};
+    TrackSpec audible_spec{};
+    uint64_t seen_audible_token=0;
     bool player_playing=false;
     bool player_eof_pending=false;
+    bool player_gapless_swap_wait=false;
     auto last_pos_emit=Clock::now();
+
+    auto is_per_track_norm_enabled=[&]() -> bool {
+        std::lock_guard guard(live.lock);
+        return live.predsp.loudness_norm_enabled && live.predsp.loudness_norm_mode==0;
+    };
+    auto sync_audible_spec=[&]() {
+        const uint64_t tok=worker.last_audible_advance_token();
+        if (tok!=seen_audible_token) {
+            seen_audible_token=tok;
+            if (decoding_spec.token==tok) audible_spec=decoding_spec;
+        }
+    };
     const auto emit_player_pos=[&](bool force=false) {
         if (!player_mode) return;
+        sync_audible_spec();
         const auto now=Clock::now();
         if (!force && now-last_pos_emit<200ms) return;
         last_pos_emit=now;
-        const double dur=player_reader.is_open()?player_reader.duration_seconds():0.;
-        const double raw_pos=player_reader.is_open()?player_reader.position_seconds():0.;
-        const double lat=(player_playing || player_eof_pending)?(worker.visual_latency_ms()*0.001):0.;
-        const double pos=std::clamp(raw_pos-lat,0.,dur>0.?dur:raw_pos);
+        const auto pti=worker.pending_transition_info();
+        double dur=0., pos=0.;
+        if (pti.active) {
+            dur=pti.prev_duration_sec;
+            pos=std::clamp(dur-pti.seconds_remaining,0.,dur);
+        } else {
+            dur=(player_reader && player_reader->is_open())?player_reader->duration_seconds():0.;
+            const double raw_pos=(player_reader && player_reader->is_open())?player_reader->position_seconds():0.;
+            const double lat=(player_playing || player_eof_pending)?(worker.visual_latency_ms()*0.001):0.;
+            pos=std::clamp(raw_pos-lat,0.,dur>0.?dur:raw_pos);
+        }
         char pbuf[96];
-        std::snprintf(pbuf,sizeof(pbuf),"%.2f,%.2f,%d",pos,dur,(player_playing || player_eof_pending)?1:0);
+        std::snprintf(pbuf,sizeof(pbuf),"%.2f,%.2f,%d",pos,dur,(player_playing || player_eof_pending || player_gapless_swap_wait)?1:0);
         emit_stdout(std::string("@pos\t")+pbuf+"\n");
     };
     const auto handle_live_command=[&](const std::string& line) {
@@ -1667,43 +2426,138 @@ int stream(const Settings& s) {
                 const auto* u8b=reinterpret_cast<const char8_t*>(arg.data());
                 const std::filesystem::path p(u8b,u8b+arg.size());
                 auto cfg=PreDspConfig::load_file(p);
-                std::lock_guard guard(live.lock);
-                live.predsp=std::move(cfg);
-                ++live.predsp_gen;
-                worker.wake();
-            } else if (player_mode && cmd=="play" && !arg.empty()) {
-                const auto* u8b=reinterpret_cast<const char8_t*>(arg.data());
-                const std::filesystem::path p(u8b,u8b+arg.size());
+                const bool want_track_norm=(cfg.loudness_norm_enabled && cfg.loudness_norm_mode==0);
+                {
+                    std::lock_guard guard(live.lock);
+                    live.predsp=std::move(cfg);
+                    ++live.predsp_gen;
+                    worker.wake();
+                }
+                // If user enabled Per-Track Loudness Norm while a track is already playing, analyze it cleanly via isolated reader!
+                if (player_mode && want_track_norm && audible_spec.valid()) {
+                    const auto lr=analyze_track_loudness_isolated(audible_spec,true,lufs_cache_mu,lufs_cache);
+                    if (lr.ok) {
+                        std::lock_guard guard(live.lock);
+                        live.has_track_loudness=true;
+                        live.track_lufs=lr.lufs;
+                        live.track_peak=lr.peak;
+                        ++live.track_norm_gen;
+                        worker.wake();
+                    }
+                }
+            } else if (player_mode && (cmd=="queue_next" || cmd=="queue_next_range") && !arg.empty()) {
+                uint64_t tok=0;
+                double rs=0.0, re=0.0;
+                bool use_r=false;
+                std::string path_arg;
+                const auto sp0=arg.find(' ');
+                if (sp0==std::string::npos) return;
+                const auto rt=std::from_chars(arg.data(),arg.data()+sp0,tok);
+                if (rt.ec!=std::errc{} || tok==0) return;
+                if (cmd=="queue_next_range") {
+                    const auto sp1=arg.find(' ',sp0+1);
+                    if (sp1==std::string::npos) return;
+                    const auto sp2=arg.find(' ',sp1+1);
+                    if (sp2==std::string::npos) return;
+                    const auto r1=std::from_chars(arg.data()+sp0+1,arg.data()+sp1,rs);
+                    const auto r2=std::from_chars(arg.data()+sp1+1,arg.data()+sp2,re);
+                    if (r1.ec!=std::errc{} || r2.ec!=std::errc{}) return;
+                    path_arg=arg.substr(sp2+1);
+                    use_r=true;
+                } else {
+                    path_arg=arg.substr(sp0+1);
+                }
+                if (path_arg.empty()) return;
+                const auto* u8b=reinterpret_cast<const char8_t*>(path_arg.data());
+                TrackSpec next_spec{tok,std::filesystem::path(u8b,u8b+path_arg.size()),use_r,rs,re};
+                preloader.set_target(next_spec);
+            } else if (player_mode && cmd=="clear_next") {
+                preloader.clear();
+            } else if (player_mode && (cmd=="play" || cmd=="play_range") && !arg.empty()) {
+                double range_start=0.0, range_end=0.0;
+                bool use_range=false;
+                std::string path_arg=arg;
+                if (cmd=="play_range") {
+                    const auto sp1=arg.find(' ');
+                    if (sp1==std::string::npos) return;
+                    const auto sp2=arg.find(' ',sp1+1);
+                    if (sp2==std::string::npos) return;
+                    const auto r1=std::from_chars(arg.data(),arg.data()+sp1,range_start);
+                    const auto r2=std::from_chars(arg.data()+sp1+1,arg.data()+sp2,range_end);
+                    if (r1.ec!=std::errc{} || r2.ec!=std::errc{}) return;
+                    path_arg=arg.substr(sp2+1);
+                    if (path_arg.empty()) return;
+                    use_range=true;
+                }
+                const auto* u8b=reinterpret_cast<const char8_t*>(path_arg.data());
+                const std::filesystem::path p(u8b,u8b+path_arg.size());
                 player_playing=false;
                 player_eof_pending=false;
+                player_gapless_swap_wait=false;
+                preloader.clear();
                 worker.flush_for_player();
                 try {
-                    player_reader.open(p);
-                    const auto& ti=player_reader.info();
-                    char tbuf[192];
-                    std::snprintf(tbuf,sizeof(tbuf),"%u,%u,%u,%.2f,%s",
-                        ti.sample_rate,ti.channels,ti.bits_per_sample,ti.duration_sec,ti.codec.c_str());
+                    auto rdr=std::make_unique<dsd::AudioFileReader>();
+                    rdr->open(p);
+                    if (use_range) rdr->set_range(range_start,range_end);
+                    player_reader=std::move(rdr);
+                    decoding_spec={0,p,use_range,range_start,range_end};
+                    audible_spec=decoding_spec;
+                    const auto& ti=player_reader->info();
+                    const double eff_dur=player_reader->duration_seconds();
+                    // Isolated loudness scan (uses a separate temporary reader & only scans when Per-Track Norm is active!)
+                    const auto lr=analyze_track_loudness_isolated(decoding_spec,is_per_track_norm_enabled(),lufs_cache_mu,lufs_cache);
+                    {
+                        std::lock_guard guard(live.lock);
+                        live.has_track_loudness=lr.ok;
+                        live.track_lufs=lr.lufs;
+                        live.track_peak=lr.peak;
+                        ++live.track_norm_gen;
+                        worker.wake();
+                    }
+                    char tbuf[224];
+                    std::snprintf(tbuf,sizeof(tbuf),"%u,%u,%u,%.2f,%s,%u",
+                        ti.sample_rate,ti.channels,ti.bits_per_sample,eff_dur,ti.codec.c_str(),ti.bitrate_kbps);
                     emit_stdout(std::string("@track\t")+tbuf+"\n");
                     player_playing=true;
                     emit_player_pos(true);
                 } catch (const std::exception& ex) {
-                    player_reader.close();
+                    player_reader.reset();
+                    decoding_spec={};
+                    audible_spec={};
                     emit_stdout(std::string("@playerr\t")+ex.what()+"\n");
                     emit_player_pos(true);
                 }
             } else if (player_mode && cmd=="pause") {
-                if (player_playing) {
-                    const double lat=worker.visual_latency_ms()*0.001;
-                    const double target=std::max(0.,player_reader.position_seconds()-lat);
+                if (player_playing || player_gapless_swap_wait) {
+                    sync_audible_spec();
+                    const auto pti=worker.pending_transition_info();
+                    double target=0.;
+                    if (pti.active) {
+                        target=std::clamp(pti.prev_duration_sec-pti.seconds_remaining,0.,pti.prev_duration_sec);
+                    } else if (player_reader && player_reader->is_open()) {
+                        const double lat=worker.visual_latency_ms()*0.001;
+                        target=std::max(0.,player_reader->position_seconds()-lat);
+                    }
                     player_playing=false;
                     player_eof_pending=false;
+                    player_gapless_swap_wait=false;
                     worker.flush_for_player();
-                    if (player_reader.is_open()) player_reader.seek(target);
+                    if (pti.active && audible_spec.valid()) {
+                        // User paused in the tiny gapless overlap window -> restore Track N cleanly
+                        auto rdr=std::make_unique<dsd::AudioFileReader>();
+                        rdr->open(audible_spec.path);
+                        if (audible_spec.use_range) rdr->set_range(audible_spec.start_sec,audible_spec.end_sec);
+                        player_reader=std::move(rdr);
+                        decoding_spec=audible_spec;
+                    }
+                    if (player_reader && player_reader->is_open()) player_reader->seek(target);
                     emit_player_pos(true);
                 }
             } else if (player_mode && cmd=="resume_play") {
-                if (player_reader.is_open() && !player_playing) {
+                if (player_reader && player_reader->is_open() && !player_playing) {
                     player_eof_pending=false;
+                    player_gapless_swap_wait=false;
                     player_playing=true;
                     emit_player_pos(true);
                 }
@@ -1711,24 +2565,69 @@ int stream(const Settings& s) {
                 double sec=0.;
                 const auto end=arg.data()+arg.size();
                 const auto res=std::from_chars(arg.data(),end,sec);
-                if (res.ec==std::errc{} && player_reader.is_open()) {
-                    const bool was_playing=player_playing || player_eof_pending;
+                if (res.ec==std::errc{} && player_reader && player_reader->is_open()) {
+                    sync_audible_spec();
+                    const bool was_playing=player_playing || player_eof_pending || player_gapless_swap_wait;
+                    const bool in_overlap=worker.pending_transition_info().active;
                     player_eof_pending=false;
+                    player_gapless_swap_wait=false;
                     worker.flush_for_player();
-                    player_reader.seek(sec);
+                    if (in_overlap && audible_spec.valid()) {
+                        // User sought in the tiny gapless overlap window -> reopen Track N cleanly!
+                        auto rdr=std::make_unique<dsd::AudioFileReader>();
+                        rdr->open(audible_spec.path);
+                        if (audible_spec.use_range) rdr->set_range(audible_spec.start_sec,audible_spec.end_sec);
+                        player_reader=std::move(rdr);
+                        decoding_spec=audible_spec;
+                    }
+                    player_reader->seek(sec);
                     player_playing=was_playing;
                     emit_player_pos(true);
                 }
             } else if (player_mode && cmd=="stop_play") {
                 player_playing=false;
                 player_eof_pending=false;
-                player_reader.close();
+                player_gapless_swap_wait=false;
+                preloader.clear();
+                player_reader.reset();
+                decoding_spec={};
+                audible_spec={};
                 worker.flush_for_player();
                 emit_player_pos(true);
             }
         } catch (const std::exception& ex) {
             std::cout<<"Live command ignored ("<<cmd<<"): "<<ex.what()<<"\n";
         }
+    };
+    auto try_execute_gapless_swap=[&]() -> bool {
+        if (!player_reader || !player_reader->is_open() || !preloader.has_target()) return false;
+        const auto cur_info=player_reader->info();
+        const double cur_dur=player_reader->duration_seconds();
+        preloader.maybe_start(decoding_spec,cur_info,cur_info.duration_sec,
+                              player_reader->position_seconds(),cur_dur,
+                              is_per_track_norm_enabled(),true);
+        auto pre=preloader.take_ready(2000ms);
+        if (!pre) return false;
+
+        const bool rate_changed=(pre->info.sample_rate!=cur_info.sample_rate);
+        if (pre->contiguous_cue) {
+            player_reader->advance_range_in_place(pre->spec.start_sec,pre->spec.end_sec);
+        } else {
+            if (!pre->reader || !pre->reader->is_open()) return false;
+            player_reader=std::move(pre->reader);
+        }
+        decoding_spec=pre->spec;
+        GaplessBoundary gb{};
+        gb.token=pre->spec.token;
+        gb.info=player_reader->info();
+        gb.prev_duration_sec=cur_dur;
+        gb.duration_sec=player_reader->duration_seconds();
+        gb.has_lufs=pre->lufs.ok;
+        gb.lufs=pre->lufs.lufs;
+        gb.peak=pre->lufs.peak;
+        gb.rate_changed=rate_changed;
+        worker.push_gapless_boundary(gb);
+        return true;
     };
     unsigned last_rate=0;
     while (!stopping()) {
@@ -1737,14 +2636,40 @@ int stream(const Settings& s) {
         worker.rethrow_error();
         pending.clear();
         if (player_mode) {
-            if (player_playing && player_reader.is_open()) {
+            sync_audible_spec();
+            if (player_playing && player_reader && player_reader->is_open()) {
+                if (preloader.has_target()) {
+                    const auto& ci=player_reader->info();
+                    preloader.maybe_start(decoding_spec,ci,ci.duration_sec,
+                                          player_reader->position_seconds(),player_reader->duration_seconds(),
+                                          is_per_track_norm_enabled(),false);
+                }
                 if (worker.input_queued_seconds()<0.30) {
-                    const size_t got=player_reader.read(pending,2048);
+                    const size_t got=player_reader->read(pending,2048);
                     if (got>0) {
-                        worker.push(player_reader.info().sample_rate,pending);
+                        worker.push(player_reader->info().sample_rate,pending);
+                    } else if (preloader.has_target()) {
+                        // Hold swap until input queue <= 150 ms so seek on Track N stays responsive right up to the end
+                        player_playing=false;
+                        player_gapless_swap_wait=true;
                     } else {
                         player_playing=false;
                         player_eof_pending=true;
+                        worker.push_eof_drain();
+                    }
+                }
+            } else if (player_gapless_swap_wait) {
+                if (!preloader.has_target()) {
+                    player_gapless_swap_wait=false;
+                    player_eof_pending=true;
+                    worker.push_eof_drain();
+                } else if (worker.input_queued_seconds()<=0.15) {
+                    player_gapless_swap_wait=false;
+                    if (try_execute_gapless_swap()) {
+                        player_playing=true;
+                    } else {
+                        player_eof_pending=true;
+                        worker.push_eof_drain();
                     }
                 }
             } else if (player_eof_pending) {
@@ -1763,9 +2688,10 @@ int stream(const Settings& s) {
             worker.update_trim(nullptr,capture->rate());
         } else {
             auto* shared=map.get();
-            if (shared->dropped.load()) {
-                if (worker.is_holding_input()) shared->dropped.store(0,std::memory_order_relaxed);
-                else throw std::runtime_error("ASIO input ring overflow");
+            if (const uint64_t dropped=shared->dropped.exchange(0,std::memory_order_relaxed)) {
+                if (!worker.is_holding_input()) {
+                    std::cout<<"Warning: ASIO input ring dropped "<<dropped<<" packet(s); recovering seamlessly.\n";
+                }
             }
             for (unsigned batch=0;batch<16 && shared->front();++batch) {
                 pending.clear();
@@ -1814,7 +2740,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         if (s.diagnose) {
             std::cout<<"=== Engine Environment ===\n"
-                     <<"Version : 1.3.0\n"
+                     <<"Version : 2.0.0\n"
                      <<"AVX-512 : "<<(trellis_avx512_available()?"available":"not available")<<"\n";
             print_gpus(false);
             std::cout<<"\n=== Audio Devices ===\n";

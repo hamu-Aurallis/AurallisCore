@@ -1,30 +1,32 @@
 ========================================================================
-Aurallis Core 1.3.0  はじめに（導入・操作・トラブル対処ガイド）
+Aurallis Core 2.0.0  はじめに（導入・操作・トラブル対処ガイド）
 ========================================================================
 
-内蔵のダイレクト FP64 音楽プレーヤー（PLAYER タブ）による直接再生、または
-Qobuz・foobar2000 などの外部音楽プレーヤーから仮想 ASIO ドライバ／WASAPI
-ループバック経由でステレオ PCM を受け取り、全段 FP64（64-bit 浮動小数点）
-Pre-DSP（12 バンド PEQ・ISO 226 ラウドネス・WAV コンボリューション・
-BS2B / ITD クロスフィード・NOS 補償）、出力段アナログモデリング
-「Aurallis Organic Engine」、最高品位 DSD 変換（最大 DSD512）または
-高精細 PCM アップサンプリング（最大 705.6 / 768 kHz）を行って DAC へ出力する
-Windows 向けオープンソース（GPLv3）ソフトです。
+内蔵のダイレクト 106-bit / FP64 音楽プレーヤー（PLAYER タブ）による直接再生、
+または Qobuz・foobar2000・Roon などの外部音楽プレーヤーから仮想 ASIO ドライバ
+／WASAPI ループバック・録音入力経由でステレオ PCM を受け取り、全段 64-bit
+FP64 / 106-bit Double-Double の Pre-DSP（デクランプ 12 バンド PEQ・360° 空間
+オーディオ・Aurallis Organic Engine・ISO 226 ラウドネス・BS.1770-4 ラウドネス
+正規化・WAV コンボリューション・BS2B/ITD クロスフィード・NOS 補償）、最高品位
+DSD 変換（最大 DSD512）または高精細 PCM アップサンプリング（最大 705.6 /
+768 kHz）を行って DAC へ出力する Windows 向けオープンソース（GPLv3）ソフトです。
 
-  - メイン操作画面     : AurallisCore.exe
+  - メイン操作画面     : AurallisCore.exe（ネイティブ C++20 GPU UI）
   - 変換エンジン本体   : bin\AurallisCoreEngine.exe
   - 仮想ASIOドライバ   : bin\AurallisCoreDriver.dll
-  - 詳しい解説         : README.md / FILTER_AND_MODULATOR_GUIDE.md
+  - CUDA カーネル      : bin\polyphase.ptx / nupols_fdl.ptx / nupols_fdl_dd.ptx
+  - 詳しい解説         : README.ja.md / README.md / FILTER_AND_MODULATOR_GUIDE.md
 
 ------------------------------------------------------------------------
 1. 動作要件
 ------------------------------------------------------------------------
-- OS  : Windows 11 / 10 64-bit（.NET Framework 4.8 以降）
+- OS  : Windows 11 / 10 64-bit（.NET Framework 不要・ネイティブ C++20 動作）
 - CPU : AVX2 / FMA 対応 x64 CPU
-        （AVX-512 対応 CPU は Aurallis7 を自動高速化 /
+        （AVX-512 対応 CPU は Aurallis7 / 106-bit FFT を自動高速化 /
           Intel ハイブリッド CPU は自動で P コア優先＋HighQoS 制御）
-- GPU : 任意（NVIDIA CUDA / AMD Radeon RDNA2+・Intel Arc B などの
-        OpenCL FP64 対応。非対応環境は自動で CPU 処理）
+- GPU : UI 描画に一般的な D3D11 GPU。DSP 高速化は任意（NVIDIA CUDA /
+        AMD Radeon RDNA2+・Intel Arc B などの OpenCL FP64 対応。非対応環境は
+        自動で CPU 処理）
 - DAC : 公式 ASIO ドライバ対応 USB DAC、または WASAPI 排他対応 DAC
 
 ------------------------------------------------------------------------
@@ -42,25 +44,28 @@ Windows 向けオープンソース（GPLv3）ソフトです。
     （または WASAPI / DoP 出力先）を選びます（変更は即時自動保存されます）。
     ※DSD 時の「44.1/48kHz系統の設定」は、多くの DAC で安定動作する
       既定の「44.1 kHz系に固定」のままお使いください。
+    ※迷ったときは「詳細設定」上部の「使い方ガイド」を参照できます。
 
-[ステップ 3] フィルター・音量・Pre-DSP を選ぶ（HOME / PEQ / DSP タブ）
-  - HOME の「サウンドコントロール」でフォーマット・フィルター・
-    モジュレーターを選びます（再生中のライブ切替にも対応）。
-    おすすめ設定（DSD256）:
-      1x フィルター  : aura-apod-minimax-Min
-                       （または aura-analog-adaptive-transient）
-      Nx フィルター  : aura-hires-clean-Inter
-      モジュレーター : Aurallis7-256-optimized（AVX2 は Aurallis7-256-AVX2）
-      FP64高精度デジタルボリューム:
-                       -3.0 dB（-99.0〜0.0 dB、ホイールで 0.5 dB /
-                       Shift＋ホイール・上下ドラッグで 0.1 dB 単位調整）
-  - 必要に応じて下部「PEQ / DSP」タブから 12 バンド PEQ・ISO 226 ラウドネス・
-    WAV コンボリューション・BS2B/ITD クロスフィード・NOS 補償等を設定できます。
+[ステップ 3] 音質・ボリューム・Pre-DSP を選ぶ（HOME / PEQ / DSP タブ）
+  - HOME の「サウンドコントロール」上部で「かんたん」／「高度」を切替可能。
+    ・かんたんモード: 出力フォーマット・システム負荷（低/中/高）・音の傾向
+      プリセット（4 種）を選ぶだけで最適設定が自動適用されます。
+    ・高度モード: 1x / Nx フィルター（最大 16M タップ 106-bit WTA 等）・
+      モジュレーター（Aurallis7-* / SDM9 等）・Organic Engine 詳細ノブを
+      個別に調整できます。各所の (i) ボタンから詳しい説明を確認できます。
+  - 右側のデジタルボリュームは -99.0〜0.0 dB（既定 -3.0 dB、ホイールで 0.5 dB /
+    Shift＋ホイール・上下ドラッグで 0.1 dB 単位調整）。下部にラウドネス正規化
+    （曲ごと／常時）も統合されています。
+  - 下部「PEQ / DSP」タブから 360° 空間オーディオ・12 バンド PEQ・ISO 226
+    ラウドネス・WAV コンボリューション・BS2B/ITD クロスフィード・NOS 補償等を
+    ライブ調整できます。
 
 [ステップ 4] 再生を開始する
   (方法 A: 内蔵プレーヤー「PLAYER」タブで聴く・仮想ドライバ登録不要)
   1. 下部タブの「PLAYER」を開き、左ペイン「フォルダ」から音楽フォルダーを追加。
-  2. WAV / AIFF / DSF / FLAC / MP3 / M4A / WMA / OGG をそのまま再生できます。
+  2. FLAC / DSF・DFF / WAV / AIFF / MP3 / M4A / WMA / OGG（.cue・埋め込み
+     CUESHEET・0 サンプルギャップレス・同期歌詞・全画面 Now Playing 対応）を
+     そのまま高音質再生できます。
 
   (方法 B: 外部プレーヤーから仮想 ASIO ドライバで聴く・初回のみ登録)
   1. 未登録時は HOME 右下に「仮想ドライバ登録」ボタンが出ます。
@@ -83,16 +88,16 @@ Windows 向けオープンソース（GPLv3）ソフトです。
     同じ DAC を使っている他アプリ（プレーヤー等）の再生を停止し、
     必要ならプレーヤーの出力先を一度別デバイスへ切り替えて戻します。
     ※内蔵プレーヤーと外部仮想ドライバは排他分離されています。
-- 音が出るまで 1〜3 秒ほど間がある:
+- 音が出るまで数秒ほど間がある:
     初期バッファ（既定 750 ms）と長尺フィルターの先読み遅延による
-    正常動作です（419 万タップの aura-sinc-4m-nupols は約 3 秒）。
+    正常動作です（4M タップで約 3 秒、8M/16M タップで約 6〜12 秒）。
 - 音切れが出る:
     DSD512 で AVX-512 非対応 CPU の場合は「Aurallis7-512-AVX2」または
-    「SDM7 High Precision 512x」を選び、「詳細設定」タブの
+    「SDM9」/「SDM7 High Precision 512x」を選び、「詳細設定」タブの
     「初期バッファ（ms）」を増やしてください。
 - 不具合報告（診断レポートの保存）:
-    必ず「停止」を押した状態で右下の「診断レポート」をクリックし、
-    作成された logs\AurallisCore-diag-*.txt をお送りください。
+    必ず「停止」を押した状態で「診断レポート」をクリックし、作成された
+    logs\AurallisCore-diag-*.txt をお送りください。
 - 自動アップデート:
     「詳細設定」タブ →「About（アップデート・開発者支援）」から
     GitHub Releases の最新版確認・SHA-256 検証付き自動更新が可能です。

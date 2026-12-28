@@ -18,7 +18,7 @@ template<class L,bool Isi> class Beam final : public TrellisChannel {
 
     struct State {
         std::array<D,9> row;
-        D density,cost;
+        D density,pulse_density,cost;
         K history;
         uint64_t best_history;
     };
@@ -26,9 +26,12 @@ template<class L,bool Isi> class Beam final : public TrellisChannel {
 public:
     Beam(NoiseShaper preset,unsigned rate,double gain,unsigned skip,unsigned channel)
         : transfer_(preset,rate),gain_(gain*preset.drive),ceiling_(preset.clamp_limit),
-          low_(-std::expm1(-2*pi*50000./rate)),high_(-std::expm1(-2*pi*500000./rate)),
+          low_(-std::expm1(-2*pi*(preset.oob_low_hz>0.?preset.oob_low_hz:50000.)/rate)),
+          high_(-std::expm1(-2*pi*(preset.oob_high_hz>0.?preset.oob_high_hz:500000.)/rate)),
           oob_(preset.oob_weight),weight_(preset.trellis_state_weight),isi_(preset.isi_weight),
           target_density_(preset.isi_target),
+          isi_volterra_(preset.isi_volterra_weight),
+          target_pulse_(preset.isi_pulse_target),
           dither_(preset.dither),seed_(channel==0?0x89b62a4bef0c5915ull:0xac872e47e3c42ca9ull),
           traceback_(preset.traceback),discard_(skip+preset.traceback-1),channel_(channel) {
         for (unsigned i=0;i<3;++i) {
@@ -77,7 +80,7 @@ public:
 
 private:
     NoiseTransfer transfer_;
-    double gain_,ceiling_,low_,high_,oob_,weight_,isi_,target_density_,dither_;
+    double gain_,ceiling_,low_,high_,oob_,weight_,isi_,target_density_,isi_volterra_,target_pulse_,dither_;
     uint64_t seed_;
     unsigned traceback_,discard_,channel_,age_=0,used_=0;
     unsigned partial_=0;
@@ -132,6 +135,7 @@ private:
     static void reset(State& state,uint64_t history) {
         for (auto& row:state.row) row=L::real(0.);
         state.density=L::real(0.);
+        state.pulse_density=L::real(0.);
         state.cost=L::choose(L::real(unavailable),L::real(0.),L::eq(L::indices(),L::integer(0)));
         state.history=L::integer(history);
         state.best_history=history;
@@ -173,8 +177,11 @@ private:
         auto bias=std::abs(dither);
         auto density=state.density;
         auto density_delta=L::real(0.);
+        auto pulse_density=state.pulse_density;
+        auto pulse_delta=L::real(0.);
         if constexpr (Isi) {
-            const auto isi_eff=isi_*std::clamp(1.-6.*std::max(0.,std::abs(x)-.50),0.,1.);
+            const auto taper=std::clamp(1.-6.*std::max(0.,std::abs(x)-.50),0.,1.);
+            const auto isi_eff=isi_*taper;
             const auto previous=L::choose(L::real(-1.),L::real(1.),
                                           L::eq(L::band(state.history,L::integer(1)),L::integer(1)));
             preference=L::fma(L::real(-isi_eff)*(state.density-L::real(target_density_)),previous,preference);
@@ -182,6 +189,23 @@ private:
             const auto flip=L::fma(L::real(.5),previous,L::real(.5));
             density=L::fma(L::real(flip_alpha),flip-state.density,state.density);
             density_delta=L::real(-flip_alpha)*previous;
+            if (isi_volterra_!=0.) {
+                // 2nd-order Volterra ISI (b[n-2], b[n-1], b[n]): stabilize isolated 1-UI pulses (010/101)
+                // to minimize switched-capacitor settling modulation (AKM AK4490 SCF / discrete 1-bit DACs).
+                // Taper gently to 0 by |x| = 0.585 to preserve full high-modulation (+6 dBTP) stability margin.
+                const auto vol_taper=std::clamp(1.-8.*std::max(0.,std::abs(x)-.46),0.,1.);
+                const auto vol_eff=isi_volterra_*vol_taper;
+                const auto prev2=L::choose(L::real(-1.),L::real(1.),
+                                           L::eq(L::band(state.history,L::integer(2)),L::integer(2)));
+                // volterra_dir = 0.5*(p2 - p1): -1 for (0,1)->010 on neg, +1 for (1,0)->101 on pos, 0 for 00/11.
+                const auto volterra_dir=L::real(.5)*(prev2-previous);
+                preference=L::fma(L::real(vol_eff)*(state.pulse_density-L::real(target_pulse_)),volterra_dir,preference);
+                bias+=vol_eff*std::max(target_pulse_,1.-target_pulse_);
+                const auto pulse_neg=L::choose(L::real(0.),L::real(1.),
+                                               L::eq(L::band(state.history,L::integer(3)),L::integer(1)));
+                pulse_density=L::fma(L::real(flip_alpha),pulse_neg-state.pulse_density,state.pulse_density);
+                pulse_delta=L::real(flip_alpha)*volterra_dir;
+            }
         }
         // A common offset keeps both branch scores nonnegative before packing.
         const auto base=state.cost+L::real(bias);
@@ -221,7 +245,11 @@ private:
             const auto value=move(next[row]);
             state.row[row]=L::add_selected(value,L::real(delta_[row]),sign);
         }
-        if constexpr (Isi) state.density=L::add_selected(move(density),move(density_delta),sign);
+        if constexpr (Isi) {
+            state.density=L::add_selected(move(density),move(density_delta),sign);
+            if (isi_volterra_!=0.)
+                state.pulse_density=L::add_selected(move(pulse_density),move(pulse_delta),sign);
+        }
         state.history=L::bor(L::left(L::permute(state.history,parent)),L::band(sign,L::integer(1)));
         const auto cost=L::doubles(L::band(live,L::integer(~15ull)));
         const auto best_score=std::bit_cast<double>(best&~15ull);
@@ -234,7 +262,7 @@ private:
 
 template<class L>
 std::unique_ptr<TrellisChannel> channel(NoiseShaper p,unsigned rate,double gain,unsigned skip,unsigned ch) {
-    if (p.isi_weight!=0.) return std::make_unique<Beam<L,true>>(p,rate,gain,skip,ch);
+    if (p.isi_weight!=0. || p.isi_volterra_weight!=0.) return std::make_unique<Beam<L,true>>(p,rate,gain,skip,ch);
     return std::make_unique<Beam<L,false>>(p,rate,gain,skip,ch);
 }
 }

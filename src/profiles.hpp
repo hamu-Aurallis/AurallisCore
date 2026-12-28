@@ -22,10 +22,12 @@ inline constexpr Filter reference_fir(ReferenceDesign design,Phase phase=Phase::
     f.reference=design;
     return f;
 }
-inline constexpr Filter nonuniform_long() {
-    auto f=fft_fir(4194305,27);
+inline constexpr Filter nonuniform_long(unsigned taps=4194305,double beta=27.,Band band=Band::standard,
+                                        Precision prec=Precision::fp64) {
+    auto f=fft_fir(taps,beta,band);
     f.nonuniform=true;
     f.stage=64;
+    f.precision=prec;
     return f;
 }
 
@@ -42,7 +44,12 @@ inline constexpr FilterPreset filter_presets[]={
     {"aura-analog-asym-transient",reference_fir(ReferenceDesign::analog_asym,Phase::intermediate)},
     {"aura-analog-nonring-gauss",reference_fir(ReferenceDesign::analog_nonring,Phase::linear)},
     {"aura-analog-adaptive-transient",reference_fir(ReferenceDesign::analog_adaptive,Phase::linear)},
-    {"aura-sinc-4m-nupols",nonuniform_long()},
+    {"aura-wta-4m-106bit",nonuniform_long(4194305,24.5,Band::wta,Precision::dd106)},
+    {"aura-wta-8m-106bit",nonuniform_long(8388609,25.5,Band::wta,Precision::dd106)},
+    {"aura-wta-16m-106bit",nonuniform_long(16777217,26.5,Band::wta,Precision::dd106)},
+    {"aura-sinc-4m-nupols",nonuniform_long(4194305,27.,Band::standard,Precision::fp64)},
+    {"aura-sinc-8m-nupols",nonuniform_long(8388609,30.,Band::standard,Precision::fp64)},
+    {"aura-sinc-16m-nupols",nonuniform_long(16777217,31.,Band::standard,Precision::fp64)},
     // Ultra-long single-stage FFT FIR filters (with tap length)
     {"sinc-64k",fft_fir(65537,11)},
     {"sinc-256k",fft_fir(262145,13)},
@@ -103,6 +110,8 @@ inline constexpr FilterPreset filter_presets[]={
 };
 
 inline Filter filter_from(std::string_view name) {
+    if (name=="aura-sinc-4m-nupols-106-bit" || name=="aura-sinc-4m-nupols-212-bit")
+        name="aura-wta-4m-106bit";
     for (const auto& preset:filter_presets) if (preset.name==name) return preset.settings;
     throw std::invalid_argument("Unknown filter. See --profiles.");
 }
@@ -114,14 +123,21 @@ struct ModulatorPreset {
     std::array<unsigned,2> playback_limit{512,512}; // AVX2, AVX-512
 };
 inline constexpr ModulatorPreset modulator_presets[]={
-    {"aurallis7-256-optimized","Aurallis7-256-optimized",{7,1.52,.035,.47,22000,.68,false,8,64,.65,3.0,.10,.60},{256,256}},
-    {"aurallis7-256-avx2","Aurallis7-256-AVX2",{7,1.52,.035,.47,22000,.64,false,8,64,.65,3.0,.10,.60,true},{256,256}},
+    // Aurallis7 Trellis Modulators — AKM AK4490 (RME ADI-2 DAC FS) Volterra 2nd-order ISI & SCF OOB tuned
+    {"aurallis7-256-optimized","Aurallis7-256-optimized",{7,1.52,.035,.47,22000,.68,false,8,64,.65,3.0,.10,.60,false,1.5,.30,45000.,320000.},{256,256}},
+    {"aurallis7-256-avx2","Aurallis7-256-AVX2",{7,1.52,.035,.47,22000,.64,false,8,64,.65,3.0,.10,.60,true,1.5,.30,45000.,320000.},{256,256}},
+    {"aurallis7-256-akm","Aurallis7-256-AKM",{7,1.52,.035,.47,22000,.66,false,8,64,.70,3.4,.10,.60,false,2.2,.30,45000.,300000.},{256,256}},
+    {"aurallis7-256-akm-avx2","Aurallis7-256-AKM-AVX2",{7,1.52,.035,.47,22000,.64,false,8,64,.70,3.4,.10,.60,true,2.2,.30,45000.,300000.},{256,256}},
     {"aurallis7-256-fast","Aurallis7-256-fast",{7,1.52,.014,.50,18000,.60,false,4,48,.20,0.},{256,256}},
     {"aurallis7-256-super","Aurallis7-256-super",{7,1.52,.014,.50,22000,.68,false,8,64,.32,0.},{256,256}},
     {"aurallis7-512-avx2","Aurallis7-512-AVX2",{7,1.50,.04,.50,70000,.68,true,8,48,.32,0.,.10,.56,true},{512,512}},
+    {"aurallis7-512-akm-avx2","Aurallis7-512-AKM-AVX2",{7,1.50,.04,.48,70000,.64,true,8,48,.58,3.2,.10,.58,true,1.8,.28,45000.,320000.},{512,512}},
     {"aurallis7-512-fast","Aurallis7-512-fast",{7,1.50,.04,.50,70000,.60,true,4,48,.20,0.},{0,512}},
     {"aurallis7-512-super","Aurallis7-512-super",{7,1.50,.04,.50,70000,.72,true,8,64,.32,0.},{0,0}},
-    {"aurallis7-512-isi","Aurallis7-512-isi",{7,1.50,.04,.50,70000,.72,true,8,64,.45,5.},{0,0}},
+    {"aurallis7-512-isi","Aurallis7-512-isi (Discrete 1-bit Volterra)",{7,1.50,.04,.50,70000,.72,true,8,64,.45,5.0,.10,.56,false,2.0,.24,50000.,450000.},{0,0}},
+    // 9th-Order 1-Loop SDM (SDM9) — high-order NTF (22 kHz / 72 kHz zero-band)
+    {"sdm9-balanced","SDM9 Balanced (9th-Order)",{9,1.36,.14,.45,22000,.50}},
+    {"sdm9-precision-512","SDM9 Precision 512x (9th-Order)",{9,1.43,.14,.45,72000,.50,true}},
     {"sdm7-classic","SDM7 Classic (Low Load)",{}},
     {"sdm7-std","SDM7 Standard",{7,1.37,.12,.50,0,.54}},
     {"sdm7-wide16","SDM7 Wide-16k",{7,1.40,.12,.50,16000,.54}},
@@ -159,6 +175,8 @@ struct PcmShaperPreset {
     unsigned min_rate;
 };
 inline constexpr PcmShaperPreset pcm_shaper_presets[]={
+    {"shaper-aurallis","Aurallis M=4 Look-Ahead Shaper",PcmShaper::trellis,44100},
+    {"shaper-r2r","R-2R Zero-Cross Dispersal Shaper",PcmShaper::r2r_zerocross,44100},
     {"shaper-15","15th-Order Ultra Shaper (352.8k+)",PcmShaper::shaper15,352800},
     {"shaper-9","9th-Order High Shaper (176.4k+)",PcmShaper::shaper9,176400},
     {"shaper-5","5th-Order Audio-Band Shaper",PcmShaper::shaper5,44100},
@@ -167,6 +185,7 @@ inline constexpr PcmShaperPreset pcm_shaper_presets[]={
     {"none","None (Rounding)",PcmShaper::none,44100}
 };
 inline const PcmShaperPreset& pcm_shaper_preset(std::string_view name) {
+    if (name=="shaper-trellis") name="shaper-aurallis";
     for (const auto& preset:pcm_shaper_presets) if (preset.name==name) return preset;
     throw std::invalid_argument("Unknown PCM shaper. See --profiles.");
 }

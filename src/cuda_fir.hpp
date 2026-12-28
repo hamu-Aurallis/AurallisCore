@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dd_math.hpp"
 #include "dsp.hpp"
 #include <complex>
 #include <filesystem>
@@ -48,6 +49,21 @@ public:
     bool active() const;
     std::string backend_name() const;
     bool run(std::span<const Complex> newest, unsigned slot, unsigned active, std::span<Complex> output);
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
+class CudaFdlDd {
+public:
+    CudaFdlDd(const std::filesystem::path&, std::span<const DdComplex> weights, unsigned bins, unsigned period,
+              const wchar_t* selector = nullptr);
+    ~CudaFdlDd();
+    CudaFdlDd(const CudaFdlDd&) = delete;
+    CudaFdlDd& operator=(const CudaFdlDd&) = delete;
+    bool active() const;
+    std::string backend_name() const;
+    bool run(std::span<const DdComplex> newest, unsigned slot, unsigned active, std::span<DdComplex> output);
 private:
     struct Impl;
     std::unique_ptr<Impl> p_;

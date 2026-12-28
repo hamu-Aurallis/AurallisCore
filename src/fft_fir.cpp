@@ -69,6 +69,22 @@ void FftPlan::apply(std::vector<Complex>& a,bool inverse) const {
             auto* row2=row1+2*span;
             auto* row3=row2+2*span;
             size_t j=0;
+#if defined(__aarch64__)
+            for (;j<2*span;j+=2) {
+                const float64x2_t w=vld1q_f64(first+j);
+                const float64x2_t a0=vld1q_f64(row0+j);
+                const float64x2_t a1=multiply_complex_neon(w,vld1q_f64(row1+j));
+                const float64x2_t a2=vld1q_f64(row2+j);
+                const float64x2_t a3=multiply_complex_neon(w,vld1q_f64(row3+j));
+                const float64x2_t sum0=vaddq_f64(a0,a1),diff0=vsubq_f64(a0,a1);
+                const float64x2_t sum1=multiply_complex_neon(vld1q_f64(second+j),vaddq_f64(a2,a3));
+                const float64x2_t diff1=multiply_complex_neon(vld1q_f64(second+j+2*span),vsubq_f64(a2,a3));
+                vst1q_f64(row0+j,vaddq_f64(sum0,sum1));
+                vst1q_f64(row1+j,vaddq_f64(diff0,diff1));
+                vst1q_f64(row2+j,vsubq_f64(sum0,sum1));
+                vst1q_f64(row3+j,vsubq_f64(diff0,diff1));
+            }
+#elif defined(__x86_64__) || defined(_M_X64)
 #if defined(__AVX512F__)
             for (;j+8<=2*span;j+=8) {
                 const auto w=_mm512_loadu_pd(first+j);
@@ -99,6 +115,22 @@ void FftPlan::apply(std::vector<Complex>& a,bool inverse) const {
                 _mm256_storeu_pd(row2+j,_mm256_sub_pd(sum0,sum1));
                 _mm256_storeu_pd(row3+j,_mm256_sub_pd(diff0,diff1));
             }
+#else
+            for (size_t k=0;k<span;++k) {
+                const Complex w=roots_[span-1+k];
+                const Complex a0=a[i+k];
+                const Complex a1=w*a[i+span+k];
+                const Complex a2=a[i+2*span+k];
+                const Complex a3=w*a[i+3*span+k];
+                const Complex sum0=a0+a1, diff0=a0-a1;
+                const Complex sum1=roots_[2*span-1+k]*(a2+a3);
+                const Complex diff1=roots_[3*span-1+k]*(a2-a3);
+                a[i+k]=sum0+sum1;
+                a[i+span+k]=diff0+diff1;
+                a[i+2*span+k]=sum0-sum1;
+                a[i+3*span+k]=diff0-diff1;
+            }
+#endif
         }
     }
     if (inverse) {
@@ -113,15 +145,26 @@ std::vector<double> long_kernel(unsigned taps,unsigned upsampling,double beta,Ba
     const double rolloff=std::max(4.,beta*.60);
     const double cutoff=(band==Band::apodizing?.471:.5)/upsampling-rolloff/taps;
     const double normalization=bessel_i0(beta);
-    long double dc=0;
-    for (size_t k=0;k<=center;++k) {
+    // Double-Double (fp64x2 / 106-bit mantissa via Knuth TwoSum) DC normalization
+    // eliminates 2M-term catastrophic rounding drift on Windows UCRT where long double == double.
+    double dc_hi=0., dc_lo=0.;
+    const auto dd_add=[&](double x) {
+        const double s=dc_hi+x;
+        const double bb=s-dc_hi;
+        const double err=(dc_hi-(s-bb))+(x-bb);
+        const double lo=dc_lo+err;
+        dc_hi=s+lo;
+        dc_lo=lo-(dc_hi-s);
+    };
+    for (size_t k=center+1;k-->0;) {
         const double x=double(k)/center;
-        const double w=bessel_i0(beta*std::sqrt(1-x*x))/normalization;
+        const double w=bessel_i0(beta*std::sqrt(std::max(0.,1.-x*x)))/normalization;
         const double v=2*cutoff*sinc(2*cutoff*k)*w;
         h[center+k]=h[center-k]=v;
-        dc+=k==0?v:2*v;
+        dd_add(k==0?v:2*v);
     }
-    const double scale=upsampling/double(dc);
+    const double dc=dc_hi+dc_lo;
+    const double scale=double(upsampling)/dc;
     for (auto& v:h) v*=scale;
     return h;
 }

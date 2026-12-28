@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -15,13 +17,16 @@ enum class TubeMode : unsigned {
 };
 
 struct AmpOptions {
-    static constexpr unsigned minimum_pcm_rate = 176400;
+    // Supported across all PCM rates >= 32 kHz (rates < 176.4 kHz automatically engage
+    // internal 4x/8x >210 dB linear-phase polyphase halfband oversampling).
+    static constexpr unsigned minimum_pcm_rate = 32000;
     bool enabled = false;
     TubeMode mode = TubeMode::warm;
-    unsigned drive = 45;    // 0..100: Triode Class-A drive & harmonic warmth
-    unsigned iron = 40;     // 0..100: Output transformer iron-core body & low-mid density
-    unsigned harmonic = 50; // 0..100: Harmonic balance (0=pure liquid H2, 50=balanced, 100=3D H3 presence)
-    bool voicing = true;    // Subtle analog output-impedance / transformer voicing (false = 0.00 dB flat linear FR)
+    unsigned drive = 45;     // 0..100: Triode Class-A drive & harmonic warmth
+    unsigned iron = 40;      // 0..100: Output transformer iron-core body & low-mid density
+    unsigned harmonic = 50;  // 0..100: Harmonic balance (0=pure liquid H2, 50=balanced, 100=3D H3 presence)
+    bool voicing = true;     // Subtle analog output-impedance / transformer voicing (false = 0.00 dB flat linear FR)
+    unsigned intensity = 100; // 50..400: Overall analog character strength (100=Standard 1x, 200=Strong 2x, 300=Rich 3x)
 };
 
 bool valid_amp_options(const AmpOptions& options) noexcept;
@@ -48,8 +53,17 @@ private:
 class TubeAmpStage {
 public:
     TubeAmpStage(unsigned rate, const AmpOptions& options);
+    ~TubeAmpStage();
+    TubeAmpStage(const TubeAmpStage&) = delete;
+    TubeAmpStage& operator=(const TubeAmpStage&) = delete;
+
     void set_options(const AmpOptions& options);
-    bool active() const noexcept { return wet_mix_.active(); }
+    bool active() const noexcept { return wet_mix_.active() || dip_active_; }
+    // True when process() must be invoked (either active nonlinear stage, mute-dip relay transition,
+    // or maintaining zero-multiply integer-delay history ring at low PCM rates < 176.4 kHz).
+    bool needs_processing() const noexcept { return active() || os_factor_ > 1u; }
+    unsigned internal_oversampling() const noexcept { return os_factor_; }
+    unsigned latency_samples() const noexcept { return os_delay_samples_; }
     void process(std::span<Frame> frames) noexcept;
 
 private:
@@ -102,14 +116,33 @@ private:
         double voice_hi_db;
     };
 
+    struct Oversampler;
+
     static ModeProfile profile_for(TubeMode mode) noexcept;
     void configure_targets(const AmpOptions& options, unsigned ramp) noexcept;
     void update_voicing_filters(const ModeProfile& p) noexcept;
     double detect_energy(Channel& ch, double x) const noexcept;
+    void process_segment(std::span<Frame> frames) noexcept;
+    void run_core(std::span<Frame> frames) noexcept;
 
-    unsigned rate_;
+    unsigned input_rate_;
+    unsigned os_factor_;
+    unsigned os_delay_samples_ = 0;
+    unsigned rate_; // core operating rate (= input_rate_ * os_factor_, always >= 176.4 kHz for standard audio rates)
     unsigned ramp_frames_;
     TubeMode mode_ = TubeMode::warm;
+    bool logical_enabled_ = false;
+    double voice_scale_ = 1.0;
+
+    // Brief ~70 ms relay-style mute dip on ON <-> OFF transitions (15 ms fade-out + 40 ms silence + 15 ms fade-in)
+    unsigned dip_fade_len_ = 1;
+    unsigned dip_sil_len_ = 1;
+    unsigned dip_mid_ = 1;
+    unsigned dip_total_ = 3;
+    unsigned dip_pos_ = 0;
+    bool dip_active_ = false;
+    bool dip_switched_ = false;
+    AmpOptions dip_pending_{};
 
     // Smoothed live parameters for clickless transitions
     AmpRamp wet_mix_;
@@ -138,6 +171,7 @@ private:
     double sag_atk_, sag_rel_;
     double sag_ = 0.0;
     std::array<Channel, 2> channels_{};
+    std::unique_ptr<Oversampler> os_;
 };
 
 } // namespace dsd

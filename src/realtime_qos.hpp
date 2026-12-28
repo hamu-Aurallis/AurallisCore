@@ -1,7 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,9 +23,20 @@
 #endif
 #endif
 
-#include <atomic>
+#if defined(__ANDROID__) || defined(__linux__)
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 namespace dsd {
+
 struct CpuTopologySummary {
     unsigned total_logical = 0;
     unsigned preferred_pcores = 0;
@@ -32,6 +46,90 @@ struct CpuTopologySummary {
 inline std::atomic<bool>& pcore_preference_enabled() {
     static std::atomic<bool> enabled{true};
     return enabled;
+}
+
+inline std::string& qos_status_storage() {
+    static std::string s;
+    return s;
+}
+
+inline std::mutex& qos_status_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+inline std::string last_qos_status() {
+    std::lock_guard<std::mutex> g(qos_status_mutex());
+    return qos_status_storage();
+}
+
+inline int32_t current_thread_tid() {
+#ifdef _WIN32
+    return static_cast<int32_t>(GetCurrentThreadId());
+#elif defined(__ANDROID__) || defined(__linux__)
+    return static_cast<int32_t>(::syscall(SYS_gettid));
+#else
+    return 0;
+#endif
+}
+
+inline void set_current_thread_name(const char* name) {
+#if defined(__ANDROID__) || defined(__linux__)
+    if (name) {
+        ::pthread_setname_np(::pthread_self(), name);
+    }
+#else
+    (void)name;
+#endif
+}
+
+inline void boost_realtime_thread(int nice_prio, bool try_fifo, const char* name = nullptr) {
+#if defined(__ANDROID__) || defined(__linux__)
+    if (name) set_current_thread_name(name);
+    const char* tname = name ? name : "unnamed";
+    int fifo_ret = -2;
+    int fifo_err = 0;
+    if (try_fifo) {
+        sched_param sp{};
+        sp.sched_priority = 1;
+        errno = 0;
+        fifo_ret = ::sched_setscheduler(0, SCHED_FIFO, &sp);
+        fifo_err = (fifo_ret != 0) ? errno : 0;
+    }
+    errno = 0;
+    int applied_nice = nice_prio;
+    int nice_ret = ::setpriority(PRIO_PROCESS, 0, nice_prio);
+    int nice_err = (nice_ret != 0) ? errno : 0;
+    if (nice_ret != 0 && nice_prio < -16) {
+        errno = 0;
+        applied_nice = -16;
+        nice_ret = ::setpriority(PRIO_PROCESS, 0, -16);
+        nice_err = (nice_ret != 0) ? errno : 0;
+    }
+    char line[192];
+    if (try_fifo) {
+        std::snprintf(line, sizeof(line),
+                      "thread=%s tid=%d SCHED_FIFO=%s(ret=%d,errno=%d) nice=%d(ret=%d,errno=%d)",
+                      tname, current_thread_tid(),
+                      fifo_ret == 0 ? "OK" : "DENIED", fifo_ret, fifo_err,
+                      applied_nice, nice_ret, nice_err);
+    } else {
+        std::snprintf(line, sizeof(line),
+                      "thread=%s tid=%d nice=%d(ret=%d,errno=%d)",
+                      tname, current_thread_tid(), applied_nice, nice_ret, nice_err);
+    }
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "AurallisQoS", "%s", line);
+#endif
+    if (try_fifo) {
+        std::lock_guard<std::mutex> g(qos_status_mutex());
+        qos_status_storage() = line;
+    }
+#else
+    (void)nice_prio;
+    (void)try_fifo;
+    (void)name;
+#endif
 }
 
 #ifdef _WIN32
@@ -128,7 +226,6 @@ inline const std::pair<std::vector<ULONG>, std::vector<ULONG>>& cpu_set_id_group
                 if (e.eff == max_eff) pcores.push_back(e.id);
                 else if (e.eff == min_eff) ecores.push_back(e.id);
             }
-            // Only restrict to P-cores when at least 2 P-core logical processors exist.
             if (pcores.size() >= 2) {
                 info.hybrid_detected = true;
                 info.preferred_pcores = static_cast<unsigned>(pcores.size());
@@ -153,7 +250,6 @@ inline const std::vector<ULONG>& ecore_cpu_set_ids(CpuTopologySummary* summary =
 inline void disable_thread_throttling(HANDLE thread) {
     const auto& k = api();
     if (!k.set_thread_info) return;
-    // ThreadPowerThrottling = 3, THREAD_POWER_THROTTLING_EXECUTION_SPEED = 0x1 -> StateMask = 0 (HighQoS)
     PowerThrottlingState state{1u, 0x1u, 0u};
     k.set_thread_info(thread, 3, &state, sizeof(state));
 }
@@ -174,8 +270,6 @@ public:
         SetProcessPriorityBoost(proc, FALSE);
         const auto& k = qos_detail::api();
         if (k.set_process_info) {
-            // ProcessPowerThrottling = 4:
-            // Disable EXECUTION_SPEED throttling (0x1 -> HighQoS) and IGNORE_TIMER_RESOLUTION (0x4).
             qos_detail::PowerThrottlingState exec_high{1u, 0x1u, 0u};
             k.set_process_info(proc, 4, &exec_high, sizeof(exec_high));
             qos_detail::PowerThrottlingState timer_high{1u, 0x4u, 0u};
@@ -191,6 +285,22 @@ class RealtimeDspThread {
 public:
     explicit RealtimeDspThread(bool prefer_pcores = pcore_preference_enabled().load(std::memory_order_relaxed),
                                bool force_ecores = false) {
+        init_win32(prefer_pcores, force_ecores);
+    }
+    explicit RealtimeDspThread(const char* /*name*/, bool /*urgent_io*/ = false) {
+        init_win32(pcore_preference_enabled().load(std::memory_order_relaxed), false);
+    }
+
+    ~RealtimeDspThread() {
+        if (mmcss_) AvRevertMmThreadCharacteristics(mmcss_);
+    }
+
+    RealtimeDspThread(const RealtimeDspThread&) = delete;
+    RealtimeDspThread& operator=(const RealtimeDspThread&) = delete;
+private:
+    HANDLE mmcss_ = nullptr;
+
+    void init_win32(bool prefer_pcores, bool force_ecores) {
         HANDLE self = GetCurrentThread();
         SetThreadPriorityBoost(self, FALSE);
         qos_detail::disable_thread_throttling(self);
@@ -212,28 +322,13 @@ public:
         DWORD task_index = 0;
         mmcss_ = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_index);
         if (mmcss_) {
-            // Keep DSP workers just below hardware DMA callback threads (AVRT_PRIORITY_HIGH),
-            // while remaining in real-time MMCSS class above all normal/background desktop processes.
             AvSetMmThreadPriority(mmcss_, AVRT_PRIORITY_NORMAL);
         } else {
             SetThreadPriority(self, THREAD_PRIORITY_HIGHEST);
         }
     }
-
-    ~RealtimeDspThread() {
-        if (mmcss_) AvRevertMmThreadCharacteristics(mmcss_);
-    }
-
-    RealtimeDspThread(const RealtimeDspThread&) = delete;
-    RealtimeDspThread& operator=(const RealtimeDspThread&) = delete;
-private:
-    HANDLE mmcss_ = nullptr;
 };
 
-// High-throughput compute worker for multi-core batch DSP (e.g., segment-parallel trellis).
-// Keeps full HighQoS clock boost and optional P/E-core affinity without claiming MMCSS "Pro Audio"
-// real-time priority, so 4-8 heavy compute workers never starve DWM or the desktop UI thread
-// while still outranking normal background desktop processes (priority 11 vs normal 8).
 class RealtimeComputeWorker {
 public:
     explicit RealtimeComputeWorker(bool prefer_pcores = pcore_preference_enabled().load(std::memory_order_relaxed),
@@ -256,8 +351,6 @@ public:
             }
         }
 
-        // Inside HIGH_PRIORITY_CLASS (base 13), THREAD_PRIORITY_LOWEST yields priority 11:
-        // above normal background apps (8), below UI thread (12), DWM (15), and audio threads (~25-26).
         SetThreadPriority(self, THREAD_PRIORITY_LOWEST);
     }
 
@@ -277,7 +370,7 @@ public:
     void sleep_100ns(LONGLONG units_100ns) const {
         if (timer_) {
             LARGE_INTEGER due{};
-            due.QuadPart = -units_100ns; // negative = relative 100ns intervals
+            due.QuadPart = -units_100ns;
             if (SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
                 WaitForSingleObject(timer_, 20);
                 return;
@@ -291,23 +384,47 @@ private:
 
 #else
 inline CpuTopologySummary query_cpu_topology() { return {}; }
+
 class RealtimeProcessScope {
 public:
     explicit RealtimeProcessScope(bool prefer_pcores = true) {
         pcore_preference_enabled().store(prefer_pcores, std::memory_order_relaxed);
     }
+    RealtimeProcessScope(const RealtimeProcessScope&) = delete;
+    RealtimeProcessScope& operator=(const RealtimeProcessScope&) = delete;
 };
+
 class RealtimeDspThread {
 public:
-    explicit RealtimeDspThread(bool = pcore_preference_enabled().load(std::memory_order_relaxed), bool = false) {}
+    RealtimeDspThread() {
+        boost_realtime_thread(-18, false, "AurallisDsp");
+    }
+    explicit RealtimeDspThread(const char* name, bool urgent_io = false) {
+        boost_realtime_thread(urgent_io ? -19 : -18, urgent_io, name);
+    }
+    explicit RealtimeDspThread(bool /*prefer_pcores*/, bool /*force_ecores*/ = false) {
+        boost_realtime_thread(-18, false, "AurallisDsp");
+    }
+    ~RealtimeDspThread() = default;
+    RealtimeDspThread(const RealtimeDspThread&) = delete;
+    RealtimeDspThread& operator=(const RealtimeDspThread&) = delete;
 };
+
 class RealtimeComputeWorker {
 public:
-    explicit RealtimeComputeWorker(bool = pcore_preference_enabled().load(std::memory_order_relaxed), bool = false) {}
+    explicit RealtimeComputeWorker(bool = pcore_preference_enabled().load(std::memory_order_relaxed),
+                                   bool = false) {
+        boost_realtime_thread(-14, false, "AurallisWorker");
+    }
+    ~RealtimeComputeWorker() = default;
+    RealtimeComputeWorker(const RealtimeComputeWorker&) = delete;
+    RealtimeComputeWorker& operator=(const RealtimeComputeWorker&) = delete;
 };
+
 class HighResPoller {
 public:
     void sleep_100ns(int64_t) const {}
 };
 #endif
-}
+
+} // namespace dsd

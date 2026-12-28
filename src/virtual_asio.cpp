@@ -131,6 +131,9 @@ public:
     }
     ASIOError start() override {
         if (!configured_ || running_) return ASE_InvalidMode;
+        for (unsigned ch=0;ch<2;++ch)
+            for (unsigned b=0;b<2;++b)
+                std::fill(buffers_[ch][b].begin(),buffers_[ch][b].end(),0);
         if (!mapping_.open()) {
             error_="Start AurallisCore.exe in virtual driver input mode first.";
             return ASE_NotPresent;

@@ -89,6 +89,7 @@ template<bool Isi> class Avx2HybridBeam final : public TrellisChannel {
         __m256 oob_lo{};
         __m256 oob_hi{};
         __m256 density{};
+        __m256 pulse_density{};
         __m256 cost{};
         alignas(32) std::array<uint64_t, 8> history{};
         uint64_t best_history = 0;
@@ -103,12 +104,14 @@ public:
         : transfer_(preset, rate),
           gain_(gain * preset.drive),
           ceiling_(preset.clamp_limit),
-          low_f_(static_cast<float>(-std::expm1(-2.0 * pi * 50000.0 / rate))),
-          high_f_(static_cast<float>(-std::expm1(-2.0 * pi * 500000.0 / rate))),
+          low_f_(static_cast<float>(-std::expm1(-2.0 * pi * (preset.oob_low_hz > 0.0 ? preset.oob_low_hz : 50000.0) / rate))),
+          high_f_(static_cast<float>(-std::expm1(-2.0 * pi * (preset.oob_high_hz > 0.0 ? preset.oob_high_hz : 500000.0) / rate))),
           oob_f_(static_cast<float>(preset.oob_weight)),
           weight_f_(static_cast<float>(preset.trellis_state_weight)),
           isi_f_(static_cast<float>(preset.isi_weight)),
           target_density_f_(static_cast<float>(preset.isi_target)),
+          isi_volterra_f_(static_cast<float>(preset.isi_volterra_weight)),
+          target_pulse_f_(static_cast<float>(preset.isi_pulse_target)),
           dither_f_(static_cast<float>(preset.dither)),
           seed_(channel == 0 ? 0x89b62a4bef0c5915ull : 0xac872e47e3c42ca9ull),
           traceback_(preset.traceback),
@@ -207,7 +210,7 @@ public:
 private:
     NoiseTransfer transfer_;
     double gain_, ceiling_;
-    float low_f_, high_f_, oob_f_, weight_f_, isi_f_, target_density_f_, dither_f_;
+    float low_f_, high_f_, oob_f_, weight_f_, isi_f_, target_density_f_, isi_volterra_f_, target_pulse_f_, dither_f_;
     float delta_oob_lo_, delta_oob_hi_, delta_band_;
     uint64_t seed_;
     unsigned traceback_, discard_, channel_, age_ = 0, used_ = 0;
@@ -280,6 +283,7 @@ private:
         s.oob_lo = _mm256_setzero_ps();
         s.oob_hi = _mm256_setzero_ps();
         s.density = _mm256_setzero_ps();
+        s.pulse_density = _mm256_setzero_ps();
         s.cost = _mm256_setr_ps(0.f, inf_f32, inf_f32, inf_f32, inf_f32, inf_f32, inf_f32, inf_f32);
         s.history.fill(history);
         s.best_history = history;
@@ -343,6 +347,7 @@ private:
         s.oob_lo = _mm256_permutevar8x32_ps(s.oob_lo, perm);
         s.oob_hi = _mm256_permutevar8x32_ps(s.oob_hi, perm);
         s.density = _mm256_permutevar8x32_ps(s.density, perm);
+        s.pulse_density = _mm256_permutevar8x32_ps(s.pulse_density, perm);
         const __m256 c_perm = _mm256_permutevar8x32_ps(s.cost, perm);
         s.cost = _mm256_blend_ps(c_perm, _mm256_set1_ps(inf_f32), 0xF0);
         std::array<uint64_t, 8> nh{};
@@ -383,11 +388,15 @@ private:
         __m128 pref0 = _mm_set1_ps(d0);
         float bias0 = std::abs(d0);
         __m256 mid_dens = _mm256_setzero_ps();
+        __m256 mid_pulse = _mm256_setzero_ps();
+        __m128 prev_b0_saved = _mm_setzero_ps();
         if constexpr (Isi) {
-            const float isi_eff0 = isi_f_ * std::clamp(1.f - 6.f * std::max(0.f, static_cast<float>(std::abs(x0)) - 0.50f), 0.f, 1.f);
+            const float taper0 = std::clamp(1.f - 6.f * std::max(0.f, static_cast<float>(std::abs(x0)) - 0.50f), 0.f, 1.f);
+            const float isi_eff0 = isi_f_ * taper0;
             const __m128 prev_b0 = _mm_setr_ps(
                 (s.history[0] & 1) ? 1.f : -1.f, (s.history[1] & 1) ? 1.f : -1.f,
                 (s.history[2] & 1) ? 1.f : -1.f, (s.history[3] & 1) ? 1.f : -1.f);
+            prev_b0_saved = prev_b0;
             const __m128 dens0 = _mm256_castps256_ps128(s.density);
             pref0 = _mm_fmadd_ps(_mm_mul_ps(_mm_set1_ps(-isi_eff0), _mm_sub_ps(dens0, _mm_set1_ps(target_density_f_))), prev_b0, pref0);
             bias0 += isi_eff0 * std::max(target_density_f_, 1.f - target_density_f_);
@@ -395,6 +404,22 @@ private:
             const __m128 d_neg = _mm_fmadd_ps(_mm_set1_ps(flip_alpha_f), _mm_sub_ps(flip0, dens0), dens0);
             const __m128 d_pos = _mm_fmadd_ps(_mm_set1_ps(-flip_alpha_f), prev_b0, d_neg);
             mid_dens = _mm256_insertf128_ps(_mm256_castps128_ps256(d_neg), d_pos, 1);
+            if (isi_volterra_f_ != 0.f) {
+                const float vol_eff0 = isi_volterra_f_ * std::clamp(1.f - 8.f * std::max(0.f, static_cast<float>(std::abs(x0)) - 0.46f), 0.f, 1.f);
+                const __m128 prev2_b0 = _mm_setr_ps(
+                    (s.history[0] & 2) ? 1.f : -1.f, (s.history[1] & 2) ? 1.f : -1.f,
+                    (s.history[2] & 2) ? 1.f : -1.f, (s.history[3] & 2) ? 1.f : -1.f);
+                const __m128 vol_dir0 = _mm_mul_ps(_mm_set1_ps(0.5f), _mm_sub_ps(prev2_b0, prev_b0));
+                const __m128 pulse0 = _mm256_castps256_ps128(s.pulse_density);
+                pref0 = _mm_fmadd_ps(_mm_mul_ps(_mm_set1_ps(vol_eff0), _mm_sub_ps(pulse0, _mm_set1_ps(target_pulse_f_))), vol_dir0, pref0);
+                bias0 += vol_eff0 * std::max(target_pulse_f_, 1.f - target_pulse_f_);
+                const __m128 pneg0 = _mm_setr_ps(
+                    ((s.history[0] & 3) == 1) ? 1.f : 0.f, ((s.history[1] & 3) == 1) ? 1.f : 0.f,
+                    ((s.history[2] & 3) == 1) ? 1.f : 0.f, ((s.history[3] & 3) == 1) ? 1.f : 0.f);
+                const __m128 p_neg = _mm_fmadd_ps(_mm_set1_ps(flip_alpha_f), _mm_sub_ps(pneg0, pulse0), pulse0);
+                const __m128 p_pos = _mm_fmadd_ps(_mm_set1_ps(flip_alpha_f), vol_dir0, p_neg);
+                mid_pulse = _mm256_insertf128_ps(_mm256_castps128_ps256(p_neg), p_pos, 1);
+            }
         }
 
         const __m128 c0_in = _mm256_castps256_ps128(s.cost);
@@ -436,8 +461,11 @@ private:
         float bias1 = std::abs(d1);
         __m256 end_dens_n = _mm256_setzero_ps();
         __m256 end_dens_delta = _mm256_setzero_ps();
+        __m256 end_pulse_n = _mm256_setzero_ps();
+        __m256 end_pulse_delta = _mm256_setzero_ps();
         if constexpr (Isi) {
-            const float isi_eff1 = isi_f_ * std::clamp(1.f - 6.f * std::max(0.f, static_cast<float>(std::abs(x1)) - 0.50f), 0.f, 1.f);
+            const float taper1 = std::clamp(1.f - 6.f * std::max(0.f, static_cast<float>(std::abs(x1)) - 0.50f), 0.f, 1.f);
+            const float isi_eff1 = isi_f_ * taper1;
             // Previous bit for sample 1 is b0: lanes 0..3 had b0=0 (-1.f), lanes 4..7 had b0=1 (+1.f).
             const __m256 prev_b1 = _mm256_setr_ps(-1.f, -1.f, -1.f, -1.f, 1.f, 1.f, 1.f, 1.f);
             pref1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(-isi_eff1), _mm256_sub_ps(mid_dens, _mm256_set1_ps(target_density_f_))), prev_b1, pref1);
@@ -445,6 +473,17 @@ private:
             const __m256 flip1 = _mm256_setr_ps(0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f, 1.f);
             end_dens_n = _mm256_fmadd_ps(_mm256_set1_ps(flip_alpha_f), _mm256_sub_ps(flip1, mid_dens), mid_dens);
             end_dens_delta = _mm256_mul_ps(_mm256_set1_ps(-flip_alpha_f), prev_b1);
+            if (isi_volterra_f_ != 0.f) {
+                const float vol_eff1 = isi_volterra_f_ * std::clamp(1.f - 8.f * std::max(0.f, static_cast<float>(std::abs(x1)) - 0.46f), 0.f, 1.f);
+                const __m256 prev2_b1 = _mm256_insertf128_ps(_mm256_castps128_ps256(prev_b0_saved), prev_b0_saved, 1);
+                const __m256 vol_dir1 = _mm256_mul_ps(_mm256_set1_ps(0.5f), _mm256_sub_ps(prev2_b1, prev_b1));
+                pref1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(vol_eff1), _mm256_sub_ps(mid_pulse, _mm256_set1_ps(target_pulse_f_))), vol_dir1, pref1);
+                bias1 += vol_eff1 * std::max(target_pulse_f_, 1.f - target_pulse_f_);
+                const __m128 pneg1_hi = _mm_mul_ps(_mm_set1_ps(0.5f), _mm_sub_ps(_mm_set1_ps(1.f), prev_b0_saved));
+                const __m256 pneg1 = _mm256_insertf128_ps(_mm256_setzero_ps(), pneg1_hi, 1);
+                end_pulse_n = _mm256_fmadd_ps(_mm256_set1_ps(flip_alpha_f), _mm256_sub_ps(pneg1, mid_pulse), mid_pulse);
+                end_pulse_delta = _mm256_mul_ps(_mm256_set1_ps(flip_alpha_f), vol_dir1);
+            }
         }
 
         const __m256 base1 = _mm256_add_ps(mid_cost, _mm256_set1_ps(bias1));
@@ -509,6 +548,10 @@ private:
         if constexpr (Isi) {
             s.density = _mm256_add_ps(_mm256_permutevar8x32_ps(end_dens_n, mid_perm),
                                       _mm256_and_ps(b1_mask, _mm256_permutevar8x32_ps(end_dens_delta, mid_perm)));
+            if (isi_volterra_f_ != 0.f) {
+                s.pulse_density = _mm256_add_ps(_mm256_permutevar8x32_ps(end_pulse_n, mid_perm),
+                                                _mm256_and_ps(b1_mask, _mm256_permutevar8x32_ps(end_pulse_delta, mid_perm)));
+            }
         }
 
         const float best_score = std::bit_cast<float>(best & ~15u);
@@ -571,8 +614,11 @@ private:
         float bias = std::abs(dither);
         __m256 n_dens = _mm256_setzero_ps();
         __m256 d_delta = _mm256_setzero_ps();
+        __m256 n_pulse = _mm256_setzero_ps();
+        __m256 p_delta = _mm256_setzero_ps();
         if constexpr (Isi) {
-            const float isi_eff = isi_f_ * std::clamp(1.f - 6.f * std::max(0.f, static_cast<float>(std::abs(x)) - 0.50f), 0.f, 1.f);
+            const float taper = std::clamp(1.f - 6.f * std::max(0.f, static_cast<float>(std::abs(x)) - 0.50f), 0.f, 1.f);
+            const float isi_eff = isi_f_ * taper;
             const __m256 prev_b = _mm256_setr_ps(
                 (s.history[0] & 1) ? 1.f : -1.f, (s.history[1] & 1) ? 1.f : -1.f,
                 (s.history[2] & 1) ? 1.f : -1.f, (s.history[3] & 1) ? 1.f : -1.f,
@@ -583,6 +629,24 @@ private:
             const __m256 flip = _mm256_fmadd_ps(_mm256_set1_ps(0.5f), prev_b, _mm256_set1_ps(0.5f));
             n_dens = _mm256_fmadd_ps(_mm256_set1_ps(flip_alpha_f), _mm256_sub_ps(flip, s.density), s.density);
             d_delta = _mm256_mul_ps(_mm256_set1_ps(-flip_alpha_f), prev_b);
+            if (isi_volterra_f_ != 0.f) {
+                const float vol_eff = isi_volterra_f_ * std::clamp(1.f - 8.f * std::max(0.f, static_cast<float>(std::abs(x)) - 0.46f), 0.f, 1.f);
+                const __m256 prev2_b = _mm256_setr_ps(
+                    (s.history[0] & 2) ? 1.f : -1.f, (s.history[1] & 2) ? 1.f : -1.f,
+                    (s.history[2] & 2) ? 1.f : -1.f, (s.history[3] & 2) ? 1.f : -1.f,
+                    (s.history[4] & 2) ? 1.f : -1.f, (s.history[5] & 2) ? 1.f : -1.f,
+                    (s.history[6] & 2) ? 1.f : -1.f, (s.history[7] & 2) ? 1.f : -1.f);
+                const __m256 vol_dir = _mm256_mul_ps(_mm256_set1_ps(0.5f), _mm256_sub_ps(prev2_b, prev_b));
+                pref = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(vol_eff), _mm256_sub_ps(s.pulse_density, _mm256_set1_ps(target_pulse_f_))), vol_dir, pref);
+                bias += vol_eff * std::max(target_pulse_f_, 1.f - target_pulse_f_);
+                const __m256 pneg = _mm256_setr_ps(
+                    ((s.history[0] & 3) == 1) ? 1.f : 0.f, ((s.history[1] & 3) == 1) ? 1.f : 0.f,
+                    ((s.history[2] & 3) == 1) ? 1.f : 0.f, ((s.history[3] & 3) == 1) ? 1.f : 0.f,
+                    ((s.history[4] & 3) == 1) ? 1.f : 0.f, ((s.history[5] & 3) == 1) ? 1.f : 0.f,
+                    ((s.history[6] & 3) == 1) ? 1.f : 0.f, ((s.history[7] & 3) == 1) ? 1.f : 0.f);
+                n_pulse = _mm256_fmadd_ps(_mm256_set1_ps(flip_alpha_f), _mm256_sub_ps(pneg, s.pulse_density), s.pulse_density);
+                p_delta = _mm256_mul_ps(_mm256_set1_ps(flip_alpha_f), vol_dir);
+            }
         }
 
         const __m256 base = _mm256_add_ps(s.cost, _mm256_set1_ps(bias));
@@ -631,6 +695,10 @@ private:
         if constexpr (Isi) {
             s.density = _mm256_add_ps(_mm256_permutevar8x32_ps(n_dens, parent),
                                       _mm256_and_ps(sign_mask, _mm256_permutevar8x32_ps(d_delta, parent)));
+            if (isi_volterra_f_ != 0.f) {
+                s.pulse_density = _mm256_add_ps(_mm256_permutevar8x32_ps(n_pulse, parent),
+                                                _mm256_and_ps(sign_mask, _mm256_permutevar8x32_ps(p_delta, parent)));
+            }
         }
 
         alignas(32) uint32_t lv[8];
@@ -663,7 +731,7 @@ private:
 };
 
 inline std::unique_ptr<TrellisChannel> make_avx2_hybrid(NoiseShaper p, unsigned rate, double gain, unsigned skip, unsigned ch) {
-    if (p.isi_weight != 0.0) return std::make_unique<Avx2HybridBeam<true>>(p, rate, gain, skip, ch);
+    if (p.isi_weight != 0.0 || p.isi_volterra_weight != 0.0) return std::make_unique<Avx2HybridBeam<true>>(p, rate, gain, skip, ch);
     return std::make_unique<Avx2HybridBeam<false>>(p, rate, gain, skip, ch);
 }
 

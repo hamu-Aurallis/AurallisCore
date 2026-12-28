@@ -12,13 +12,15 @@
 
 namespace dsd {
 struct Frame { double l, r; };
+struct DdFrame;
 struct BytePair { uint8_t l, r; };
 struct PcmFrame32 { int32_t l, r; };
 enum class Phase { linear, intermediate, minimum };
 enum class Window { gaussian, kaiser };
-enum class Band { standard, hires, apodizing, halfband };
+enum class Band { standard, hires, apodizing, halfband, wta };
 enum class ReferenceDesign { none, apod, dpss_medium, dpss_long, dpss_xl, hires, analog_asym, analog_nonring, analog_adaptive };
-enum class PcmShaper { none, tpdf, shaped_tpdf, shaper5, shaper9, shaper15 };
+enum class PcmShaper { none, tpdf, shaped_tpdf, shaper5, shaper9, shaper15, trellis, r2r_zerocross };
+enum class Precision { fp64 = 0, dd106 = 1 };
 struct Filter {
     bool long_kernel;
     Phase phase;
@@ -31,6 +33,7 @@ struct Filter {
     ReferenceDesign reference=ReferenceDesign::none;
     bool nonuniform=false;
     bool precision_grid=false;
+    Precision precision=Precision::fp64;
 };
 struct NoiseShaper {
     unsigned order=7;
@@ -42,6 +45,10 @@ struct NoiseShaper {
     double trellis_state_weight=.10;
     double isi_target=.56;
     bool avx2_hybrid=false;
+    double isi_volterra_weight=0.;
+    double isi_pulse_target=.30;
+    double oob_low_hz=50000.;
+    double oob_high_hz=500000.;
 };
 struct DspOptions {
     unsigned input_rate, base_rate, multiplier;
@@ -81,9 +88,14 @@ public:
     Converter(const Converter&) = delete;
     Converter& operator=(const Converter&) = delete;
     std::span<const BytePair> process(std::span<const Frame> input, double ppm = 0);
+    std::span<const BytePair> process_dd(std::span<const DdFrame> input, double ppm = 0);
     std::span<const BytePair> finish(const std::function<void()>& on_block={});
+    void finish_streaming(const std::function<bool(std::span<const BytePair>)>& sink);
     std::span<const PcmFrame32> process_pcm(std::span<const Frame> input, double ppm = 0);
+    std::span<const PcmFrame32> process_pcm_dd(std::span<const DdFrame> input, double ppm = 0);
     std::span<const PcmFrame32> finish_pcm(const std::function<void()>& on_block={});
+    void finish_pcm_streaming(const std::function<bool(std::span<const PcmFrame32>)>& sink);
+    bool accepts_dd_input() const;
     void set_volume(double volume_db, bool muted = false);
     void set_amp(const AmpOptions& options);
     void begin_fade_in(double duration_seconds = 0.015);
@@ -106,6 +118,7 @@ public:
     bool parallel_modulation() const;
     bool segment_parallel_modulation() const;
     double modulation_buffered_seconds() const;
+    int32_t modulation_worker_tid() const;
     unsigned pcm_active_shaper_order() const;
 private:
     friend std::vector<double> reference_cascade_impulse(DspOptions);

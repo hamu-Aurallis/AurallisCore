@@ -23,6 +23,7 @@ public:
     double buffered_seconds() const;
     double busy_seconds() const;
     double trellis_seconds(unsigned ch) const;
+    int32_t worker_tid() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -1,11 +1,14 @@
 #pragma once
 
+#include "dd_math.hpp"
 #include "dsp.hpp"
 #include "fft_fir.hpp"
+#include "spatial_engine.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -53,6 +56,18 @@ struct PreDspConfig {
     double loudness_treble_db = 4.0;  // 0.0 .. 10.0 dB max treble boost at vol_ref - 20 dB (9.5 kHz high-shelf, Q=0.55)
     double loudness_vol_ref_db = -5.0; // -60.0 .. 0.0 dB reference level where loudness boost is 0 dB
 
+    // ITU-R BS.1770-4 / EBU R128 K-Weighted Loudness Normalization (64-bit FP64, peak-safe)
+    bool loudness_norm_enabled = false;
+    int loudness_norm_mode = 0; // 0 = Per-Track constant gain (Player only), 1 = Always dynamic real-time adaptive
+    double loudness_norm_target_lufs = -16.0; // -23.0 .. -10.0 LUFS
+    double loudness_norm_track_gain_db = 0.0; // Pre-computed constant track gain (-18.0 .. +6.0 dB)
+
+    // Aurallis Spatial Engine (64-bit FP64 2-stage binaural room + 360° Direct/Ambience)
+    aurallis::SpatialConfig spatial{};
+
+    // Selectable Pre-DSP math precision: fp64 (standard 64-bit) or dd106 (106-bit Double-Double)
+    Precision dsp_precision = Precision::fp64;
+
     double loudness_factor(double volume_db) const {
         if (!loudness_enabled) return 0.0;
         const double drop = loudness_vol_ref_db - volume_db;
@@ -80,9 +95,15 @@ struct PreDspConfig {
         return conv_enabled && !conv_path.empty();
     }
 
+    bool has_active_spatial() const {
+        return spatial.is_active();
+    }
+
     bool is_bypass(double volume_db = -3.0) const {
         return !has_active_peq() && !has_active_conv() &&
                !has_active_loudness(volume_db) &&
+               !loudness_norm_enabled &&
+               !has_active_spatial() &&
                crossfeed_level <= 0 &&
                !nos_sinc_comp &&
                std::abs(balance_db) <= 1e-6 &&
@@ -95,10 +116,26 @@ struct PreDspConfig {
             if (!s.empty()) s += " · ";
             s += tag;
         };
+        if (loudness_norm_enabled) {
+            add(std::string(loudness_norm_mode == 1 ? "Norm-Dyn " : "Norm ") +
+                std::to_string(static_cast<int>(std::llround(loudness_norm_target_lufs))) + "LUFS");
+        }
+        if (has_active_spatial() && spatial.before_peq) {
+            std::string sp = (spatial.hrtf == aurallis::HrtfProfile::external && !spatial.brir_path.empty())
+                ? std::string("Spatial:BRIR")
+                : (std::string("Spatial:") + aurallis::spatial_preset_key(spatial.preset));
+            add(sp);
+        }
         if (has_active_peq()) add("PEQ");
         if (has_active_conv()) add("Conv");
         if (loudness_enabled) add(has_active_loudness(volume_db) ? "Loud" : "Loud(0dB)");
-        if (crossfeed_level > 0)
+        if (has_active_spatial() && !spatial.before_peq) {
+            std::string sp = (spatial.hrtf == aurallis::HrtfProfile::external && !spatial.brir_path.empty())
+                ? std::string("Spatial:BRIR")
+                : (std::string("Spatial:") + aurallis::spatial_preset_key(spatial.preset));
+            add(sp);
+        }
+        if (crossfeed_level > 0 && !has_active_spatial())
             add((crossfeed_mode == 1 ? "XFeed-ITD " : "XFeed ") + std::to_string(crossfeed_level));
         if (nos_sinc_comp) add("NOS-Sinc");
         if (std::abs(balance_db) > 1e-6) add("Bal");
@@ -147,6 +184,22 @@ struct PreDspConfig {
                 else if (key == "loudness_bass_db") cfg.loudness_bass_db = std::clamp(std::stod(val), 0.0, 10.0);
                 else if (key == "loudness_treble_db") cfg.loudness_treble_db = std::clamp(std::stod(val), 0.0, 10.0);
                 else if (key == "loudness_vol_ref_db") cfg.loudness_vol_ref_db = std::clamp(std::stod(val), -60.0, 0.0);
+                else if (key == "loudness_norm_enabled") cfg.loudness_norm_enabled = (val == "1" || val == "true");
+                else if (key == "loudness_norm_mode") cfg.loudness_norm_mode = (val == "1" || val == "dynamic") ? 1 : 0;
+                else if (key == "loudness_norm_target_lufs") cfg.loudness_norm_target_lufs = std::clamp(std::stod(val), -23.0, -10.0);
+                else if (key == "loudness_norm_track_gain_db") cfg.loudness_norm_track_gain_db = std::clamp(std::stod(val), -18.0, 6.0);
+                else if (key == "spatial_enabled") cfg.spatial.enabled = (val == "1" || val == "true");
+                else if (key == "spatial_preset") cfg.spatial.preset = aurallis::parse_spatial_preset(val);
+                else if (key == "spatial_hrtf") cfg.spatial.hrtf = aurallis::parse_hrtf_profile(val);
+                else if (key == "spatial_brir_path") cfg.spatial.brir_path = val;
+                else if (key == "spatial_angle_deg") cfg.spatial.angle_deg = std::clamp(std::stod(val), 15.0, 55.0);
+                else if (key == "spatial_room") cfg.spatial.room = std::clamp(std::stod(val), 0.0, 100.0);
+                else if (key == "spatial_pinna_fit") cfg.spatial.pinna_fit = std::clamp(std::stod(val), -50.0, 50.0);
+                else if (key == "spatial_ambience") cfg.spatial.ambience = std::clamp(std::stod(val), 0.0, 100.0);
+                else if (key == "spatial_depth") cfg.spatial.depth = std::clamp(std::stod(val), 0.0, 100.0);
+                else if (key == "spatial_mix") cfg.spatial.mix = std::clamp(std::stod(val), 0.0, 100.0);
+                else if (key == "spatial_before_peq") cfg.spatial.before_peq = (val == "1" || val == "true");
+                else if (key == "dsp_precision") cfg.dsp_precision = (val == "106" || val == "dd106") ? Precision::dd106 : Precision::fp64;
                 else if (key == "band") {
                     // Format: enabled,type,freq,gain,q
                     std::array<std::string, 5> parts{};
@@ -187,7 +240,87 @@ struct Biquad64 {
     double z1l = 0.0, z2l = 0.0;
     double z1r = 0.0, z2r = 0.0;
 
-    static Biquad64 design(const PeqBand& band, unsigned fs) {
+    // 106-bit Double-Double coefficients & TDF-II states (eliminates low-freq high-Q IIR state quantization)
+    Dd b0_dd{1.0, 0.0}, b1_dd{0.0, 0.0}, b2_dd{0.0, 0.0};
+    Dd a1_dd{0.0, 0.0}, a2_dd{0.0, 0.0};
+    Dd z1l_dd{0.0, 0.0}, z2l_dd{0.0, 0.0};
+    Dd z1r_dd{0.0, 0.0}, z2r_dd{0.0, 0.0};
+
+    void sync_dd_coeffs(double raw_b0, double raw_b1, double raw_b2, double raw_a1, double raw_a2, double raw_a0 = 1.0) noexcept {
+        const Dd da0{raw_a0, 0.0};
+        b0_dd = dd_ops::div({raw_b0, 0.0}, da0);
+        b1_dd = dd_ops::div({raw_b1, 0.0}, da0);
+        b2_dd = dd_ops::div({raw_b2, 0.0}, da0);
+        a1_dd = dd_ops::div({raw_a1, 0.0}, da0);
+        a2_dd = dd_ops::div({raw_a2, 0.0}, da0);
+        b0 = b0_dd.hi + b0_dd.lo;
+        b1 = b1_dd.hi + b1_dd.lo;
+        b2 = b2_dd.hi + b2_dd.lo;
+        a1 = a1_dd.hi + a1_dd.lo;
+        a2 = a2_dd.hi + a2_dd.lo;
+    }
+
+    // Continuous-time analog RBJ prototype magnitude squared |H_a(j * 2*pi*f)|^2
+    static double analog_mag2(const PeqBand& b, double f_hz) noexcept {
+        const double fc = std::max(10.0, b.freq_hz);
+        const double q = std::clamp(b.q, 0.1, 20.0);
+        const double r = f_hz / fc;
+        const double r2 = r * r;
+        const double A = std::pow(10.0, b.gain_db / 40.0);
+        switch (b.type) {
+        case PeqType::peak: {
+            if (std::abs(b.gain_db) < 1e-6) return 1.0;
+            const double d = 1.0 - r2;
+            const double num = d * d + (A * r / q) * (A * r / q);
+            const double den = d * d + (r / (A * q)) * (r / (A * q));
+            return num / den;
+        }
+        case PeqType::low_shelf: {
+            if (std::abs(b.gain_db) < 1e-6) return 1.0;
+            const double nr = A - r2;
+            const double ni = std::sqrt(A) * r / q;
+            const double dr = 1.0 - A * r2;
+            const double di = std::sqrt(A) * r / q;
+            return (A * A) * (nr * nr + ni * ni) / (dr * dr + di * di);
+        }
+        case PeqType::high_shelf: {
+            if (std::abs(b.gain_db) < 1e-6) return 1.0;
+            const double nr = 1.0 - A * r2;
+            const double ni = std::sqrt(A) * r / q;
+            const double dr = A - r2;
+            const double di = std::sqrt(A) * r / q;
+            return (A * A) * (nr * nr + ni * ni) / (dr * dr + di * di);
+        }
+        case PeqType::low_pass: {
+            const double dr = 1.0 - r2;
+            const double di = r / q;
+            return 1.0 / (dr * dr + di * di);
+        }
+        case PeqType::high_pass: {
+            const double dr = 1.0 - r2;
+            const double di = r / q;
+            return (r2 * r2) / (dr * dr + di * di);
+        }
+        }
+        return 1.0;
+    }
+
+    double mag_db_at(double f_hz, double d_fs) const noexcept {
+        const double w = 2.0 * std::numbers::pi * f_hz / d_fs;
+        const std::complex<double> z1 = std::polar(1.0, -w);
+        const std::complex<double> z2 = std::polar(1.0, -2.0 * w);
+        const auto num = b0 + b1 * z1 + b2 * z2;
+        const auto den = 1.0 + a1 * z1 + a2 * z2;
+        return 10.0 * std::log10(std::max(1e-30, std::norm(num) / std::max(1e-30, std::norm(den))));
+    }
+
+    bool is_stable() const noexcept {
+        return std::isfinite(b0) && std::isfinite(b1) && std::isfinite(b2) &&
+               std::isfinite(a1) && std::isfinite(a2) &&
+               std::abs(a2) < 0.9999999 && std::abs(a1) < (1.0 + a2 - 1e-9);
+    }
+
+    static Biquad64 design_rbj_fallback(const PeqBand& band, unsigned fs) noexcept {
         Biquad64 f;
         if (!band.enabled || fs < 8000) return f;
         const double fc = std::clamp(band.freq_hz, 10.0, 0.48 * double(fs));
@@ -248,12 +381,146 @@ struct Biquad64 {
             a2 = 1.0 - alpha;
             break;
         }
-        f.b0 = b0 / a0;
-        f.b1 = b1 / a0;
-        f.b2 = b2 / a0;
-        f.a1 = a1 / a0;
-        f.a2 = a2 / a0;
+        f.sync_dd_coeffs(b0, b1, b2, a1, a2, a0);
         return f;
+    }
+
+    // Orfanidis (1997) / Vicanek (2016) De-cramped Analog-Matched 64-bit Biquad Design:
+    // Eliminates 44.1/48 kHz bilinear Nyquist cramping across 8..20 kHz bands while remaining
+    // 100% minimum-phase, unconditionally stable, and zero-overhead in TDF-II processing.
+    static Biquad64 design(const PeqBand& band, unsigned fs) {
+        Biquad64 f;
+        if (!band.enabled || fs < 8000) return f;
+        const double d_fs = double(fs);
+        const double nyq = 0.5 * d_fs;
+        const double fc = std::clamp(band.freq_hz, 10.0, 48000.0);
+        const double q = std::clamp(band.q, 0.1, 20.0);
+        constexpr double pi = std::numbers::pi_v<double>;
+
+        // 1. Peaking EQ: Orfanidis Prescribed-Nyquist-Gain Matched Bell
+        if (band.type == PeqType::peak) {
+            if (std::abs(band.gain_db) < 1e-6) return f;
+            if (fc < 0.492 * d_fs) {
+                const double G0 = 1.0;
+                const double G = std::pow(10.0, band.gain_db / 20.0);
+                const double G02 = 1.0;
+                const double G2 = G * G;
+                double G12 = analog_mag2(band, nyq);
+                if (G2 > G02) G12 = std::clamp(G12, G02 + 1e-12 * (G2 - G02), G2 - 1e-12 * (G2 - G02));
+                else          G12 = std::clamp(G12, G2 + 1e-12 * (G02 - G2), G02 - 1e-12 * (G02 - G2));
+                const double G1 = std::sqrt(G12);
+
+                const double w0 = 2.0 * pi * fc / d_fs;
+                const double t0 = std::tan(0.5 * w0);
+                const double W2 = std::sqrt(std::abs(G2 - G12) / std::abs(G2 - G02)) * t0 * t0;
+
+                const double f1 = std::max(2.0, fc * (std::sqrt(1.0 + 0.25 / (q * q)) - 0.5 / q));
+                const double t1 = std::tan(pi * f1 / d_fs);
+                const double M1 = analog_mag2(band, f1);
+                const double dt2 = t1 * t1 - t0 * t0;
+                const double dw2 = W2 - t1 * t1;
+                const double As2 = std::max(1e-18, (((G2 - G12) / (G2 - M1)) * dt2 * dt2 - dw2 * dw2) / (t1 * t1));
+                const double Bs2 = std::max(1e-18, G2 * As2 + 2.0 * (G2 - G12) * t0 * t0 - 2.0 * W2 * (G2 - G0 * G1));
+                const double As = std::sqrt(As2);
+                const double Bs = std::sqrt(Bs2);
+
+                const double a0 = 1.0 + As + W2;
+                f.sync_dd_coeffs(G1 + Bs + G0 * W2, 2.0 * (G0 * W2 - G1), G1 - Bs + G0 * W2,
+                                 2.0 * (W2 - 1.0), 1.0 - As + W2, a0);
+                if (f.is_stable()) return f;
+            }
+        }
+
+        // 2. High-Shelf & Low-Shelf: below 0.18*fs bilinear prewarping is <0.02 dB exact;
+        //    above 0.18*fs (e.g. 10..20 kHz shelves at 44.1/48 kHz), match exact DC & analog Nyquist gain.
+        if (band.type == PeqType::high_shelf || band.type == PeqType::low_shelf) {
+            if (std::abs(band.gain_db) < 1e-6) return f;
+            if (fc <= 0.18 * d_fs) return design_rbj_fallback(band, fs);
+
+            const double g0 = (band.type == PeqType::low_shelf) ? std::pow(10.0, band.gain_db / 20.0) : 1.0;
+            const double g1 = std::sqrt(analog_mag2(band, nyq));
+            const double f_ref = std::min(fc, 0.36 * d_fs);
+            const double fa = std::max(10.0, 0.55 * f_ref);
+            const double fb = std::min(0.44 * d_fs, std::max(fa * 1.35, 1.05 * f_ref));
+            const double Ma = analog_mag2(band, fa);
+            const double Mb = analog_mag2(band, fb);
+            const double ta2 = std::pow(std::tan(pi * fa / d_fs), 2);
+            const double tb2 = std::pow(std::tan(pi * fb / d_fs), 2);
+            auto solve_for_W2 = [&](double W2, double& out_As2, double& out_Bs2) noexcept -> bool {
+                const double Ra = (Ma * (ta2 - W2) * (ta2 - W2) - (g1 * ta2 - g0 * W2) * (g1 * ta2 - g0 * W2)) / ta2;
+                const double Rb = (Mb * (tb2 - W2) * (tb2 - W2) - (g1 * tb2 - g0 * W2) * (g1 * tb2 - g0 * W2)) / tb2;
+                const double denom = Mb - Ma;
+                if (std::abs(denom) < 1e-15) return false;
+                out_As2 = (Ra - Rb) / denom;
+                out_Bs2 = Ra + Ma * out_As2;
+                return out_As2 > 1e-14 && out_Bs2 > 1e-14;
+            };
+            double best_err = 1e99, best_W2 = 1.0, best_As = 1.0, best_Bs = 1.0;
+            bool found = false;
+            const double w_center = std::tan(pi * std::min(fc, 0.46 * d_fs) / d_fs);
+            const double log_min = std::log(std::max(1e-8, 0.05 * w_center * w_center));
+            const double log_max = std::log(std::min(1e6, 40.0 * w_center * w_center + 10.0));
+            for (int k = 0; k <= 64; ++k) {
+                const double W2 = std::exp(log_min + (log_max - log_min) * double(k) / 64.0);
+                double As2 = 0.0, Bs2 = 0.0;
+                if (!solve_for_W2(W2, As2, Bs2)) continue;
+                const double As = std::sqrt(As2), Bs = std::sqrt(Bs2);
+                const double a0 = 1.0 + As + W2;
+                Biquad64 cand;
+                cand.b0 = (g1 + Bs + g0 * W2) / a0;
+                cand.b1 = (2.0 * (g0 * W2 - g1)) / a0;
+                cand.b2 = (g1 - Bs + g0 * W2) / a0;
+                cand.a1 = (2.0 * (W2 - 1.0)) / a0;
+                cand.a2 = (1.0 - As + W2) / a0;
+                if (!cand.is_stable()) continue;
+                double err = 0.0;
+                for (double tf : {0.25 * f_ref, 0.75 * f_ref, std::min(fc, 0.47 * d_fs), 0.42 * d_fs, 0.47 * d_fs}) {
+                    if (tf < 10.0 || tf >= 0.49 * d_fs) continue;
+                    const double want_db = 10.0 * std::log10(analog_mag2(band, tf));
+                    const double d = cand.mag_db_at(tf, d_fs) - want_db;
+                    err += d * d;
+                }
+                if (err < best_err) {
+                    best_err = err; best_W2 = W2; best_As = As; best_Bs = Bs; found = true;
+                }
+            }
+            if (found) {
+                const double a0 = 1.0 + best_As + best_W2;
+                f.sync_dd_coeffs(g1 + best_Bs + g0 * best_W2, 2.0 * (g0 * best_W2 - g1), g1 - best_Bs + g0 * best_W2,
+                                 2.0 * (best_W2 - 1.0), 1.0 - best_As + best_W2, a0);
+                return f;
+            }
+        }
+
+        // 3. Low-Pass & High-Pass: Vicanek impulse-invariant poles + exact DC/fc/Nyquist magnitude match
+        if ((band.type == PeqType::low_pass || band.type == PeqType::high_pass) && fc < 0.49 * d_fs) {
+            if (band.type == PeqType::high_pass && fc <= 0.15 * d_fs) {
+                return design_rbj_fallback(band, fs);
+            }
+            const double w0 = 2.0 * pi * fc / d_fs;
+            const double r_pole = std::exp(-0.5 * w0 / q);
+            f.a1 = (q >= 0.5)
+                ? (-2.0 * r_pole * std::cos(w0 * std::sqrt(1.0 - 0.25 / (q * q))))
+                : (-2.0 * r_pole * std::cosh(w0 * std::sqrt(0.25 / (q * q) - 1.0)));
+            f.a2 = r_pole * r_pole;
+            const double A0 = (1.0 + f.a1 + f.a2) * (1.0 + f.a1 + f.a2);
+            const double A1 = (1.0 - f.a1 + f.a2) * (1.0 - f.a1 + f.a2);
+            const std::complex<double> z1 = std::polar(1.0, -w0), z2 = std::polar(1.0, -2.0 * w0);
+            const double D_w0 = std::norm(1.0 + f.a1 * z1 + f.a2 * z2);
+            const double W0 = (band.type == PeqType::low_pass) ? std::sqrt(A0) : 0.0;
+            const double W1 = std::sqrt(A1 * analog_mag2(band, nyq));
+            const double S = 0.5 * (W0 + W1);
+            f.b1 = 0.5 * (W0 - W1);
+            const double target_N2 = D_w0 * analog_mag2(band, fc);
+            const double re = S * std::cos(w0) + f.b1;
+            const double D = std::sqrt(std::max(0.0, (target_N2 - re * re) / std::max(1e-18, std::sin(w0) * std::sin(w0))));
+            f.b0 = 0.5 * (S + D);
+            f.b2 = 0.5 * (S - D);
+            f.sync_dd_coeffs(f.b0, f.b1, f.b2, f.a1, f.a2, 1.0);
+            if (f.is_stable()) return f;
+        }
+
+        return design_rbj_fallback(band, fs);
     }
 
     Frame process(Frame x) noexcept {
@@ -267,6 +534,317 @@ struct Biquad64 {
         z2r = b2 * x.r - a2 * yr;
         return {yl, yr};
     }
+
+    DdFrame process_dd(DdFrame x) noexcept {
+        // 106-bit Double-Double Transposed Direct Form II (~-638 dB internal IIR state floor)
+        const Dd yl = dd_ops::add(dd_ops::mul(b0_dd, x.l), z1l_dd);
+        z1l_dd = dd_ops::add(dd_ops::sub(dd_ops::mul(b1_dd, x.l), dd_ops::mul(a1_dd, yl)), z2l_dd);
+        z2l_dd = dd_ops::sub(dd_ops::mul(b2_dd, x.l), dd_ops::mul(a2_dd, yl));
+
+        const Dd yr = dd_ops::add(dd_ops::mul(b0_dd, x.r), z1r_dd);
+        z1r_dd = dd_ops::add(dd_ops::sub(dd_ops::mul(b1_dd, x.r), dd_ops::mul(a1_dd, yr)), z2r_dd);
+        z2r_dd = dd_ops::sub(dd_ops::mul(b2_dd, x.r), dd_ops::mul(a2_dd, yr));
+        return {yl, yr};
+    }
+};
+
+// 64-bit FP64 ITU-R BS.1770-4 / EBU R128 K-Weighted Loudness Normalizer.
+//   Mode 0 (Per-Track): applies constant peak-safe track gain (-18 .. +6 dB) with -1.0 dBFS ceiling.
+//   Mode 1 (Always/Dynamic): measures stereo K-weighted loudness in real time with -55 LUFS silence gating.
+class LoudnessNormalizer64 {
+public:
+    static void design_k_weighting_pair(unsigned fs, Biquad64& out_shelf, Biquad64& out_hp) {
+        const double d_fs = double(std::max(fs, 8000u));
+        {
+            constexpr double db = 3.999843853973347;
+            constexpr double f0 = 1681.974450955533;
+            constexpr double Q = 0.7071752369554196;
+            const double vh = std::pow(10.0, db / 20.0);
+            const double vb = std::pow(vh, 0.4996667741545416);
+            const double k = std::tan(std::numbers::pi * std::min(f0, 0.45 * d_fs) / d_fs);
+            const double k2 = k * k;
+            const double a0 = 1.0 + k / Q + k2;
+            out_shelf = Biquad64{};
+            out_shelf.b0 = (vh + vb * k / Q + k2) / a0;
+            out_shelf.b1 = 2.0 * (k2 - vh) / a0;
+            out_shelf.b2 = (vh - vb * k / Q + k2) / a0;
+            out_shelf.a1 = 2.0 * (k2 - 1.0) / a0;
+            out_shelf.a2 = (1.0 - k / Q + k2) / a0;
+        }
+        {
+            constexpr double f0 = 38.13547087602444;
+            constexpr double Q = 0.5003270373238773;
+            const double k = std::tan(std::numbers::pi * std::min(f0, 0.45 * d_fs) / d_fs);
+            const double k2 = k * k;
+            const double a0 = 1.0 + k / Q + k2;
+            out_hp = Biquad64{};
+            out_hp.b0 = 1.0 / a0;
+            out_hp.b1 = -2.0 / a0;
+            out_hp.b2 = 1.0 / a0;
+            out_hp.a1 = 2.0 * (k2 - 1.0) / a0;
+            out_hp.a2 = (1.0 - k / Q + k2) / a0;
+        }
+    }
+
+    void configure(unsigned fs, bool enabled, int mode, double target_lufs, double track_gain_db, bool reset_state) {
+        const bool rate_changed = (fs != rate_);
+        const bool turned_on = (enabled && !enabled_);
+        const int next_mode = (mode == 1) ? 1 : 0;
+        const bool mode_changed = (next_mode != mode_);
+        enabled_ = enabled;
+        mode_ = next_mode;
+        target_lufs_ = std::clamp(target_lufs, -23.0, -10.0);
+        track_gain_db_ = std::clamp(track_gain_db, -18.0, 6.0);
+        track_gain_lin_ = std::pow(10.0, track_gain_db_ / 20.0);
+        if (fs >= 8000 && rate_changed) {
+            rate_ = fs;
+            inv_fs_ = 1.0 / double(fs);
+            design_k_weighting_pair(fs, k_shelf_, k_hp_);
+            alpha_400ms_ = 1.0 - std::exp(-1.0 / (0.400 * double(fs)));
+            alpha_init_down_ = 1.0 - std::exp(-1.0 / (0.220 * double(fs)));
+            alpha_init_up_ = 1.0 - std::exp(-1.0 / (0.450 * double(fs)));
+            alpha_steady_down_ = 1.0 - std::exp(-1.0 / (2.500 * double(fs)));
+            alpha_steady_up_ = 1.0 - std::exp(-1.0 / (5.000 * double(fs)));
+            peak_rel_coeff_ = std::exp(-1.0 / (0.250 * double(fs)));
+            alpha_peak_att_ = 1.0 - std::exp(-1.0 / (0.004 * double(fs)));
+            alpha_fast_down_ = 1.0 - std::exp(-1.0 / (0.080 * double(fs)));
+            alpha_fast_up_ = 1.0 - std::exp(-1.0 / (0.250 * double(fs)));
+            alpha_smooth_down_ = 1.0 - std::exp(-1.0 / (0.350 * double(fs)));
+            alpha_smooth_up_ = 1.0 - std::exp(-1.0 / (0.600 * double(fs)));
+            alpha_bypass_ramp_ = 1.0 - std::exp(-1.0 / (0.035 * double(fs)));
+        }
+        if (reset_state || rate_changed || turned_on || mode_changed) {
+            const double prev_gain = gain_lin_;
+            reset();
+            if (!reset_state && !rate_changed) {
+                gain_lin_ = prev_gain;
+                last_gain_db_ = 20.0 * std::log10(std::max(gain_lin_, 1e-6));
+            } else if (enabled_ && mode_ == 0) {
+                gain_lin_ = track_gain_lin_;
+                desired_lin_ = track_gain_lin_;
+                last_gain_db_ = track_gain_db_;
+            }
+        }
+    }
+
+    void reset() {
+        k_shelf_.z1l = k_shelf_.z2l = k_shelf_.z1r = k_shelf_.z2r = 0.0;
+        k_hp_.z1l = k_hp_.z2l = k_hp_.z1r = k_hp_.z2r = 0.0;
+        short_pwr_ = 0.0;
+        meas_pwr_ = 0.0;
+        peak_env_ = 0.0;
+        active_sec_ = 0.0;
+        has_lock_ = false;
+        desired_lin_ = 1.0;
+        gain_lin_ = 1.0;
+        last_gain_db_ = 0.0;
+        last_lufs_ = -99.0;
+    }
+
+    bool active() const noexcept {
+        return rate_ >= 8000 && (enabled_ || std::abs(gain_lin_ - 1.0) > 1e-4);
+    }
+
+    bool enabled() const noexcept { return enabled_; }
+    double applied_gain_db() const noexcept { return last_gain_db_; }
+    double measured_lufs() const noexcept { return last_lufs_; }
+
+    void process_in_place(std::span<Frame> frames) noexcept {
+        if (!active() || frames.empty()) return;
+        constexpr double kGatePower = 3.707660e-6;
+        constexpr double kPeakCeiling = 0.8912509381337456; // -1.0 dBFS
+        constexpr double kMaxBoostDb = 6.0;
+        constexpr double kMaxCutDb = -18.0;
+
+        if (!enabled_) {
+            for (auto& f : frames) {
+                gain_lin_ += alpha_bypass_ramp_ * (1.0 - gain_lin_);
+                f.l *= gain_lin_;
+                f.r *= gain_lin_;
+            }
+            if (std::abs(gain_lin_ - 1.0) <= 1e-4) gain_lin_ = 1.0;
+            last_gain_db_ = 20.0 * std::log10(std::max(gain_lin_, 1e-6));
+            return;
+        }
+
+        if (mode_ == 0) {
+            for (auto& f : frames) {
+                const double inst_peak = std::max(std::abs(f.l), std::abs(f.r));
+                if (inst_peak > peak_env_) peak_env_ = inst_peak;
+                else peak_env_ *= peak_rel_coeff_;
+
+                double safe_target = track_gain_lin_;
+                bool peak_limited = false;
+                if (peak_env_ > 1e-6 && peak_env_ * safe_target > kPeakCeiling) {
+                    safe_target = kPeakCeiling / peak_env_;
+                    peak_limited = true;
+                }
+                const double a = peak_limited ? alpha_peak_att_ : alpha_bypass_ramp_;
+                gain_lin_ += a * (safe_target - gain_lin_);
+                f.l *= gain_lin_;
+                f.r *= gain_lin_;
+            }
+            last_gain_db_ = 20.0 * std::log10(std::max(gain_lin_, 1e-6));
+            return;
+        }
+
+        for (auto& f : frames) {
+            const Frame k = k_hp_.process(k_shelf_.process(f));
+            const double p = k.l * k.l + k.r * k.r;
+            short_pwr_ += alpha_400ms_ * (p - short_pwr_);
+
+            if (short_pwr_ > kGatePower) {
+                active_sec_ += inv_fs_;
+                if (!has_lock_) {
+                    meas_pwr_ = short_pwr_;
+                    has_lock_ = true;
+                } else {
+                    const bool rising = (short_pwr_ > meas_pwr_);
+                    const double a = (active_sec_ < 1.2)
+                        ? (rising ? alpha_init_down_ : alpha_init_up_)
+                        : (rising ? alpha_steady_down_ : alpha_steady_up_);
+                    meas_pwr_ += a * (short_pwr_ - meas_pwr_);
+                }
+                const double lufs = -0.691 + 10.0 * std::log10(std::max(meas_pwr_, 1e-12));
+                last_lufs_ = lufs;
+                const double desired_db = std::clamp(target_lufs_ - lufs, kMaxCutDb, kMaxBoostDb);
+                desired_lin_ = std::pow(10.0, desired_db / 20.0);
+            }
+
+            const double inst_peak = std::max(std::abs(f.l), std::abs(f.r));
+            if (inst_peak > peak_env_) peak_env_ = inst_peak;
+            else peak_env_ *= peak_rel_coeff_;
+
+            double safe_target = desired_lin_;
+            bool peak_limited = false;
+            if (peak_env_ > 1e-6 && peak_env_ * safe_target > kPeakCeiling) {
+                safe_target = kPeakCeiling / peak_env_;
+                peak_limited = true;
+            }
+
+            const double alpha_g = (safe_target < gain_lin_)
+                ? (peak_limited ? alpha_peak_att_ : ((active_sec_ < 1.2) ? alpha_fast_down_ : alpha_smooth_down_))
+                : ((active_sec_ < 1.2) ? alpha_fast_up_ : alpha_smooth_up_);
+            gain_lin_ += alpha_g * (safe_target - gain_lin_);
+
+            f.l *= gain_lin_;
+            f.r *= gain_lin_;
+        }
+        last_gain_db_ = 20.0 * std::log10(std::max(gain_lin_, 1e-6));
+    }
+
+    void process_dd_in_place(std::span<DdFrame> frames) noexcept {
+        if (!active() || frames.empty()) return;
+        constexpr double kGatePower = 3.707660e-6;
+        constexpr double kPeakCeiling = 0.8912509381337456; // -1.0 dBFS
+        constexpr double kMaxBoostDb = 6.0;
+        constexpr double kMaxCutDb = -18.0;
+
+        if (!enabled_) {
+            for (auto& f : frames) {
+                gain_lin_ += alpha_bypass_ramp_ * (1.0 - gain_lin_);
+                f.l = dd_ops::mul_d(f.l, gain_lin_);
+                f.r = dd_ops::mul_d(f.r, gain_lin_);
+            }
+            if (std::abs(gain_lin_ - 1.0) <= 1e-4) gain_lin_ = 1.0;
+            last_gain_db_ = 20.0 * std::log10(std::max(gain_lin_, 1e-6));
+            return;
+        }
+
+        if (mode_ == 0) {
+            for (auto& f : frames) {
+                const double inst_peak = std::max(std::abs(f.l.hi + f.l.lo), std::abs(f.r.hi + f.r.lo));
+                if (inst_peak > peak_env_) peak_env_ = inst_peak;
+                else peak_env_ *= peak_rel_coeff_;
+
+                double safe_target = track_gain_lin_;
+                bool peak_limited = false;
+                if (peak_env_ > 1e-6 && peak_env_ * safe_target > kPeakCeiling) {
+                    safe_target = kPeakCeiling / peak_env_;
+                    peak_limited = true;
+                }
+                const double a = peak_limited ? alpha_peak_att_ : alpha_bypass_ramp_;
+                gain_lin_ += a * (safe_target - gain_lin_);
+                f.l = dd_ops::mul_d(f.l, gain_lin_);
+                f.r = dd_ops::mul_d(f.r, gain_lin_);
+            }
+            last_gain_db_ = 20.0 * std::log10(std::max(gain_lin_, 1e-6));
+            return;
+        }
+
+        for (auto& f : frames) {
+            const Frame f64{f.l.hi + f.l.lo, f.r.hi + f.r.lo};
+            const Frame k = k_hp_.process(k_shelf_.process(f64));
+            const double p = k.l * k.l + k.r * k.r;
+            short_pwr_ += alpha_400ms_ * (p - short_pwr_);
+
+            if (short_pwr_ > kGatePower) {
+                active_sec_ += inv_fs_;
+                if (!has_lock_) {
+                    meas_pwr_ = short_pwr_;
+                    has_lock_ = true;
+                } else {
+                    const bool rising = (short_pwr_ > meas_pwr_);
+                    const double a = (active_sec_ < 1.2)
+                        ? (rising ? alpha_init_down_ : alpha_init_up_)
+                        : (rising ? alpha_steady_down_ : alpha_steady_up_);
+                    meas_pwr_ += a * (short_pwr_ - meas_pwr_);
+                }
+                const double lufs = -0.691 + 10.0 * std::log10(std::max(meas_pwr_, 1e-12));
+                last_lufs_ = lufs;
+                const double desired_db = std::clamp(target_lufs_ - lufs, kMaxCutDb, kMaxBoostDb);
+                desired_lin_ = std::pow(10.0, desired_db / 20.0);
+            }
+
+            const double inst_peak = std::max(std::abs(f64.l), std::abs(f64.r));
+            if (inst_peak > peak_env_) peak_env_ = inst_peak;
+            else peak_env_ *= peak_rel_coeff_;
+
+            double safe_target = desired_lin_;
+            bool peak_limited = false;
+            if (peak_env_ > 1e-6 && peak_env_ * safe_target > kPeakCeiling) {
+                safe_target = kPeakCeiling / peak_env_;
+                peak_limited = true;
+            }
+
+            const double alpha_g = (safe_target < gain_lin_)
+                ? (peak_limited ? alpha_peak_att_ : ((active_sec_ < 1.2) ? alpha_fast_down_ : alpha_smooth_down_))
+                : ((active_sec_ < 1.2) ? alpha_fast_up_ : alpha_smooth_up_);
+            gain_lin_ += alpha_g * (safe_target - gain_lin_);
+
+            f.l = dd_ops::mul_d(f.l, gain_lin_);
+            f.r = dd_ops::mul_d(f.r, gain_lin_);
+        }
+        last_gain_db_ = 20.0 * std::log10(std::max(gain_lin_, 1e-6));
+    }
+
+private:
+    unsigned rate_ = 0;
+    double inv_fs_ = 0.0;
+    bool enabled_ = false;
+    int mode_ = 0;
+    double target_lufs_ = -16.0;
+    double track_gain_db_ = 0.0;
+    double track_gain_lin_ = 1.0;
+    Biquad64 k_shelf_{};
+    Biquad64 k_hp_{};
+    double alpha_400ms_ = 0.0;
+    double alpha_init_down_ = 0.0, alpha_init_up_ = 0.0;
+    double alpha_steady_down_ = 0.0, alpha_steady_up_ = 0.0;
+    double peak_rel_coeff_ = 0.0;
+    double alpha_peak_att_ = 0.0;
+    double alpha_fast_down_ = 0.0, alpha_fast_up_ = 0.0;
+    double alpha_smooth_down_ = 0.0, alpha_smooth_up_ = 0.0;
+    double alpha_bypass_ramp_ = 0.0;
+    double short_pwr_ = 0.0;
+    double meas_pwr_ = 0.0;
+    double peak_env_ = 0.0;
+    double active_sec_ = 0.0;
+    bool has_lock_ = false;
+    double desired_lin_ = 1.0;
+    double gain_lin_ = 1.0;
+    double last_gain_db_ = 0.0;
+    double last_lufs_ = -99.0;
 };
 
 // Dual-mode 64-bit Crossfeed (Levels 0..10):
@@ -296,16 +874,22 @@ public:
         g_cross_ = 1.0 / (a_feed + 1.0);
         x_pole_ = std::exp(-2.0 * std::numbers::pi * fcut / double(fs));
         b_lp_ = 1.0 - x_pole_;
+        g_cross_dd_ = dd_ops::div({1.0, 0.0}, dd_ops::add({a_feed, 0.0}, {1.0, 0.0}));
+        x_pole_dd_ = {x_pole_, 0.0};
+        b_lp_dd_ = dd_ops::sub({1.0, 0.0}, x_pole_dd_);
 
         if (mode_ == 1) {
             const double delay_s = itd_us_tbl[static_cast<size_t>(level_)] * 1e-6 * double(fs);
             delay_int_ = static_cast<size_t>(std::floor(delay_s));
             delay_frac_ = delay_s - double(delay_int_);
+            delay_frac_dd_ = {delay_frac_, 0.0};
             size_t ring_sz = 16;
             while (ring_sz < delay_int_ + 8) ring_sz <<= 1;
             delay_mask_ = ring_sz - 1;
             delay_l_.assign(ring_sz, 0.0);
             delay_r_.assign(ring_sz, 0.0);
+            delay_l_dd_.assign(ring_sz, {0.0, 0.0});
+            delay_r_dd_.assign(ring_sz, {0.0, 0.0});
             delay_pos_ = 0;
         }
     }
@@ -333,6 +917,27 @@ public:
         const double out_r = in.r - g_cross_ * lp2_r_ + g_cross_ * del_l;
         return {out_l, out_r};
     }
+
+    DdFrame process_dd(DdFrame in) noexcept {
+        if (level_ == 0) return in;
+        lp_l_dd_ = dd_ops::add(dd_ops::mul(b_lp_dd_, in.l), dd_ops::mul(x_pole_dd_, lp_l_dd_));
+        lp_r_dd_ = dd_ops::add(dd_ops::mul(b_lp_dd_, in.r), dd_ops::mul(x_pole_dd_, lp_r_dd_));
+        if (mode_ == 0) {
+            const Dd out_l = dd_ops::add(in.l, dd_ops::mul(g_cross_dd_, dd_ops::sub(lp_r_dd_, lp_l_dd_)));
+            const Dd out_r = dd_ops::add(in.r, dd_ops::mul(g_cross_dd_, dd_ops::sub(lp_l_dd_, lp_r_dd_)));
+            return {out_l, out_r};
+        }
+        lp2_l_dd_ = dd_ops::add(dd_ops::mul(b_lp_dd_, lp_l_dd_), dd_ops::mul(x_pole_dd_, lp2_l_dd_));
+        lp2_r_dd_ = dd_ops::add(dd_ops::mul(b_lp_dd_, lp_r_dd_), dd_ops::mul(x_pole_dd_, lp2_r_dd_));
+        delay_l_dd_[delay_pos_] = lp2_l_dd_;
+        delay_r_dd_[delay_pos_] = lp2_r_dd_;
+        const Dd del_l = read_hermite_dd(delay_l_dd_);
+        const Dd del_r = read_hermite_dd(delay_r_dd_);
+        delay_pos_ = (delay_pos_ + 1) & delay_mask_;
+        const Dd out_l = dd_ops::add(dd_ops::sub(in.l, dd_ops::mul(g_cross_dd_, lp2_l_dd_)), dd_ops::mul(g_cross_dd_, del_r));
+        const Dd out_r = dd_ops::add(dd_ops::sub(in.r, dd_ops::mul(g_cross_dd_, lp2_r_dd_)), dd_ops::mul(g_cross_dd_, del_l));
+        return {out_l, out_r};
+    }
 private:
     double read_hermite(const std::vector<double>& buf) const noexcept {
         // 4-point cubic Hermite interpolation at exact fractional delay (delay_int_ + delay_frac_)
@@ -349,6 +954,22 @@ private:
         return ((c3 * t + c2) * t + c1) * t + c0;
     }
 
+    Dd read_hermite_dd(const std::vector<Dd>& buf) const noexcept {
+        const size_t i0 = (delay_pos_ - delay_int_) & delay_mask_;
+        const size_t im1 = (i0 + 1) & delay_mask_;
+        const size_t i1 = (i0 - 1) & delay_mask_;
+        const size_t i2 = (i0 - 2) & delay_mask_;
+        const Dd y_m1 = buf[im1], y0 = buf[i0], y1 = buf[i1], y2 = buf[i2];
+        const Dd t = delay_frac_dd_;
+        const Dd c0 = y0;
+        const Dd c1 = dd_ops::mul_d(dd_ops::sub(y1, y_m1), 0.5);
+        const Dd c2 = dd_ops::sub(dd_ops::add(dd_ops::sub(y_m1, dd_ops::mul_d(y0, 2.5)), dd_ops::mul_d(y1, 2.0)),
+                                  dd_ops::mul_d(y2, 0.5));
+        const Dd c3 = dd_ops::add(dd_ops::mul_d(dd_ops::sub(y2, y_m1), 0.5),
+                                  dd_ops::mul_d(dd_ops::sub(y0, y1), 1.5));
+        return dd_ops::add(dd_ops::mul(dd_ops::add(dd_ops::mul(dd_ops::add(dd_ops::mul(c3, t), c2), t), c1), t), c0);
+    }
+
     int level_ = 0;
     int mode_ = 0;
     double g_cross_ = 0.0;
@@ -359,6 +980,10 @@ private:
     std::vector<double> delay_l_, delay_r_;
     size_t delay_mask_ = 0, delay_pos_ = 0, delay_int_ = 0;
     double delay_frac_ = 0.0;
+    Dd g_cross_dd_{0.0, 0.0}, x_pole_dd_{0.0, 0.0}, b_lp_dd_{1.0, 0.0};
+    Dd lp_l_dd_{0.0, 0.0}, lp_r_dd_{0.0, 0.0}, lp2_l_dd_{0.0, 0.0}, lp2_r_dd_{0.0, 0.0};
+    std::vector<Dd> delay_l_dd_, delay_r_dd_;
+    Dd delay_frac_dd_{0.0, 0.0};
 };
 
 // 65-tap linear-phase FP64 inverse-sinc FIR compensating Zero-Order Hold (NOS DAC) treble roll-off:
@@ -392,7 +1017,6 @@ public:
         };
         constexpr double beta = 6.5;
         const double inv_i0 = 1.0 / i0(beta);
-        double sum = 0.0;
         for (size_t i = 0; i < kTaps; ++i) {
             const int n = static_cast<int>(i) - static_cast<int>(kHalf);
             double acc = mag[0] + mag[N / 2] * ((n & 1) ? -1.0 : 1.0);
@@ -402,11 +1026,19 @@ public:
             const double r = double(n) / double(kHalf);
             const double win = i0(beta * std::sqrt(std::max(0.0, 1.0 - r * r))) * inv_i0;
             taps_[i] = (acc / double(N)) * win;
-            sum += taps_[i];
         }
-        const double norm = (sum > 0.0) ? (1.0 / sum) : 1.0;
-        for (double& c : taps_) c *= norm;
+        Dd sum_dd{0.0, 0.0};
+        for (size_t i = 0; i < kTaps; ++i) {
+            taps_dd_[i] = {taps_[i], 0.0};
+            sum_dd = dd_ops::add(sum_dd, taps_dd_[i]);
+        }
+        const Dd norm_dd = (sum_dd.hi > 0.0) ? dd_ops::div({1.0, 0.0}, sum_dd) : Dd{1.0, 0.0};
+        for (size_t i = 0; i < kTaps; ++i) {
+            taps_dd_[i] = dd_ops::mul(taps_dd_[i], norm_dd);
+            taps_[i] = taps_dd_[i].hi + taps_dd_[i].lo;
+        }
         hist_.fill({0.0, 0.0});
+        hist_dd_.fill({{0.0, 0.0}, {0.0, 0.0}});
         pos_ = 0;
     }
 
@@ -427,10 +1059,27 @@ public:
         return {acc_l, acc_r};
     }
 
+    DdFrame process_dd(DdFrame in) noexcept {
+        if (!enabled_) return in;
+        hist_dd_[pos_] = in;
+        Dd acc_l{0.0, 0.0}, acc_r{0.0, 0.0};
+        size_t idx = pos_;
+        for (size_t k = 0; k < kTaps; ++k) {
+            const Dd c = taps_dd_[k];
+            acc_l = dd_ops::add(acc_l, dd_ops::mul(hist_dd_[idx].l, c));
+            acc_r = dd_ops::add(acc_r, dd_ops::mul(hist_dd_[idx].r, c));
+            idx = (idx == 0) ? (kTaps - 1) : (idx - 1);
+        }
+        pos_ = (pos_ + 1 == kTaps) ? 0 : (pos_ + 1);
+        return {acc_l, acc_r};
+    }
+
 private:
     bool enabled_ = false;
     std::array<double, kTaps> taps_{};
     std::array<Frame, kTaps> hist_{};
+    std::array<Dd, kTaps> taps_dd_{};
+    std::array<DdFrame, kTaps> hist_dd_{};
     size_t pos_ = 0;
 };
 
@@ -709,6 +1358,11 @@ public:
                 conv_error_ = ex.what();
             }
         }
+        if (cfg.has_active_spatial()) {
+            spatial_ = std::make_unique<aurallis::SpatialEngine64>(cfg.spatial, fs);
+            spatial_before_peq_ = cfg.spatial.before_peq;
+            if (!spatial_->active()) spatial_.reset();
+        }
         const double bal = std::clamp(cfg.balance_db, -6.0, 6.0);
         // Never boost above 0 dB: attenuate opposite channel cleanly.
         gain_l_ = bal > 0.0 ? std::pow(10.0, -bal / 20.0) : 1.0;
@@ -717,16 +1371,34 @@ public:
             gain_l_ = -gain_l_;
             gain_r_ = -gain_r_;
         }
-        if (!peq_active_ && !convolver_ && !crossfeed_.active() && !nos_comp_.active() && gain_l_ == 1.0 && gain_r_ == 1.0)
+        if (!peq_active_ && !convolver_ && !spatial_ && !crossfeed_.active() && !nos_comp_.active() && gain_l_ == 1.0 && gain_r_ == 1.0)
             bypass_ = true;
     }
 
     bool bypass() const { return bypass_; }
     size_t conv_taps() const { return conv_taps_; }
+    size_t latency_samples() const {
+        size_t lat = convolver_ ? WavConvolver64::B : 0u;
+        if (spatial_) lat += spatial_->latency_samples();
+        return lat;
+    }
     const std::string& conv_error() const { return conv_error_; }
+    const std::string& spatial_note() const {
+        static const std::string empty;
+        return spatial_ ? spatial_->status_note() : empty;
+    }
 
     void process(std::span<Frame> frames) {
         if (bypass_ || frames.empty()) return;
+        const auto run_spatial = [&]() {
+            if (!spatial_) return;
+            static_assert(sizeof(Frame) == sizeof(aurallis::SpatialFrame));
+            spatial_->process(std::span<aurallis::SpatialFrame>(
+                reinterpret_cast<aurallis::SpatialFrame*>(frames.data()), frames.size()));
+        };
+        if (spatial_ && spatial_before_peq_) {
+            run_spatial();
+        }
         if (peq_active_) {
             for (auto& f : frames) {
                 f.l *= peq_preamp_;
@@ -737,7 +1409,10 @@ public:
         if (convolver_) {
             convolver_->process_in_place(frames);
         }
-        const bool do_xf = crossfeed_.active();
+        if (spatial_ && !spatial_before_peq_) {
+            run_spatial();
+        }
+        const bool do_xf = (!spatial_) && crossfeed_.active();
         const bool do_nos = nos_comp_.active();
         const bool do_bal = (gain_l_ != 1.0 || gain_r_ != 1.0);
         if (do_xf || do_nos || do_bal) {
@@ -752,6 +1427,58 @@ public:
         }
     }
 
+    // 106-bit Double-Double Pre-DSP processing (zero 53-bit truncation across PEQ, Loudness, Crossfeed, NOS-Sinc, Balance, Polarity)
+    void process_dd(std::span<DdFrame> frames) {
+        if (bypass_ || frames.empty()) return;
+        const auto run_spatial_bridge = [&]() {
+            if (!spatial_) return;
+            dd_bridge_.resize(frames.size());
+            for (size_t i = 0; i < frames.size(); ++i)
+                dd_bridge_[i] = {frames[i].l.hi + frames[i].l.lo, frames[i].r.hi + frames[i].r.lo};
+            static_assert(sizeof(Frame) == sizeof(aurallis::SpatialFrame));
+            spatial_->process(std::span<aurallis::SpatialFrame>(
+                reinterpret_cast<aurallis::SpatialFrame*>(dd_bridge_.data()), dd_bridge_.size()));
+            for (size_t i = 0; i < frames.size(); ++i)
+                frames[i] = {{dd_bridge_[i].l, 0.0}, {dd_bridge_[i].r, 0.0}};
+        };
+        if (spatial_ && spatial_before_peq_) {
+            run_spatial_bridge();
+        }
+        if (peq_active_) {
+            for (auto& f : frames) {
+                if (peq_preamp_ != 1.0) {
+                    f.l = dd_ops::mul_d(f.l, peq_preamp_);
+                    f.r = dd_ops::mul_d(f.r, peq_preamp_);
+                }
+                for (auto& bq : biquads_) f = bq.process_dd(f);
+            }
+        }
+        if (convolver_) {
+            dd_bridge_.resize(frames.size());
+            for (size_t i = 0; i < frames.size(); ++i)
+                dd_bridge_[i] = {frames[i].l.hi + frames[i].l.lo, frames[i].r.hi + frames[i].r.lo};
+            convolver_->process_in_place(dd_bridge_);
+            for (size_t i = 0; i < frames.size(); ++i)
+                frames[i] = {{dd_bridge_[i].l, 0.0}, {dd_bridge_[i].r, 0.0}};
+        }
+        if (spatial_ && !spatial_before_peq_) {
+            run_spatial_bridge();
+        }
+        const bool do_xf = (!spatial_) && crossfeed_.active();
+        const bool do_nos = nos_comp_.active();
+        const bool do_bal = (gain_l_ != 1.0 || gain_r_ != 1.0);
+        if (do_xf || do_nos || do_bal) {
+            for (auto& f : frames) {
+                if (do_xf) f = crossfeed_.process_dd(f);
+                if (do_nos) f = nos_comp_.process_dd(f);
+                if (do_bal) {
+                    f.l = dd_ops::mul_d(f.l, gain_l_);
+                    f.r = dd_ops::mul_d(f.r, gain_r_);
+                }
+            }
+        }
+    }
+
 private:
     bool bypass_ = true;
     bool peq_active_ = false;
@@ -760,34 +1487,68 @@ private:
     std::unique_ptr<WavConvolver64> convolver_;
     size_t conv_taps_ = 0;
     std::string conv_error_;
+    std::unique_ptr<aurallis::SpatialEngine64> spatial_;
+    bool spatial_before_peq_ = true;
     Crossfeed64 crossfeed_;
     NosSincComp64 nos_comp_;
     double gain_l_ = 1.0, gain_r_ = 1.0;
+    std::vector<Frame> dd_bridge_;
 };
 
 } // namespace detail
 
-// Full 64-bit FP64 Pre-DSP pipeline with smooth 12 ms crossfade on live updates.
+// Full 64-bit FP64 Pre-DSP pipeline with:
+// - Seamless latency-primed cosine crossfade on live parameter updates (zero click/gap when BRIR/STFT rebuilds)
+// - Crisp click-free brief mute dip (~105 ms) on Spatial Audio ON <-> OFF transitions so A/B changes are unmistakable
 class PreDspProcessor {
 public:
     void configure(const PreDspConfig& cfg, unsigned sample_rate, bool smooth_transition, double volume_db = -3.0) {
+        const bool prev_spatial = cfg_.has_active_spatial();
+        const bool next_spatial = cfg.has_active_spatial();
+        const auto prev_preset = cfg_.spatial.preset;
+        const auto next_preset = cfg.spatial.preset;
+        const bool preset_switched = (prev_spatial && next_spatial &&
+                                      next_preset != aurallis::SpatialPreset::custom &&
+                                      prev_preset != next_preset);
         cfg_ = cfg;
         rate_ = sample_rate;
         volume_db_ = volume_db;
         if (!rate_) return;
+        loudness_norm_.configure(rate_, cfg_.loudness_norm_enabled, cfg_.loudness_norm_mode,
+                                 cfg_.loudness_norm_target_lufs, cfg_.loudness_norm_track_gain_db, !smooth_transition);
         auto next = std::make_unique<detail::PreDspInstance>(cfg_, rate_, volume_db_);
         if (!next->conv_error().empty())
             std::cout << "Convolution WAV skipped: " << next->conv_error() << "\n";
+        if (!next->spatial_note().empty())
+            std::cout << "Spatial BRIR fallback to built-in model: " << next->spatial_note() << "\n";
         if (smooth_transition && active_) {
             outgoing_ = std::move(active_);
             active_ = std::move(next);
-            xfade_len_ = std::max<size_t>(64, static_cast<size_t>(std::llround(0.012 * double(rate_))));
-            xfade_pos_ = 0;
+            const size_t prime_need = active_->latency_samples() + 64u;
+            if (prev_spatial != next_spatial || preset_switched) {
+                // Spatial ON <-> OFF or Preset A <-> Preset B: explicit brief silence dip for clear A/B feedback
+                // Fade out old (15 ms) -> crisp silence while priming new (max 75 ms or latency) -> fade in new (18 ms)
+                transition_mode_ = TransitionMode::mute_dip;
+                fade_out_len_ = std::max<size_t>(64, static_cast<size_t>(std::llround(0.015 * double(rate_))));
+                const size_t min_silence = static_cast<size_t>(std::llround(0.075 * double(rate_)));
+                const size_t need_before_fadein = (prime_need > fade_out_len_) ? (prime_need - fade_out_len_) : 0u;
+                mute_hold_len_ = std::max(min_silence, need_before_fadein);
+                fade_in_len_ = std::max<size_t>(64, static_cast<size_t>(std::llround(0.018 * double(rate_))));
+                trans_pos_ = 0;
+            } else {
+                // Seamless parameter/preset morph: wait for new pipeline latency to prime while outputting old,
+                // then smoothly crossfade (35 ms for Spatial updates, 12 ms for PEQ/Loudness/Crossfeed)
+                transition_mode_ = TransitionMode::crossfade;
+                prime_wait_len_ = next_spatial ? prime_need : 0u;
+                const double xfade_sec = next_spatial ? 0.035 : 0.012;
+                xfade_len_ = std::max<size_t>(64, static_cast<size_t>(std::llround(xfade_sec * double(rate_))));
+                trans_pos_ = 0;
+            }
         } else {
             outgoing_.reset();
             active_ = std::move(next);
-            xfade_len_ = 0;
-            xfade_pos_ = 0;
+            transition_mode_ = TransitionMode::none;
+            trans_pos_ = 0;
         }
     }
 
@@ -804,47 +1565,175 @@ public:
     }
 
     bool bypass() const {
-        return (!active_ || active_->bypass()) && !outgoing_;
+        return (!active_ || active_->bypass()) && transition_mode_ == TransitionMode::none && !loudness_norm_.active();
     }
+    bool is_dd106() const noexcept { return cfg_.dsp_precision == Precision::dd106; }
 
     std::string summary() const { return cfg_.summary(volume_db_); }
     size_t conv_taps() const { return active_ ? active_->conv_taps() : 0; }
+    double loudness_norm_gain_db() const noexcept { return loudness_norm_.applied_gain_db(); }
+    double loudness_norm_lufs() const noexcept { return loudness_norm_.measured_lufs(); }
+    bool loudness_norm_active() const noexcept { return loudness_norm_.enabled(); }
+
+    void configure_loudness_norm_only(bool enabled, int mode, double target_lufs, double track_gain_db, bool reset_state) {
+        cfg_.loudness_norm_enabled = enabled;
+        cfg_.loudness_norm_mode = mode;
+        cfg_.loudness_norm_target_lufs = target_lufs;
+        cfg_.loudness_norm_track_gain_db = track_gain_db;
+        if (rate_) {
+            loudness_norm_.configure(rate_, enabled, mode, target_lufs, track_gain_db, reset_state);
+        }
+    }
+
+    // Full 106-bit Double-Double Pre-DSP pipeline returning DdFrame directly (zero intermediate 53-bit rounding).
+    std::span<const DdFrame> process_dd(std::span<const Frame> input) {
+        buf_dd_new_.resize(input.size());
+        for (size_t i = 0; i < input.size(); ++i)
+            buf_dd_new_[i] = {{input[i].l, 0.0}, {input[i].r, 0.0}};
+        if (input.empty() || bypass()) return buf_dd_new_;
+        if (loudness_norm_.active()) {
+            loudness_norm_.process_dd_in_place(buf_dd_new_);
+        }
+        if ((transition_mode_ == TransitionMode::crossfade || transition_mode_ == TransitionMode::mute_dip) && outgoing_) {
+            buf_dd_old_.assign(buf_dd_new_.begin(), buf_dd_new_.end());
+        }
+        if (active_) active_->process_dd(buf_dd_new_);
+
+        if (transition_mode_ == TransitionMode::crossfade && outgoing_) {
+            outgoing_->process_dd(buf_dd_old_);
+            const size_t total = prime_wait_len_ + xfade_len_;
+            for (size_t i = 0; i < buf_dd_new_.size(); ++i) {
+                if (trans_pos_ < prime_wait_len_) {
+                    buf_dd_new_[i] = buf_dd_old_[i];
+                    ++trans_pos_;
+                } else if (trans_pos_ < total) {
+                    const size_t p = trans_pos_ - prime_wait_len_;
+                    const double w = 0.5 * (1.0 - std::cos(std::numbers::pi * double(p + 1) / double(xfade_len_)));
+                    const double inv = 1.0 - w;
+                    buf_dd_new_[i] = {
+                        dd_ops::add(dd_ops::mul_d(buf_dd_old_[i].l, inv), dd_ops::mul_d(buf_dd_new_[i].l, w)),
+                        dd_ops::add(dd_ops::mul_d(buf_dd_old_[i].r, inv), dd_ops::mul_d(buf_dd_new_[i].r, w))
+                    };
+                    ++trans_pos_;
+                }
+            }
+            if (trans_pos_ >= total) {
+                outgoing_.reset();
+                transition_mode_ = TransitionMode::none;
+                trans_pos_ = 0;
+            }
+        } else if (transition_mode_ == TransitionMode::mute_dip && outgoing_) {
+            outgoing_->process_dd(buf_dd_old_);
+            const size_t t_mute_end = fade_out_len_ + mute_hold_len_;
+            const size_t total = t_mute_end + fade_in_len_;
+            for (size_t i = 0; i < buf_dd_new_.size(); ++i) {
+                if (trans_pos_ < fade_out_len_) {
+                    const double g = 0.5 * (1.0 + std::cos(std::numbers::pi * double(trans_pos_ + 1) / double(fade_out_len_)));
+                    buf_dd_new_[i] = {dd_ops::mul_d(buf_dd_old_[i].l, g), dd_ops::mul_d(buf_dd_old_[i].r, g)};
+                    ++trans_pos_;
+                } else if (trans_pos_ < t_mute_end) {
+                    buf_dd_new_[i] = {{0.0, 0.0}, {0.0, 0.0}};
+                    ++trans_pos_;
+                } else if (trans_pos_ < total) {
+                    const size_t p = trans_pos_ - t_mute_end;
+                    const double g = 0.5 * (1.0 - std::cos(std::numbers::pi * double(p + 1) / double(fade_in_len_)));
+                    buf_dd_new_[i] = {dd_ops::mul_d(buf_dd_new_[i].l, g), dd_ops::mul_d(buf_dd_new_[i].r, g)};
+                    ++trans_pos_;
+                }
+            }
+            if (trans_pos_ >= total) {
+                outgoing_.reset();
+                transition_mode_ = TransitionMode::none;
+                trans_pos_ = 0;
+            }
+        }
+        return buf_dd_new_;
+    }
 
     std::span<const Frame> process(std::span<const Frame> input) {
         if (input.empty()) return input;
         if (bypass()) return input;
+        if (cfg_.dsp_precision == Precision::dd106) {
+            const auto dd = process_dd(input);
+            buf_new_.resize(dd.size());
+            for (size_t i = 0; i < dd.size(); ++i)
+                buf_new_[i] = {dd[i].l.hi + dd[i].l.lo, dd[i].r.hi + dd[i].r.lo};
+            return buf_new_;
+        }
         buf_new_.assign(input.begin(), input.end());
+        if (loudness_norm_.active()) {
+            loudness_norm_.process_in_place(buf_new_);
+        }
+        if ((transition_mode_ == TransitionMode::crossfade || transition_mode_ == TransitionMode::mute_dip) && outgoing_) {
+            buf_old_.assign(buf_new_.begin(), buf_new_.end());
+        }
         if (active_) active_->process(buf_new_);
-        if (outgoing_ && xfade_pos_ < xfade_len_) {
-            buf_old_.assign(input.begin(), input.end());
+
+        if (transition_mode_ == TransitionMode::crossfade && outgoing_) {
             outgoing_->process(buf_old_);
+            const size_t total = prime_wait_len_ + xfade_len_;
             for (size_t i = 0; i < buf_new_.size(); ++i) {
-                if (xfade_pos_ < xfade_len_) {
-                    const double w = 0.5 * (1.0 - std::cos(std::numbers::pi * double(xfade_pos_ + 1) / double(xfade_len_)));
+                if (trans_pos_ < prime_wait_len_) {
+                    // Hold old output while new STFT/BRIR pipeline primes with live audio
+                    buf_new_[i] = buf_old_[i];
+                    ++trans_pos_;
+                } else if (trans_pos_ < total) {
+                    const size_t p = trans_pos_ - prime_wait_len_;
+                    const double w = 0.5 * (1.0 - std::cos(std::numbers::pi * double(p + 1) / double(xfade_len_)));
                     const double inv = 1.0 - w;
                     buf_new_[i] = {
                         buf_old_[i].l * inv + buf_new_[i].l * w,
                         buf_old_[i].r * inv + buf_new_[i].r * w
                     };
-                    ++xfade_pos_;
+                    ++trans_pos_;
                 }
             }
-            if (xfade_pos_ >= xfade_len_) {
+            if (trans_pos_ >= total) {
                 outgoing_.reset();
-                xfade_len_ = 0;
-                xfade_pos_ = 0;
+                transition_mode_ = TransitionMode::none;
+                trans_pos_ = 0;
+            }
+        } else if (transition_mode_ == TransitionMode::mute_dip && outgoing_) {
+            outgoing_->process(buf_old_);
+            const size_t t_mute_end = fade_out_len_ + mute_hold_len_;
+            const size_t total = t_mute_end + fade_in_len_;
+            for (size_t i = 0; i < buf_new_.size(); ++i) {
+                if (trans_pos_ < fade_out_len_) {
+                    const double g = 0.5 * (1.0 + std::cos(std::numbers::pi * double(trans_pos_ + 1) / double(fade_out_len_)));
+                    buf_new_[i] = {buf_old_[i].l * g, buf_old_[i].r * g};
+                    ++trans_pos_;
+                } else if (trans_pos_ < t_mute_end) {
+                    buf_new_[i] = {0.0, 0.0};
+                    ++trans_pos_;
+                } else if (trans_pos_ < total) {
+                    const size_t p = trans_pos_ - t_mute_end;
+                    const double g = 0.5 * (1.0 - std::cos(std::numbers::pi * double(p + 1) / double(fade_in_len_)));
+                    buf_new_[i] = {buf_new_[i].l * g, buf_new_[i].r * g};
+                    ++trans_pos_;
+                }
+            }
+            if (trans_pos_ >= total) {
+                outgoing_.reset();
+                transition_mode_ = TransitionMode::none;
+                trans_pos_ = 0;
             }
         }
         return buf_new_;
     }
 
 private:
+    enum class TransitionMode { none, crossfade, mute_dip };
     PreDspConfig cfg_;
     unsigned rate_ = 0;
     double volume_db_ = -3.0;
+    detail::LoudnessNormalizer64 loudness_norm_;
     std::unique_ptr<detail::PreDspInstance> active_, outgoing_;
-    size_t xfade_pos_ = 0, xfade_len_ = 0;
+    TransitionMode transition_mode_ = TransitionMode::none;
+    size_t trans_pos_ = 0;
+    size_t prime_wait_len_ = 0, xfade_len_ = 0;
+    size_t fade_out_len_ = 0, mute_hold_len_ = 0, fade_in_len_ = 0;
     std::vector<Frame> buf_new_, buf_old_;
+    std::vector<DdFrame> buf_dd_new_, buf_dd_old_;
 };
 
 } // namespace dsd

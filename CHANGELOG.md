@@ -2,6 +2,72 @@
 
 All notable changes to **Aurallis Core** are documented here.
 
+## [2.0.0] — 2026-12-28 — Native C++20 GPU UI, End-to-End 106-bit DSP, Built-In Player v2 & Easy/Advanced UX Overhaul
+
+### 日本語（重要度順）
+
+#### 1. 依存ゼロの完全ネイティブ C++20 GPU 支援 UI へ全面刷新
+- 従来の WinForms（.NET / GDI+）を廃止し、**`Direct3D 11` + `Direct2D 1.1` + `DirectWrite` + `DirectComposition`** によるネイティブ C++20 UI へ全面刷新しました（**.NET Framework 不要**・領域別 GPU オフスクリーンキャッシュ＋部分ダーティ矩形更新 `Present1` で 4K 150% DPI でも定常描画 **0.3〜0.5 ms**）。
+- **ダークモード ＆ ライトモード（フロストホワイト＆パステル配色）** の即時切替（ヘッダー右上／詳細設定）、VRR 有機 EL 向け **60 / 75 / 90 / 120 / 144 fps** VSync 同期フレームレート切替、Android 版共通アプリロゴ（`aurallis.ico`）、ネイティブ WinHTTP + CNG SHA-256 自動アップデートを搭載。
+
+#### 2. 全段 106-bit Double-Double（`DD106`）DSP パイプライン ＆ 8M / 16M 超長タップ NUPOLS
+- **`aura-wta-4m-106bit` / `aura-wta-8m-106bit` / `aura-wta-16m-106bit`**（最大 1,677 万タップ・イメージ抑圧 `-260 dB`・SoA AVX-512/AVX2 FFT・CUDA PTX / OpenCL 106-bit FDL GPU オフロード・後段 `DoubleRate::run_dd` まで 53-bit 丸めゼロ）および **`aura-sinc-8m-nupols` / `aura-sinc-16m-nupols`** を新設。
+- 詳細設定から **`64-bit FP64` / `106-bit Double-Double` Pre-DSP** を再生中も 12 ms クロスフェードでライブ切替可能。`aura-wta-*-106bit` 併用時は入力から変調器直前まで切れ目のない **`106-bit FULL`** 直結動作となり、SIGNAL PATH / ボリューム表記も `106-bit` へ自動連動します。
+
+#### 3. 内蔵音楽プレーヤー（`Aurallis Core Player`）の大幅進化
+- **全画面 Now Playing（50:50 中央分割）＆ 同期歌詞エンジン**：下部ミニプレーヤーからジャケットブラー背景の Now Playing を展開。ローカル `.lrc` → 埋め込み歌詞 → LRCLIB 自動取得（TV サイズ除外・60〜240 fps 滑らか追従・行クリックシーク）、波形ボタンでの 32 バンド OLED スペアナ展開、再生リストのドラッグ＆ドロップ並び替えに対応。
+- **真の 0 サンプル・ギャップレス再生**（曲終了 15 秒前先行オープン・同一レート無切断遷移、既定 ON）、**外部 `.cue` ＆ FLAC 埋め込み `CUESHEET` 区間再生**（分割 FLAC 誤展開防止ガード付き）、**`.dff` (DSDIFF) ネイティブ再生**（`-220 dB` 級 Byte-LUT SIMD `DsdDecimator64` ＆ 緑色 `DSD` バッジ）、**ネイティブ FP64 FLAC デコード**（`dr_flac` による `int32 → FP64` ビット完全展開）。
+- **お気に入り（`♥`）**・プレイリスト管理（作成／名称変更／削除／並び替え／M3U）・2 カラムアルバム詳細・ジャケット拡大縮小・ビットレート表示・**`????` 破損タグ自動修復**、および HOME 統合 **ITU-R BS.1770-4 ラウドネス正規化**（曲ごと／常時・横向き `-23〜-10 LUFS` シークバー）を搭載。
+
+#### 4. 初心者向け分かりやすさ改善（「かんたん / 高度」切替・`ⓘ` インフォ・使い方ガイド）
+- `サウンドコントロール` 上部に **「かんたん」／「高度」** 切替を新設。「かんたん」時は出力フォーマット＋**システム負荷（低・中・高、高設定既定 `aurallis7-256-avx2`）× 音の傾向プリセット（4 種）** から一括最適設定でき、Organic Engine もアンプタイプ（`300B 真空管アンプ風` / `KT88 パワー真空管アンプ風` / `純A級半導体アンプ風`）と強度のみの簡素な構成になります。
+- HOME 各所および選択中 1x/Nx フィルター・モジュレーター／シェーパーへ **`ⓘ` インフォボタン**（スクロール対応ポップアップ）を配置し、ドロップダウン右側に **ひとこと説明**、詳細設定上部に 4 タブ構成の **「使い方ガイド」** を追加しました。
+
+#### 5. 共通 DSP コア統一 ＆ 音質・モジュレーター・空間 / アナログ処理の全面強化
+- **Windows / Android 共通 DSP コア（`Aurallis Core DSP`）完全統一**（26 共通ファイル＋`dr_flac` の SHA-256 バイト完全一致）。
+- **Aurallis Spatial Engine v2**（無着色 FP64 LCR＋360° 空間オーディオ・6 プリセット＋外部 BRIR・音場図・6 ロータリーノブ）を `PEQ / DSP` へ統合。
+- **Aurallis Organic Engine 全レート対応 ＆ 強度 3 段階 ＆ リレー無音ディップ**：`44.1〜96 kHz` PCM でも内部 4×/8× 直線位相 OS（`> 210 dB`）で動作。強度 3 段階（`標準 / 強 / 超強`）およびライブ ON/OFF 時の約 70 ms クリックレス無音ディップを追加。
+- **デクランプ Matched Biquad64 PEQ**（`44.1 / 48 kHz` 高域クランピングを Orfanidis/Vicanek 設計で解消・数値ダブルクリック入力・プリセット名称変更・種別ドロップダウン）。
+- **新モジュレーター・シェーパー・フィルター強化**：2 次 Volterra ISI ＆ SCF OOB 最適化 **`Aurallis7-256/512-AKM*`**、9 次 NTF **`SDM9`**（`sdm9-balanced`: DSD256 DR20 `246.93 dB` / `sdm9-precision-512`）、PCM 用 **`shaper-aurallis`**（OOB `-6.04 dB` 低減）＆ **`shaper-r2r`**（ゼロクロス 47% 削減）、**`aura-analog-adaptive-transient`** のゼロ位相 HPSS 調波保護（高域ポンピング `2.104 dB → 0.00157 dB` 解消）。
+
+#### 6. 安定性・入出力・不具合修正
+- **長タップ（8M / 16M）再生中途中停止 ＆ 曲遷移グリッチ修正**：`finish_streaming()` / `finish_pcm_streaming()` の逐次ドレイン化により出力キュー溢れを根絶、`ASIO input ring overflow` 時の自動復旧・`NonuniformFir` キャッシュ化を実装。
+- **DAC ハードウェア消費クロック直結スペアナ同期**（最大 23.8 秒遅延まで完全追従）、**WASAPI 入力デバイス選択**（再生ループバック＋物理録音入力 `eCapture`）、診断レポートへの直近エンジンログ自動添付を追加。
+
+---
+
+### English (Ordered by Impact)
+
+#### 1. Zero-Dependency Native C++20 GPU-Accelerated UI Overhaul
+- Replaced legacy WinForms (.NET / GDI+) with a pure native C++20 UI built on **`Direct3D 11` + `Direct2D 1.1` + `DirectWrite` + `DirectComposition`** (**no .NET runtime required**; per-region GPU offscreen bitmap caching and partial dirty-rect `Present1` deliver **0.3–0.5 ms** steady-state redraws at 4K 150% DPI).
+- Added live **Dark Mode & Luminous Pastel Light Mode**, VSync-paced **60 / 75 / 90 / 120 / 144 fps** frame rate selection for VRR OLED monitors, unified application branding (`aurallis.ico`), and native WinHTTP + CNG SHA-256 GitHub Releases auto-update.
+
+#### 2. End-to-End 106-Bit Double-Double (`DD106`) DSP Pipeline & 8M / 16M-Tap NUPOLS
+- Added **`aura-wta-4m-106bit` / `aura-wta-8m-106bit` / `aura-wta-16m-106bit`** (up to 16.77M taps, `-260 dB` image rejection, SoA AVX-512/AVX2 FFT, CUDA PTX & OpenCL 106-bit FDL GPU offload, zero 53-bit rounding through `DoubleRate::run_dd`) and **`aura-sinc-8m-nupols` / `aura-sinc-16m-nupols`**.
+- Added live-switchable **`64-bit FP64` / `106-bit Double-Double` Pre-DSP** (12 ms crossfade) that feeds directly into `aura-wta-*-106bit` for an unbroken **`106-bit FULL`** pipeline with synced `SIGNAL PATH` and `106-bit` digital volume indicators.
+
+#### 3. Built-In `Aurallis Core Player` v2
+- **Fullscreen Now Playing (50:50 Centered Split) & Synced Lyrics**: Blurred artwork backdrop, inline 32-band OLED spectrum toggle, drag-and-drop queue reordering, and automatic synced lyrics (local `.lrc` → embedded → LRCLIB with TV-size rejection and click-to-seek).
+- **True 0-Sample Gapless Playback** (pre-opens next track 15 s early for seamless same-rate transitions, ON by default), **External `.cue` & Embedded FLAC `CUESHEET`** support (with split-FLAC CUESHEET guard), native **`.dff` (DSDIFF)** playback via `-220 dB` Byte-LUT SIMD `DsdDecimator64` with green `DSD` badge, and bit-exact native **`dr_flac` → FP64** FLAC decoding.
+- **Favorites (`♥`)**, full playlist management (`M3U/M3U8`), 2-column Album Detail view, cover-art zoom, live bitrate readout, automatic **`????` corrupted-tag healing**, and HOME-integrated **ITU-R BS.1770-4 Loudness Normalization** (Per-Track / Always, `-23..-10 LUFS`).
+
+#### 4. Beginner-Friendly UX (`Easy / Advanced` Mode, `ⓘ` Info Popups & Usage Guide)
+- Added an **`Easy / Advanced`** toggle at the top of Sound Control: `Easy` mode configures filters and modulators automatically from **System Load (`Low / Mid / High`, with `aurallis7-256-avx2` default for High)** × **4 Sound Style Presets** and simplifies Organic Engine to friendly Amp Type names + Strength only.
+- Added inline **`ⓘ` info buttons** with scrollable popups across HOME and active filters/modulators, one-line dropdown hints on every filter/modulator entry, and a 4-tab **Usage Guide** inside `Settings`.
+
+#### 5. Unified DSP Core & Audio Quality Phase 2
+- Unified the shared DSP core (**`Aurallis Core DSP`**) byte-for-byte with Aurallis Core for Android.
+- Integrated **Aurallis Spatial Engine v2** (uncolored FP64 LCR + 360° spatializer, 6 presets, external BRIR, stage visual, 6 knobs) into `PEQ / DSP`.
+- Upgraded **Aurallis Organic Engine** with automatic 4×/8× `> 210 dB` oversampling for `< 176.4 kHz` PCM (all-rate support), **3-step Strength** (`Standard / Strong / Ultra`), and a 70 ms clickless relay dip on live ON/OFF.
+- Upgraded 12-band PEQ to **de-cramped Orfanidis/Vicanek Matched Biquad64** with double-click numeric entry, preset renaming, and dropdown filter-type selector.
+- Added **`Aurallis7-256/512-AKM*`** (2nd-order Volterra ISI & SCF OOB optimization), 9th-order **`SDM9`** (`sdm9-balanced`: `246.93 dB` DR20 at DSD256 / `sdm9-precision-512`), PCM **`shaper-aurallis`** (`-6.04 dB` OOB reduction) & **`shaper-r2r`** (47% fewer zero-crossings), and zero-phase HPSS tonal protection for **`aura-analog-adaptive-transient`** (`2.104 dB → 0.00157 dB` attack error).
+
+#### 6. Stability, I/O & QoL Fixes
+- Fixed long-tap (`8M/16M`) mid-track stops and track-transition glitches via chunked `finish_streaming()` draining, automatic `ASIO input ring overflow` recovery, and `NonuniformFir` caching.
+- Added hardware-clock-synchronized spectrum timing (accurate up to 23.8 s filter latency), selectable **WASAPI Playback Loopback & Capture (`eCapture`) Input Devices**, and automatic recent engine-log attachment in diagnostic reports.
+
+---
+
 ## [1.3.0] — Aurallis Organic Engine (64-bit FP64 Output-Stage Analog Modeling & HOME Deck)
 
 ### English

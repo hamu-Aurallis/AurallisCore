@@ -82,5 +82,60 @@ void nupols_fdl(__global const double2* restrict weights,
     }
     output[bin] = (double2)(re, im);
 }
+
+static inline double2 dd_two_sum(double a, double b) {
+    const double s = a + b;
+    const double v = s - a;
+    return (double2)(s, (a - (s - v)) + (b - v));
+}
+
+static inline double2 dd_add(double2 a, double2 b) {
+    const double2 s = dd_two_sum(a.x, b.x);
+    const double t = (a.y + b.y) + s.y;
+    const double sh = s.x + t;
+    return (double2)(sh, t - (sh - s.x));
+}
+
+static inline double2 dd_sub(double2 a, double2 b) {
+    return dd_add(a, (double2)(-b.x, -b.y));
+}
+
+static inline double2 dd_mul(double2 a, double2 b) {
+    const double p = a.x * b.x;
+    const double e = fma(a.x, b.y, fma(a.y, b.x, fma(a.x, b.x, -p)));
+    const double ph = p + e;
+    return (double2)(ph, e - (ph - p));
+}
+
+__kernel __attribute__((reqd_work_group_size(128, 1, 1)))
+void nupols_fdl_dd(__global const double4* restrict weights,
+                   __global const double4* restrict history,
+                   __global double4* restrict output,
+                   const uint bins,
+                   const uint period,
+                   const uint newest,
+                   const uint count,
+                   const uint active) {
+    const uint bin = get_global_id(0);
+    if (bin >= bins) return;
+    const uint input_bin = bin & (period - 1u);
+    double2 sum_re = (double2)(0.0, 0.0);
+    double2 sum_im = (double2)(0.0, 0.0);
+    uint slot = newest;
+    for (uint p = 0u; p < active; ++p) {
+        const double4 h = weights[(ulong)p * bins + bin];
+        const double4 x = history[(ulong)slot * period + input_bin];
+        const double2 hr = (double2)(h.x, h.y);
+        const double2 hi = (double2)(h.z, h.w);
+        const double2 xr = (double2)(x.x, x.y);
+        const double2 xi = (double2)(x.z, x.w);
+        const double2 pr = dd_sub(dd_mul(hr, xr), dd_mul(hi, xi));
+        const double2 pi = dd_add(dd_mul(hr, xi), dd_mul(hi, xr));
+        sum_re = dd_add(sum_re, pr);
+        sum_im = dd_add(sum_im, pi);
+        slot = (slot == 0u) ? (count - 1u) : (slot - 1u);
+    }
+    output[bin] = (double4)(sum_re.x, sum_re.y, sum_im.x, sum_im.y);
+}
 )opencl";
 }

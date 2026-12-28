@@ -2,21 +2,35 @@
 
 **English** | **[日本語 (Japanese)](README.ja.md)**
 
-[![Version](https://img.shields.io/badge/release-v1.3.0-d4b06c?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v2.0.0-d4b06c?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1b2434?style=flat-square)](#system-requirements)
+[![UI](https://img.shields.io/badge/UI-Native%20C%2B%2B20%20GPU-60a5fa?style=flat-square)](#why-aurallis-core)
+[![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64%20%2F%20106--bit%20DD-7ab2f5?style=flat-square)](#why-aurallis-core)
 [![License](https://img.shields.io/badge/license-GPLv3-34d399?style=flat-square)](LICENSE)
-[![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64-7ab2f5?style=flat-square)](#why-aurallis-core)
 [![Support on BOOTH](https://img.shields.io/badge/support-BOOTH-fc4d50?style=flat-square)](https://hamu-aurallis.booth.pm/)
 
-**Unleash your DAC's true analog potential with real-time 64-bit floating-point upsampling, 4.19-million-tap FIR filtering, 64-bit Pre-DSP, the Aurallis Organic Engine output-stage analog modeler, a built-in direct FP64 music player, and 64-bit look-ahead Trellis DSD modulation.**
+**Unleash your DAC's true analog potential with a zero-dependency native C++20 GPU UI, end-to-end 106-bit Double-Double / 64-bit FP64 upsampling up to 16.77 million taps, Aurallis Organic & Spatial Audio engines, a built-in direct music player with synced lyrics & 0-sample gapless playback, and 64-bit look-ahead Trellis DSD modulation.**
 
-**Aurallis Core** is an open-source (GPLv3) Windows real-time audio DSP engine, **built-in direct FP64 music player**, and bit-perfect virtual ASIO driver. Play local audio files directly through the integrated **`Aurallis Core Player` (`PLAYER` tab)** — or receive stereo PCM from external players such as Qobuz, foobar2000, or Roon via the virtual ASIO driver or WASAPI Loopback — shape your sound with a full **64-bit FP64 Pre-DSP suite** (12-band PEQ, ISO 226 Dynamic Loudness, WAV Convolution, BS2B / Advanced ITD Crossfeed, and NOS Sinc Compensation) and the optional **`Aurallis Organic Engine`** (64-bit FP64 16×-grid SET triode / Class-A power tube / discrete Class-A solid-state output-stage analog modeling), and perform studio-grade **1-bit DSD modulation (up to DSD512)** or **high-precision PCM upsampling (up to 705.6 / 768 kHz)** directly to your USB DAC via Native ASIO or WASAPI Exclusive.
+**Aurallis Core** is an open-source (GPLv3) Windows real-time audio DSP engine, **built-in direct 106-bit / FP64 music player**, and bit-perfect virtual ASIO driver. Play local audio files directly through the integrated **`Aurallis Core Player` (`PLAYER` tab)** — or receive stereo PCM from external players such as Qobuz, foobar2000, or Roon via the virtual ASIO driver or WASAPI Loopback / Capture — shape your sound with a full **64-bit / 106-bit Pre-DSP suite** (de-cramped 12-band PEQ, **Aurallis Spatial Engine v2** 360° & BRIR, **Aurallis Organic Engine** output-stage analog modeling, ISO 226 Dynamic Loudness, ITU-R BS.1770-4 Loudness Normalization, 64-bit WAV Convolution, BS2B / Advanced ITD Crossfeed, and NOS Sinc Compensation), and deliver studio-grade **1-bit DSD modulation (up to DSD512)** or **high-precision PCM upsampling (up to 705.6 / 768 kHz)** directly to your USB DAC via Native ASIO or WASAPI Exclusive.
 
-![Aurallis Core — HOME (Signal Path, 32-Band Spectrum Analyzer & FP64 Digital Volume)](docs/images/aurallis-home.jpg)
+---
 
-![Aurallis Core — PEQ / DSP (12-Band Parametric EQ, ITD Crossfeed, ISO 226 Loudness & FP64 Convolution)](docs/images/aurallis-peq-dsp.jpg)
+## Screenshots (v2.0.0 Native C++20 GPU UI)
 
-![Aurallis Core — PLAYER (Built-In Direct FP64 Music Player)](docs/images/aurallis-player.jpg)
+### HOME — Easy Mode & Advanced Mode (`106-bit FULL`, CUDA/OpenCL GPU, Live 32-Band Spectrum & Organic Engine)
+![Aurallis Core — HOME (Easy Mode: Load & Sound Style Presets, Simplified Organic Engine & Live Spectrum)](docs/images/aurallis-home-easy.jpg)
+
+![Aurallis Core — HOME (Advanced Mode: 1x/Nx Filter, Modulator, Full Organic Engine Deck & 106-bit Digital Volume)](docs/images/aurallis-home-advanced.jpg)
+
+### PEQ / DSP — Aurallis Spatial Engine v2 (360° / HRTF / BRIR), 12-Band De-Cramped PEQ, Crossfeed, ISO 226 & 64-bit Convolution
+![Aurallis Core — PEQ / DSP (Spatial Audio 360°, 12-Band Parametric EQ, ITD Crossfeed, ISO 226 Loudness & Convolution)](docs/images/aurallis-peq-dsp.jpg)
+
+### Aurallis Core Player — Library, Fullscreen Now Playing, Synced Lyrics & OLED Spectrum Queue
+![Aurallis Core — PLAYER (Built-In Direct 106-bit / FP64 Music Player & 32-Band Spectrum)](docs/images/aurallis-player.jpg)
+
+![Aurallis Core — Fullscreen Now Playing (50:50 Split, Blurred Artwork & Synced Lyrics via LRCLIB)](docs/images/aurallis-now-playing-lyrics.jpg)
+
+![Aurallis Core — Fullscreen Now Playing (Inline 32-Band OLED Spectrum & Drag-Reorder Queue)](docs/images/aurallis-now-playing-queue.jpg)
 
 ---
 
@@ -24,19 +38,29 @@
 
 On-chip digital filters and delta-sigma modulators inside commercial DAC silicon are constrained by tiny die area, power budgets, and fixed-point arithmetic. Aurallis Core moves that heavy mathematics to your desktop CPU (AVX2 / AVX-512) and FP64-capable GPU, letting your DAC focus purely on clean D/A conversion and analog output:
 
-- **End-to-End 64-Bit Floating-Point (`FP64`) Pipeline**: Interpolation filters, digital volume attenuation, look-ahead peak protection, and modulators all compute in full double precision.
-- **Custom `aura-*` Filter Architecture**:
-  - **Digital Reference (`aura-apod-minimax-*`, `aura-dpss-gauss-*`, `aura-hires-clean-*`)**: `< 10⁻⁹ dB` passband ripple and **`-220 dB`** stopband attenuation across the full cascade.
-  - **Non-LTI Adaptive Transient Hybrid (`aura-analog-adaptive-transient`)**: Combines `-220 dB` DPSS precision on steady tones with zero-phase, ultra-low-overshoot (`5.47%`) non-ringing Gaussian response on musical transients — zero CCIF distortion on steady signals, razor-sharp realism on percussion and plucked strings.
-  - **4.19-Million-Tap NUPOLS (`aura-sinc-4m-nupols`)**: Non-uniform partitioned FFT convolution reaching **`-252.1 dB`** stopband rejection with optional GPU acceleration.
-- **`Aurallis7` Look-Ahead Trellis DSD Modulator (AVX-512, Hybrid `Aurallis7-*-AVX2` & Opt-In Multi-Core Acceleration)**: Unlike conventional 1-step greedy delta-sigma modulators, `Aurallis7` tracks up to **8 parallel beam candidates** and looks **48–64 bits into the future** to pick the optimal 1-bit stream — achieving **> 229 dB audible-band dynamic range**, **< 1 dB noise floor modulation (NFM)**, and **zero overload resets** in real time. Pure-AVX2 hybrid variants **`Aurallis7-256-AVX2` (`2.91x`)** and **`Aurallis7-512-AVX2` (`1.39x`)** bring real-time DSD256/DSD512 trellis modulation to AVX2-only CPUs, and opt-in **100% unmodified parity-matched multi-core acceleration** (`4 / 6 / 8` threads) roughly doubles DSD512 throughput (`Aurallis7-512-super` `2.05–2.11x`, `Aurallis7-512-avx2` `2.34x`).
-- **Aurallis Organic Engine (`HOME` → `Sound Control` Integrated Deck, New in v1.3.0)**: Optional 64-bit FP64 4-stage $C^\infty$ output-stage analog modeling running directly on the 16× oversampled grid (`705.6 / 768 kHz` for DSD, `>= 176.4 kHz` for PCM; bit-exact bypass when OFF or on `< 176.4 kHz` PCM, clickless 20 ms live ramps). Choose between three physical topologies — **`aura-tube-warm`** (SET triode tube warmth), **`aura-tube-rich`** (Class-A power tube + heavy iron transformer), and **`aura-classa-pure`** (discrete pure Class-A solid-state) — with 2-pole Miller HF IMD protection, monotonic `H2 > H3 > H4 > H5` iron-core saturation, unity-gain cathode/B+ breathing, and toggleable **`Voicing` / `Flat FR` (`0.00 dB`)**. Verified **`-308.08 dBFS`** 8-phase aliasing at 768 kHz MAX, **`-112 dBFS`** CCIF 19+20 kHz IMD, and virtually zero DSD512 speed overhead.
-- **64-Bit FP64 Pre-DSP Suite (`PEQ / DSP` tab, ADI-2-Style Workspace)**: Live 12-band Parametric EQ (10 renameable preset slots, Auto-Preamp, Equalizer APO / AutoEQ `.txt` & XML import/export), **ISO 226 Dynamic Loudness** (coupled to the FP64 volume dial over a 20 dB ramp below `Vol-Ref`, bit-exact bypass above), 64-bit partitioned FFT WAV convolution (auto-resampled in FP64), selectable 10-step **BS2B Standard / Advanced ITD** headphone crossfeed (2-pole head-shadowing + sub-sample cubic Hermite fractional delay `180–315 µs`, mono bass unity), **NOS DAC 65-tap linear-phase inverse-sinc FIR** (`+3.22 dB @ 20 kHz / 44.1 kHz`), L/R balance (`-6..+6 dB` attenuation-only), and `180°` polarity invert — all hot-swappable with 12 ms crossfade.
-- **Built-In Direct FP64 Music Player (`Aurallis Core Player`, `PLAYER` tab)**: Plays local **WAV** (8/16/24/32-bit PCM & 32/64-bit float), **AIFF/AIFC**, **DSF** (DSD64–DSD512), **FLAC**, **MP3**, **M4A (ALAC/AAC)**, **WMA**, and **OGG** directly through the end-to-end FP64 Pre-DSP → FIR → Modulator → DAC pipeline without the virtual ASIO driver — featuring cover-art album grid (`Hi-Res` badges), large-jacket album detail view (`Back` button & mouse Back `XButton1`), album-grouped track list, Qobuz-style playlist view with `⋮` menus and opt-in **`＝` drag-to-reorder editing** (plus M3U/M3U8 import/export), and automatic multi-encoding tag/artwork detection (UTF-8 / Shift-JIS / EUC-JP / UTF-16 / CP1252).
-- **High-Precision PCM Upsampling (Up to 768 kHz)**: Reuse every filter with 24-bit or 32-bit output and a **15th-order multi-bit noise shaper** (`shaper-15`, **225.7 dB DR20** at 24-bit / 705.6 kHz).
-- **Multi-Vendor FP64 GPU Offload**: Supports both **NVIDIA CUDA** and **OpenCL FP64 (`cl_khr_fp64`)** for AMD Radeon (RDNA2+), Intel Arc B-Series, and legacy GeForce GPUs, with seamless automatic CPU fallback.
-- **Windows 11 Hybrid CPU Real-Time QoS**: Prevents EcoQoS throttling on Intel Core Ultra 200S / 12th–14th Gen hybrid CPUs using `HighQoS`, dynamic `EfficiencyClass` P-core CPU Set pinning (untouched on homogeneous Ryzen CPUs), MMCSS `"Pro Audio"` thread priority, and a 1.0 ms high-resolution waitable timer.
-- **Hardware-Inspired 4-View Dark UI (English & Japanese, `1280 × 850`)**: Integrated bottom navigation (`Settings` · `PEQ / DSP` · `HOME` · `PLAYER`), front-panel OLED `SIGNAL PATH` (`PRE-DSP / SAFETY` + live conversion speed pill `SPEED x.xx`), latency-synchronized **32-band real-time FFT spectrum analyzer with ADI-2-style 2 s peak-hold L/R dB & red `OVR` clip alert**, unified **`-99.0 .. 0.0 dB` FP64 Precision Digital Volume** rotary dial on both `HOME` and `PLAYER`, live filter/modulator hot-swap, system tray & auto-reconnect, and serverless GitHub Releases auto-update (SHA-256 verified).
+- **Zero-Dependency Native C++20 GPU-Accelerated UI (`Direct3D 11` + `Direct2D 1.1` + `DirectWrite` + `DirectComposition`)**:
+  - Completely rewritten in native C++20 — **no .NET runtime required**. Per-region GPU offscreen bitmap caching and partial dirty-rect presentation (`Present1`) keep steady-state redraws at **0.3–0.5 ms** even at 4K 150% DPI.
+  - Supports **Dark Mode & Luminous Pastel Light Mode** (live toggle in the header), selectable **60 / 75 / 90 / 120 / 144 fps** VSync-paced rendering, English & Japanese instant switching, hardware-clock-synchronized **32-band FFT spectrum analyzer** (latency-matched up to 23.8 s for 16M-tap filters), and serverless GitHub Releases auto-update with CNG SHA-256 verification.
+- **End-to-End 106-Bit Double-Double (`DD106`) & 64-Bit `FP64` Pipeline**:
+  - Choose between **`64-bit FP64`** and **`106-bit Double-Double`** Pre-DSP live with 12 ms crossfade. Paired with **`aura-wta-4m-106bit` / `aura-wta-8m-106bit` / `aura-wta-16m-106bit`** (up to **16.77 million taps**, `-260 dB` image rejection, CUDA PTX & OpenCL 106-bit FDL GPU offload, and 106-bit `DoubleRate::run_dd` up to the modulator input), audio flows through an unbroken **106-bit FULL** precision path (`~32` decimal digits, zero 53-bit rounding).
+  - Also includes **8M / 16M-tap NUPOLS Sinc** (`aura-sinc-8m-nupols`, `aura-sinc-16m-nupols`), **`-220 dB`** Remez apodizing & DPSS filters (`aura-apod-minimax-*`, `aura-dpss-gauss-*`, `aura-hires-clean-*`), and **`aura-analog-adaptive-transient`** with zero-phase HPSS tonal protection (`0.00157 dB` attack stability, `5.47%` non-ringing overshoot).
+- **Beginner-Friendly `Easy / Advanced` Mode & In-App Guide**:
+  - **`Easy` Mode** lets anyone get optimal sound immediately by choosing **System Load (`Low / Mid / High`)** and a **Sound Style Preset** (`Balanced`, `High-Res Reference`, `Natural / Analog`, `Hi-Res Clean`), alongside a simplified Organic Engine (Amp Type + Strength only).
+  - **`Advanced` Mode** unlocks independent 1x/Nx filters, full modulator/shaper selection, and detailed Organic Engine controls. Every section and active filter/modulator features an inline **`ⓘ` info popup**, right-side one-line dropdown hints, and a 4-tab **Usage Guide** inside `Settings`.
+- **Built-In Direct Music Player (`Aurallis Core Player`, `PLAYER` Tab)**:
+  - Plays **FLAC** (bit-exact native `dr_flac` → FP64 decoding), **DSF & DFF (DSDIFF)** (native `-220 dB` Byte-LUT SIMD `DsdDecimator64`, green `DSD` badge), **WAV** (PCM & 32/64-bit float), **AIFF/AIFC**, **MP3**, **M4A (ALAC/AAC)**, **WMA**, and **OGG** directly into the 106-bit / FP64 engine without the virtual ASIO driver.
+  - **True 0-Sample Gapless Playback** (pre-opens next track 15 s early for seamless same-rate transitions), **External `.cue` & Embedded FLAC `CUESHEET` support** (with split-track CUESHEET guard), **Fullscreen Now Playing** (50:50 centered split, blurred jacket backdrop, inline 32-band OLED spectrum toggle, drag-reorder queue), **Synced Lyrics** (local `.lrc` → embedded → LRCLIB auto-fetch with TV-size rejection & click-to-seek), **Favorites (`♥`)**, Playlists (`M3U/M3U8`), cover-art zoom, and automatic **`????` corrupted-tag healing**.
+- **Next-Generation DSD Modulators & PCM Noise Shapers**:
+  - **`Aurallis7` Look-Ahead Trellis Modulators**: Tracks up to 8 parallel beam candidates 48–64 bits ahead (`> 229 dB` DR20, `< 1 dB` NFM, zero overload resets), including pure-AVX2 hybrids (`Aurallis7-256/512-AVX2`), Volterra ISI & SCF OOB-optimized **`Aurallis7-256/512-AKM*`**, and opt-in parity-matched multi-core acceleration (`4 / 6 / 8` threads).
+  - **9th-Order `SDM9`** (`sdm9-balanced`: **`246.93 dB` DR20** at DSD256; `sdm9-precision-512` for DSD512) alongside ultra-light `SDM7` / `SDM5`.
+  - **Multi-Bit PCM Upsampling (Up to 768 kHz)**: **`shaper-aurallis`** (M=4 look-ahead, `-6.04 dB` OOB reduction), **`shaper-r2r`** (47% fewer major-carry zero-crossings for NOS R-2R DACs), and 15th-order **`shaper-15`** (**225.7 dB DR20** at 24-bit / 705.6 kHz).
+- **Aurallis Organic Engine, Spatial Engine v2 & Full 64-bit / 106-bit Pre-DSP**:
+  - **Aurallis Organic Engine**: 4-stage $C^\infty$ output-stage analog modeling (`aura-tube-warm` 300B SET, `aura-tube-rich` KT88 Power Tube + Iron, `aura-classa-pure` Pure Class-A) with **all-rate support** (automatic internal 4×/8× `> 210 dB` oversampling for `< 176.4 kHz` PCM), **3-step Strength** (`Standard / Strong / Ultra`), toggleable `Voicing / Flat FR`, and 70 ms clickless relay dip on live ON/OFF.
+  - **Aurallis Spatial Engine v2**: Uncolored FP64 LCR + 360° hybrid spatializer with presets (`Listening Room`, `360° Immersive`, `Nearfield Studio`, `Intimate Vocal`, `Concert Hall`, external BRIR), interactive stage visual, and 6 machined knobs.
+  - **Complete Pre-DSP**: **De-cramped Matched Biquad64 12-band PEQ** (Orfanidis/Vicanek HF accuracy at 44.1/48 kHz, Equalizer APO / AutoEQ `.txt` & XML import/export, double-click numeric input), **ITU-R BS.1770-4 Loudness Normalization** (Per-Track / Always, `-23..-10 LUFS`), volume-coupled **ISO 226 Dynamic Loudness**, 64-bit partitioned FFT WAV Convolution, 10-step **BS2B / Advanced ITD Crossfeed**, **NOS DAC Sinc Compensation**, L/R balance, and 180° polarity invert.
+- **Unified DSP Core (`Aurallis Core DSP`) & Hardware-Grade Reliability**:
+  - Shares a **100% byte-for-byte identical DSP core** with Aurallis Core for Android.
+  - Multi-vendor FP64 & 106-bit GPU offload (**NVIDIA CUDA** & **OpenCL `cl_khr_fp64`** for AMD Radeon RDNA2+ / Intel Arc B) with automatic CPU fallback, plus Windows 11 Hybrid CPU HighQoS + P-core CPU Set + MMCSS `"Pro Audio"` real-time scheduling.
 
 ### Documentation
 
@@ -45,19 +69,19 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 | **[FILTER_AND_MODULATOR_GUIDE.en.md](FILTER_AND_MODULATOR_GUIDE.en.md)** | Complete English guide to all filters, `Aurallis7` / `SDM` modulators, PCM shapers, and recommended presets |
 | **[FILTER_AND_MODULATOR_GUIDE.md](FILTER_AND_MODULATOR_GUIDE.md)** | Full Japanese filter, modulator & PCM shaper guide (日本語) |
 | **[REFERENCE_DSP.md](REFERENCE_DSP.md)** | Technical specifications & digital audit measurements (`aura-*`, `Aurallis7`, GPU FP64, QoS, FFT) |
-| **[FILTERS.md](FILTERS.md)** | Specifications for cascaded polyphase Sinc (`casc-sinc-*`), long FFT Sinc (`sinc-64k..4m`), and 1-loop ΔΣ modulators |
-| **[CHANGELOG.md](CHANGELOG.md)** | Release history & v1.3.0 release notes |
+| **[FILTERS.md](FILTERS.md)** | Specifications for cascaded polyphase Sinc (`casc-sinc-*`), long FFT Sinc (`sinc-64k..16m`), and 1-loop ΔΣ modulators |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history & full v2.0.0 release notes |
 
 ---
 
 ## System Requirements
 
-- **OS**: Windows 11 / 10 64-bit (.NET Framework 4.8+, built into Windows)
+- **OS**: Windows 11 / 10 64-bit (**no .NET runtime required** — standalone native C++20 Direct3D 11 / Direct2D 1.1 application)
 - **CPU**: x64 CPU with AVX2 / FMA (Intel 4th Gen+ / AMD Zen+)
-  - **AVX2 CPUs** support real-time DSD256/DSD512 trellis modulation via the pure-AVX2 hybrid modulators (`Aurallis7-256-AVX2` / `Aurallis7-512-AVX2`) as well as ultra-light `SDM7` / `SDM5`.
-  - **AVX-512 CPUs** (e.g., AMD Ryzen 7000 / 9000) automatically enable the accelerated `Aurallis7` path, supporting full-precision `Aurallis7-256-optimized` and `Aurallis7-512-fast`.
+  - **AVX2 CPUs** support real-time DSD256/DSD512 trellis modulation via `Aurallis7-256-AVX2` / `Aurallis7-512-AVX2` as well as `SDM9` / `SDM7` / `SDM5`.
+  - **AVX-512 CPUs** (e.g., AMD Ryzen 7000 / 9000) automatically enable the accelerated `Aurallis7` and 106-bit FFT paths.
   - **Hybrid CPUs** (Intel Core Ultra 200S / 12th–14th Gen) automatically activate HighQoS + P-core scheduling.
-- **GPU (Optional)**: FP64-capable GPU (NVIDIA CUDA 11+ or OpenCL `cl_khr_fp64` on AMD Radeon RDNA2+ / Intel Arc B). Full functionality runs on CPU alone if no FP64 GPU is present.
+- **GPU (Optional for DSP)**: Any Direct3D 11 GPU for the UI; an FP64-capable GPU (NVIDIA CUDA 11+ or OpenCL `cl_khr_fp64` on AMD Radeon RDNA2+ / Intel Arc B) accelerates 4M/8M/16M-tap FP64 & 106-bit NUPOLS filters. Full DSP functionality runs on CPU alone if no FP64 GPU is present.
 - **DAC**: USB DAC with official ASIO driver (Native DSD / Native PCM), or WASAPI Exclusive (DoP / PCM).
 
 ---
@@ -65,7 +89,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 ## Quick Start (4 Steps)
 
 ### Step 1: Download & Extract to a Permanent Folder
-1. Download `AurallisCore-1.3.0-win-x64.zip` from the **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** page.
+1. Download `AurallisCore-2.0.0-win-x64.zip` from the **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** page.
 2. Right-click the ZIP → **Properties** → check **Unblock** (if shown) → **OK**.
 3. Extract to a permanent location such as `C:\Tools\AurallisCore`.
    > *Note*: If you register the virtual ASIO driver, Windows records the absolute path to `bin\AurallisCoreDriver.dll`. If you move the folder later, simply re-run driver registration.
@@ -73,31 +97,26 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 ### Step 2: Launch & Configure Your DAC (`Settings` Tab)
 1. Double-click **`AurallisCore.exe`** in the extracted folder.
    - If Windows SmartScreen appears, click **More info** → **Run anyway**.
-   - The UI automatically matches your Windows display language (English or Japanese). You can switch anytime under the **`Settings`** tab → **Language**.
+   - The UI automatically matches your Windows display language (English or Japanese) and supports instant **Dark / Light** theme switching in the top-right header. Open **`Usage Guide`** in the `Settings` top bar anytime for interactive explanations.
 2. Open the **`Settings`** tab in the bottom navigation bar (all changes auto-save immediately):
    - Set **Output Mode** (`Native ASIO` recommended) and choose your DAC under **ASIO Driver Output** (click **Rescan Devices** if needed).
    - Keep **44.1 / 48 kHz Clock Family** set to **`Lock to 44.1 kHz Family`** (default) for maximum DSD512 DAC compatibility.
    - Keep **Look-Ahead Peak Protection** (`SafeHeadroom`) **ON** (bit-exact bypass below ceiling).
 
-### Step 3: Choose Your Output Format, Filters & Volume (`HOME` Tab)
-1. Open the **`HOME`** tab and configure **Sound Control** (every filter, modulator, and PCM shaper can also be hot-swapped live while playing!):
-   - **Recommended DSD256 Starting Point**:
-     - `1x Filter`: `aura-apod-minimax-Min` (reference precision) or `aura-analog-adaptive-transient` (hybrid clarity + transient punch)
-     - `Nx Filter`: `aura-hires-clean-Inter`
-     - `DSD Modulator`: `Aurallis7-256-optimized` (AVX-512) or `Aurallis7-256-AVX2` (AVX2), or `SDM7 High Precision` for ultra-low CPU load
-   - **Recommended PCM Starting Point**:
-     - `Output Format`: `PCM` / `Max PCM Rate`: match your DAC (e.g., `768 kHz`)
-     - `Multi-Bit Noise Shaper`: `15th-Order Ultra Shaper (352.8k+)` / `Preserve Integer Multiple` (in `Settings`): **ON**
-2. Check the **`FP64 Precision Digital Volume`** rotary dial on the right (`-99.0 .. 0.0 dB`, default **`-3.0 dB`** protects against inter-sample overs):
+### Step 3: Choose Your Output Format, Presets & Volume (`HOME` / `PEQ / DSP` Tab)
+1. Open the **`HOME`** tab and configure **Sound Control** (every filter, modulator, and PCM shaper can be hot-swapped live while playing!):
+   - **`Easy` Mode (Recommended for first-time users)**: Select **Output Format** (`DSD` or `PCM`), **System Load** (`Low / Mid / High`), and a **Sound Style Preset** (`Balanced`, `High-Res Reference`, `Natural / Analog`, `Hi-Res Clean`). Click any **`ⓘ`** icon to read what each setting or active filter/modulator does.
+   - **`Advanced` Mode**: Switch to `Advanced` at the top of Sound Control to pick 1x/Nx filters (including `aura-wta-4m/8m/16m-106bit` and `aura-analog-adaptive-transient`), DSD modulators (`Aurallis7-256-optimized` / `Aurallis7-256-AVX2` / `Aurallis7-256-AKM*` / `SDM9`), PCM noise shapers (`shaper-aurallis` / `shaper-r2r` / `shaper-15`), and full Organic Engine knobs independently.
+2. Check the **`FP64 / 106-bit Precision Digital Volume`** rotary dial on the right (`-99.0 .. 0.0 dB`, default **`-3.0 dB`** protects against inter-sample overs), plus the optional **Loudness Normalization** bar underneath:
    - **Mouse wheel**: `0.5 dB` steps · **`Shift` + wheel** or **vertical drag**: `0.1 dB` fine steps · **Double-click**: reset to `-3.0 dB` · **Mute** button / middle-click / `M`: toggle mute.
-3. *(Optional)* Open the **`PEQ / DSP`** tab anytime to adjust the 12-band PEQ (with Equalizer APO / AutoEQ `.txt` import), volume-coupled **ISO 226 Dynamic Loudness**, 64-bit WAV Convolution, **BS2B / Advanced ITD Crossfeed**, **NOS DAC Sinc Compensation**, L/R balance, or 180° polarity invert.
+3. *(Optional)* Open **`PEQ / DSP`** anytime for **Spatial Audio v2** (360° / HRTF / external BRIR), 12-band de-cramped PEQ (Equalizer APO / AutoEQ `.txt` import, double-click numeric entry), volume-coupled **ISO 226 Dynamic Loudness**, 64-bit WAV Convolution, **BS2B / ITD Crossfeed**, **NOS Compensation**, L/R balance, or 180° polarity invert.
 
 ### Step 4: Start Listening — Built-In Player OR External Players
 
-#### Option A: Built-In Direct FP64 Music Player (`PLAYER` Tab — No Driver Setup Needed)
+#### Option A: Built-In Direct Music Player (`PLAYER` Tab — No Driver Setup Needed)
 1. Click the **`PLAYER`** tab in the bottom navigation bar (ensure external output on `HOME` is Stopped).
-2. Add your local music folders in the left pane and play **WAV, AIFF, DSF (DSD64–512), FLAC, MP3, M4A (ALAC/AAC), WMA, or OGG** directly through the FP64 engine to your DAC.
-3. Browse by **Albums** (cover-art tile grid → large-jacket detail view with `Back` & mouse Back `XButton1`), **Tracks**, **Artists**, or **Playlists** (`⋮ → Edit Tracks & Order` to drag-reorder with `＝` handles, plus M3U/M3U8 import/export).
+2. Add your local music folders in the left pane and play **FLAC, DSF/DFF (DSD64–512), WAV, AIFF, MP3, M4A (ALAC/AAC), WMA, or OGG** (with `.cue` & embedded `CUESHEET` support and 0-sample gapless playback) directly through the 106-bit / FP64 engine to your DAC.
+3. Click the bottom mini-player to open **Fullscreen Now Playing** with synced lyrics, inline 32-band OLED spectrum, and drag-and-drop queue reordering.
 
 #### Option B: External Players via Virtual ASIO Driver (Qobuz, foobar2000, Roon, etc.)
 1. **First Time Only — Register the Virtual ASIO Driver**:
@@ -110,7 +129,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
      # Unregister (for clean uninstall)
      powershell -ExecutionPolicy Bypass -File .\Register-Driver.ps1 -Unregister
      ```
-   > *Tip*: To process browser or desktop app audio without registering the virtual driver, set **Input** to **`WASAPI Loopback`** under the **`Settings`** tab.
+   > *Tip*: To process browser, desktop app, or external hardware line-in audio without registering the virtual driver, set **Input** to **`WASAPI Loopback / Input`** and choose any playback loopback or capture endpoint in the **`Settings`** tab.
 2. On **`HOME`**, click **`Start`** (gold button, bottom-right) — status changes to `Standby`.
 3. In Qobuz, foobar2000, or Roon, select ASIO output device **`Aurallis Core`** and press Play!
    > *Safety*: Lower your amplifier / DAC volume before the first test playback and confirm your DAC displays the expected DSD / PCM rate.
@@ -131,20 +150,20 @@ Another application (player, DAW, or browser) is holding exclusive access to you
 - If status stays **`Driver Busy`**, your external music player still has the `Aurallis Core` virtual driver open. Stop playback in that player (and temporarily switch its output device if needed) before clicking **`Start`**.
 - **`Aurallis Core Player` (`PLAYER`)** and external virtual driver / loopback (`HOME`) are strictly mutually exclusive to avoid audio-path confusion — click the one-click stop button on the amber banner whenever switching between them.
 
-### Q4. Short 1–3 second delay when pressing Play
-This is expected behavior: Aurallis Core fills the initial buffer (default `750 ms`) plus the linear-phase FIR look-ahead delay (`~3.0 s` for the 4.19M-tap `aura-sinc-4m-nupols` / `sinc-4m`). For snappy response, use `aura-apod-minimax-Min`, `aura-dpss-gauss-long`, or `aura-analog-adaptive-transient`.
+### Q4. Short delay when pressing Play (1–12 s on multi-million-tap filters)
+This is expected behavior: Aurallis Core fills the initial buffer (default `750 ms`) plus the linear-phase FIR look-ahead delay (`~3 s` for 4M-tap, `~6–12 s` for 8M/16M-tap NUPOLS). For snappy response, use `aura-apod-minimax-Min`, `aura-dpss-gauss-long`, or `aura-analog-adaptive-transient`.
 
-### Q5. Audio dropouts or crackles on DSD512 / `Aurallis7`
-- `Aurallis7-512-fast` is tuned for **AVX-512** CPUs (e.g., Ryzen 7000/9000). On **AVX2-only** CPUs, use **`Aurallis7-512-AVX2`**, **`SDM7 High Precision 512x`**, or **`SDM7 Balanced 512x`** for DSD512, or **`Aurallis7-256-AVX2` / `SDM7 High Precision`** for DSD256.
-- Increase **Initial Buffer (ms)** in the **`Settings`** tab to `1000–1500 ms` on heavily loaded systems.
+### Q5. Audio dropouts or crackles on DSD512 / 106-bit 8M–16M filters
+- `Aurallis7-512-fast` is tuned for **AVX-512** CPUs (e.g., Ryzen 7000/9000). On **AVX2-only** CPUs, use **`Aurallis7-512-AVX2`**, **`SDM9`**, or **`SDM7 High Precision 512x`** for DSD512, or **`Aurallis7-256-AVX2`** for DSD256.
+- Ultra-long **`aura-wta-8m/16m-106bit`** and **`aura-sinc-8m/16m-nupols`** benefit strongly from CUDA / OpenCL FP64 GPU offload; on CPU-only machines, prefer `4M` or standard `aura-*` filters, and increase **Initial Buffer (ms)** in `Settings` to `1000–1500 ms` if needed.
 
 ### Q6. When is GPU acceleration used?
-FP64 GPU offload (CUDA / OpenCL `cl_khr_fp64`) accelerates ultra-long FFT FIR filters (`aura-sinc-4m-nupols`, `sinc-256k..4m`, `casc-sinc-sharp-xl*`) and cross-family polyphase resampling. Shorter `aura-apod-*` / `aura-dpss-*` / `aura-analog-*` filters already run at `55x–86x` real-time on CPU alone and automatically stay on CPU to avoid PCIe overhead.
+GPU offload (CUDA / OpenCL `cl_khr_fp64`) accelerates ultra-long FFT FIR filters (`aura-wta-4m/8m/16m-106bit`, `aura-sinc-4m/8m/16m-nupols`, `sinc-256k..4m`, `casc-sinc-sharp-xl*`) and cross-family polyphase resampling. Shorter `aura-apod-*` / `aura-dpss-*` / `aura-analog-*` filters already run at `55x–86x` real-time on CPU alone and automatically stay on CPU to avoid PCIe overhead.
 
 ### Q7. How do I report a bug?
 1. Make sure conversion is **Stopped** (this allows full DAC rate probing).
-2. Click **`Diagnostics`** at the bottom-right of the main window.
-3. Attach the generated `logs\AurallisCore-diag-*.txt` file to a [GitHub Issue](.github/ISSUE_TEMPLATE/bug_report.md).
+2. Click **`Diagnostics`** in the `Settings` tab (or bottom bar).
+3. Attach the generated `logs\AurallisCore-diag-*.txt` file (which includes hardware probe results and recent engine logs) to a [GitHub Issue](.github/ISSUE_TEMPLATE/bug_report.md).
 
 ### Q8. How do I update or uninstall?
 - **Auto-Update (Recommended)**: Open **`Settings` tab → `About, Updates & Support`** to check for new GitHub Releases, verify SHA-256 automatically, and update in place. (Manual update: exit Aurallis Core & external players, then overwrite the folder with the new ZIP; settings and library data in `%LOCALAPPDATA%\AurallisCore\` are preserved.)
@@ -154,11 +173,14 @@ FP64 GPU offload (CUDA / OpenCL `cl_khr_fp64`) accelerates ultra-long FFT FIR fi
 
 ## Building from Source & CLI Verification
 
-Requires **llvm-mingw (x86_64 UCRT, Clang 17+ / C++20)** and Windows **.NET Framework 4.8** (`csc.exe`, built into Windows).
+Requires **llvm-mingw (x86_64 UCRT, Clang 17+ / C++20)** only — no `.NET` SDK or Visual Studio required.
 
 ```powershell
-# Build engine, virtual ASIO driver, and desktop UI (auto-detects clang++)
+# Build engine, virtual ASIO driver, and native C++20 GPU desktop UI (auto-detects clang++)
 powershell -ExecutionPolicy Bypass -File .\Build.ps1
+
+# Rebuild UI only (~3-14 s)
+powershell -ExecutionPolicy Bypass -File .\Build.ps1 -UiOnly
 
 # Optional: specify clang++ path explicitly
 powershell -ExecutionPolicy Bypass -File .\Build.ps1 -Compiler "C:\llvm-mingw\bin\clang++.exe"
@@ -166,13 +188,13 @@ powershell -ExecutionPolicy Bypass -File .\Build.ps1 -Compiler "C:\llvm-mingw\bi
 
 ### Engine Verification & Benchmarks
 ```powershell
-# Full DSP, filter catalogue, modulator & DoP self-test
+# Full DSP, 106-bit WTA, Spatial, Organic, modulator & DoP self-test
 .\bin\AurallisCoreEngine.exe --dsp-test
 
 # Digital audit (DR20/DR50, NFM, ISI, overload resilience)
 .\bin\AurallisCoreEngine.exe --audit
 
-# Verify CUDA & OpenCL FP64 GPU FDL exact parity against CPU (max error 0)
+# Verify CUDA & OpenCL FP64 / 106-bit GPU FDL exact parity against CPU (max error 0)
 .\bin\AurallisCoreEngine.exe --test-gpu-fdl
 .\bin\AurallisCoreEngine.exe --test-gpu-fdl --gpu-device opencl
 
@@ -185,7 +207,7 @@ powershell -ExecutionPolicy Bypass -File .\Build.ps1 -Compiler "C:\llvm-mingw\bi
 
 ## Support Development
 
-**Aurallis Core** is 100% free and open-source software under the GNU GPLv3 license — every filter, modulator, and GPU feature is unlocked for everyone.
+**Aurallis Core** is 100% free and open-source software under the GNU GPLv3 license — every filter, modulator, 106-bit pipeline, and GPU feature is unlocked for everyone.
 
 If Aurallis Core enhances your music listening and you would like to support ongoing DSP filter research, DAC hardware compatibility testing, and future development, optional donations are gratefully accepted on **BOOTH**:
 

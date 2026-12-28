@@ -15,7 +15,11 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#endif
 #include <numbers>
 #include <numeric>
 #include <stdexcept>
@@ -120,6 +124,21 @@ double cutoff_for(Filter f,unsigned input_rate,unsigned output_rate) {
 }
 
 Frame dot(const Frame* input,const double* weights,unsigned taps) {
+#if defined(__aarch64__)
+    float64x2_t a=vdupq_n_f64(0.0),b=a,c=a,d=a;
+    unsigned i=0;
+    for (;i+4<=taps;i+=4) {
+        a=vfmaq_f64(a,vld1q_f64(&input[i].l),vdupq_n_f64(weights[i]));
+        b=vfmaq_f64(b,vld1q_f64(&input[i+1].l),vdupq_n_f64(weights[i+1]));
+        c=vfmaq_f64(c,vld1q_f64(&input[i+2].l),vdupq_n_f64(weights[i+2]));
+        d=vfmaq_f64(d,vld1q_f64(&input[i+3].l),vdupq_n_f64(weights[i+3]));
+    }
+    float64x2_t sum=vaddq_f64(vaddq_f64(a,b),vaddq_f64(c,d));
+    for (;i<taps;++i) sum=vfmaq_f64(sum,vld1q_f64(&input[i].l),vdupq_n_f64(weights[i]));
+    Frame out{};
+    vst1q_f64(&out.l,sum);
+    return out;
+#elif defined(__x86_64__) || defined(_M_X64)
     const auto pair=[&](unsigned i,__m256d sum) {
         const auto coeffs=_mm256_castpd128_pd256(_mm_loadu_pd(weights+i));
         const auto duplicated=_mm256_permute4x64_pd(coeffs,_MM_SHUFFLE(1,1,0,0));
@@ -139,6 +158,15 @@ Frame dot(const Frame* input,const double* weights,unsigned taps) {
     Frame out{};
     _mm_storeu_pd(&out.l,both);
     return out;
+#else
+    double sl=0.0, sr=0.0;
+    for (unsigned i=0;i<taps;++i) {
+        const double w=weights[i];
+        sl+=input[i].l*w;
+        sr+=input[i].r*w;
+    }
+    return {sl,sr};
+#endif
 }
 
 class Resampler {
@@ -244,32 +272,313 @@ private:
     std::unique_ptr<CudaFir> cuda_;
 };
 
+// Extended-precision Error-Free Transformation (EFT) accumulation helpers:
+//   - 106-bit Double-Double (fp64x2, ~32 decimal digits, ~-638 dB floor)
+// Runtime-dispatched AVX-512 (4 stereo frames/iter) + AVX2 (2 stereo frames/iter) + portable scalar/NEON.
+inline void two_sum_scalar(double a, double b, double& s, double& e) noexcept {
+    s = a + b;
+    const double bb = s - a;
+    e = (a - (s - bb)) + (b - bb);
+}
+
+inline void dd_fmadd_scalar(double& hi, double& lo, double a, double b) noexcept {
+    const double p = a * b;
+    const double pe = std::fma(a, b, -p);
+    double s, se;
+    two_sum_scalar(hi, p, s, se);
+    const double t = lo + se + pe;
+    hi = s + t;
+    lo = t - (hi - s);
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+inline bool double_rate_avx512_available() noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+    static const bool supported = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq");
+    return supported;
+#else
+    return false;
+#endif
+}
+
+inline void two_sum_avx2(__m256d a, __m256d b, __m256d& s, __m256d& e) noexcept {
+    s = _mm256_add_pd(a, b);
+    const __m256d bb = _mm256_sub_pd(s, a);
+    e = _mm256_add_pd(_mm256_sub_pd(a, _mm256_sub_pd(s, bb)), _mm256_sub_pd(b, bb));
+}
+
+inline void dd_pair_fmadd_avx2(__m256d& hi, __m256d& lo, __m256d a, __m256d b, __m256d c) noexcept {
+    __m256d sp, ep;
+    two_sum_avx2(a, b, sp, ep);
+    const __m256d p = _mm256_mul_pd(sp, c);
+    const __m256d pe = _mm256_fmadd_pd(ep, c, _mm256_fmsub_pd(sp, c, p));
+    __m256d s, se;
+    two_sum_avx2(hi, p, s, se);
+    const __m256d t = _mm256_add_pd(lo, _mm256_add_pd(se, pe));
+    hi = _mm256_add_pd(s, t);
+    lo = _mm256_sub_pd(t, _mm256_sub_pd(hi, s));
+}
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((target("avx512f,avx512dq,avx512vl,fma")))
+inline void two_sum_avx512(__m512d a, __m512d b, __m512d& s, __m512d& e) noexcept {
+    s = _mm512_add_pd(a, b);
+    const __m512d bb = _mm512_sub_pd(s, a);
+    e = _mm512_add_pd(_mm512_sub_pd(a, _mm512_sub_pd(s, bb)), _mm512_sub_pd(b, bb));
+}
+
+__attribute__((target("avx512f,avx512dq,avx512vl,fma")))
+static size_t double_rate_fp64_avx512(const Frame* scratch, Frame* out, size_t n,
+                                      const double* coeffs, unsigned pairs) noexcept {
+    size_t i = 0;
+    for (; i + 3 < n; i += 4) {
+        const auto* p = scratch + i;
+        __m512d sum = _mm512_setzero_pd();
+        for (unsigned j = 0; j < pairs; ++j) {
+            const __m512d pair = _mm512_add_pd(_mm512_loadu_pd(&p[j].l), _mm512_loadu_pd(&p[2 * pairs - 1 - j].l));
+            sum = _mm512_fmadd_pd(pair, _mm512_set1_pd(coeffs[j]), sum);
+        }
+        out[2 * i] = p[pairs - 1];
+        out[2 * i + 2] = p[pairs];
+        out[2 * i + 4] = p[pairs + 1];
+        out[2 * i + 6] = p[pairs + 2];
+        _mm_storeu_pd(&out[2 * i + 1].l, _mm512_castpd512_pd128(sum));
+        _mm_storeu_pd(&out[2 * i + 3].l, _mm512_extractf64x2_pd(sum, 1));
+        _mm_storeu_pd(&out[2 * i + 5].l, _mm512_extractf64x2_pd(sum, 2));
+        _mm_storeu_pd(&out[2 * i + 7].l, _mm512_extractf64x2_pd(sum, 3));
+    }
+    return i;
+}
+
+__attribute__((target("avx512f,avx512dq,avx512vl,fma")))
+static size_t double_rate_dd106_avx512(const Frame* scratch, Frame* out, size_t n,
+                                       const double* coeffs, unsigned pairs) noexcept {
+    size_t i = 0;
+    for (; i + 3 < n; i += 4) {
+        const auto* p = scratch + i;
+        __m512d hi = _mm512_setzero_pd();
+        __m512d lo = _mm512_setzero_pd();
+        for (unsigned j = 0; j < pairs; ++j) {
+            const __m512d a = _mm512_loadu_pd(&p[j].l);
+            const __m512d b = _mm512_loadu_pd(&p[2 * pairs - 1 - j].l);
+            const __m512d c = _mm512_set1_pd(coeffs[j]);
+            __m512d sp, ep;
+            two_sum_avx512(a, b, sp, ep);
+            const __m512d prod = _mm512_mul_pd(sp, c);
+            const __m512d pe = _mm512_fmadd_pd(ep, c, _mm512_fmsub_pd(sp, c, prod));
+            __m512d s, se;
+            two_sum_avx512(hi, prod, s, se);
+            const __m512d t = _mm512_add_pd(lo, _mm512_add_pd(se, pe));
+            hi = _mm512_add_pd(s, t);
+            lo = _mm512_sub_pd(t, _mm512_sub_pd(hi, s));
+        }
+        const __m512d sum = _mm512_add_pd(hi, lo);
+        out[2 * i] = p[pairs - 1];
+        out[2 * i + 2] = p[pairs];
+        out[2 * i + 4] = p[pairs + 1];
+        out[2 * i + 6] = p[pairs + 2];
+        _mm_storeu_pd(&out[2 * i + 1].l, _mm512_castpd512_pd128(sum));
+        _mm_storeu_pd(&out[2 * i + 3].l, _mm512_extractf64x2_pd(sum, 1));
+        _mm_storeu_pd(&out[2 * i + 5].l, _mm512_extractf64x2_pd(sum, 2));
+        _mm_storeu_pd(&out[2 * i + 7].l, _mm512_extractf64x2_pd(sum, 3));
+    }
+    return i;
+}
+
+// End-to-End 106-bit Double-Double DoubleRate kernel (106-bit SoA inputs x 106-bit coeffs -> 106-bit DdFrame)
+__attribute__((target("avx512f,avx512dq,avx512vl,fma")))
+static size_t double_rate_full_dd_avx512(const Frame* hi_buf, const Frame* lo_buf, DdFrame* out, size_t n,
+                                         const Dd* coeffs, unsigned pairs) noexcept {
+    size_t i = 0;
+    alignas(64) double sh[8], sl[8];
+    for (; i + 3 < n; i += 4) {
+        const auto* ph = hi_buf + i;
+        const auto* pl = lo_buf + i;
+        __m512d sumh = _mm512_setzero_pd();
+        __m512d suml = _mm512_setzero_pd();
+        for (unsigned j = 0; j < pairs; ++j) {
+            const unsigned k = 2 * pairs - 1 - j;
+            __m512d ah = _mm512_loadu_pd(&ph[j].l), al = _mm512_loadu_pd(&pl[j].l);
+            __m512d bh = _mm512_loadu_pd(&ph[k].l), bl = _mm512_loadu_pd(&pl[k].l);
+            __m512d pairh, pairl, prodh, prodl;
+            dd_ops::vdd_add_512(ah, al, bh, bl, pairh, pairl);
+            dd_ops::vdd_mul_512(pairh, pairl, _mm512_set1_pd(coeffs[j].hi), _mm512_set1_pd(coeffs[j].lo), prodh, prodl);
+            dd_ops::vdd_add_512(sumh, suml, prodh, prodl, sumh, suml);
+        }
+        _mm512_store_pd(sh, sumh);
+        _mm512_store_pd(sl, suml);
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            const auto& eh = ph[pairs - 1 + lane];
+            const auto& el = pl[pairs - 1 + lane];
+            out[2 * (i + lane)] = {{eh.l, el.l}, {eh.r, el.r}};
+            out[2 * (i + lane) + 1] = {{sh[2 * lane], sl[2 * lane]}, {sh[2 * lane + 1], sl[2 * lane + 1]}};
+        }
+    }
+    return i;
+}
+#endif
+#endif
+
 class DoubleRate {
 public:
-    explicit DoubleRate(unsigned pairs,double beta=20.) : pairs_(pairs),coefficients_(halfband_pairs(pairs,beta)) {
+    explicit DoubleRate(unsigned pairs,double beta=20.,Precision precision=Precision::fp64)
+        : pairs_(pairs),precision_(precision),coefficients_(halfband_pairs(pairs,beta)) {
         scratch_.resize(2*pairs_-1);
+        if (precision_==Precision::dd106) {
+            coeffs_dd_=halfband_pairs_dd(pairs,beta);
+            scratch_hi_.resize(2*pairs_-1);
+            scratch_lo_.resize(2*pairs_-1);
+        }
+    }
+
+    const std::vector<DdFrame>& run_dd(std::span<const DdFrame> input) {
+        if (coeffs_dd_.empty()) {
+            coeffs_dd_.resize(pairs_);
+            for (unsigned j=0;j<pairs_;++j) coeffs_dd_[j]={coefficients_[j],0.0};
+            scratch_hi_.resize(2*pairs_-1);
+            scratch_lo_.resize(2*pairs_-1);
+        }
+        const size_t n = input.size();
+        output_dd_.resize(2 * n);
+        const size_t hist = 2 * pairs_ - 1;
+        scratch_hi_.resize(hist + n);
+        scratch_lo_.resize(hist + n);
+        for (size_t k = 0; k < n; ++k) {
+            scratch_hi_[hist + k] = {input[k].l.hi, input[k].r.hi};
+            scratch_lo_[hist + k] = {input[k].l.lo, input[k].r.lo};
+        }
+        size_t i = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__clang__) || defined(__GNUC__)
+        if (double_rate_avx512_available()) {
+            i = double_rate_full_dd_avx512(scratch_hi_.data(), scratch_lo_.data(), output_dd_.data(),
+                                           n, coeffs_dd_.data(), pairs_);
+        }
+#endif
+        alignas(32) double sh2[4], sl2[4];
+        for (; i + 1 < n; i += 2) {
+            const auto* ph = scratch_hi_.data() + i;
+            const auto* pl = scratch_lo_.data() + i;
+            __m256d sumh = _mm256_setzero_pd();
+            __m256d suml = _mm256_setzero_pd();
+            for (unsigned j = 0; j < pairs_; ++j) {
+                const unsigned k = 2 * pairs_ - 1 - j;
+                __m256d pairh, pairl, prodh, prodl;
+                dd_ops::vdd_add_256(_mm256_loadu_pd(&ph[j].l), _mm256_loadu_pd(&pl[j].l),
+                                    _mm256_loadu_pd(&ph[k].l), _mm256_loadu_pd(&pl[k].l), pairh, pairl);
+                dd_ops::vdd_mul_256(pairh, pairl, _mm256_set1_pd(coeffs_dd_[j].hi), _mm256_set1_pd(coeffs_dd_[j].lo),
+                                    prodh, prodl);
+                dd_ops::vdd_add_256(sumh, suml, prodh, prodl, sumh, suml);
+            }
+            _mm256_store_pd(sh2, sumh);
+            _mm256_store_pd(sl2, suml);
+            for (unsigned lane = 0; lane < 2; ++lane) {
+                const auto& eh = ph[pairs_ - 1 + lane];
+                const auto& el = pl[pairs_ - 1 + lane];
+                output_dd_[2 * (i + lane)] = {{eh.l, el.l}, {eh.r, el.r}};
+                output_dd_[2 * (i + lane) + 1] = {{sh2[2 * lane], sl2[2 * lane]}, {sh2[2 * lane + 1], sl2[2 * lane + 1]}};
+            }
+        }
+#endif
+        for (; i < n; ++i) {
+            const auto* ph = scratch_hi_.data() + i;
+            const auto* pl = scratch_lo_.data() + i;
+            output_dd_[2 * i] = {{ph[pairs_ - 1].l, pl[pairs_ - 1].l}, {ph[pairs_ - 1].r, pl[pairs_ - 1].r}};
+            Dd suml{0.0, 0.0}, sumr{0.0, 0.0};
+            for (unsigned j = 0; j < pairs_; ++j) {
+                const unsigned k = 2 * pairs_ - 1 - j;
+                const Dd pl_pair = dd_ops::add({ph[j].l, pl[j].l}, {ph[k].l, pl[k].l});
+                const Dd pr_pair = dd_ops::add({ph[j].r, pl[j].r}, {ph[k].r, pl[k].r});
+                suml = dd_ops::add(suml, dd_ops::mul(pl_pair, coeffs_dd_[j]));
+                sumr = dd_ops::add(sumr, dd_ops::mul(pr_pair, coeffs_dd_[j]));
+            }
+            output_dd_[2 * i + 1] = {suml, sumr};
+        }
+        std::copy_n(scratch_hi_.end() - hist, hist, scratch_hi_.begin());
+        std::copy_n(scratch_lo_.end() - hist, hist, scratch_lo_.begin());
+        scratch_hi_.resize(hist);
+        scratch_lo_.resize(hist);
+        return output_dd_;
     }
 
     const std::vector<Frame>& run(std::span<const Frame> input) {
         output_.resize(2*input.size());
         scratch_.insert(scratch_.end(),input.begin(),input.end());
         size_t i=0;
-#if defined(__AVX512F__)
-        for (;i+3<input.size();i+=4) {
-            const auto* p=scratch_.data()+i;
-            auto sum=_mm512_setzero_pd();
-            for (unsigned j=0;j<pairs_;++j) {
-                const auto pair=_mm512_add_pd(_mm512_loadu_pd(&p[j].l),_mm512_loadu_pd(&p[2*pairs_-1-j].l));
-                sum=_mm512_fmadd_pd(pair,_mm512_set1_pd(coefficients_[j]),sum);
+        if (precision_==Precision::dd106) {
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__clang__) || defined(__GNUC__)
+            if (double_rate_avx512_available()) {
+                i = double_rate_dd106_avx512(scratch_.data(), output_.data(), input.size(), coefficients_.data(), pairs_);
             }
+#endif
+            for (; i + 1 < input.size(); i += 2) {
+                const auto* p = scratch_.data() + i;
+                output_[2 * i] = p[pairs_ - 1];
+                output_[2 * i + 2] = p[pairs_];
+                __m256d hi = _mm256_setzero_pd(), lo = _mm256_setzero_pd();
+                for (unsigned j = 0; j < pairs_; ++j) {
+                    dd_pair_fmadd_avx2(hi, lo, _mm256_loadu_pd(&p[j].l),
+                                       _mm256_loadu_pd(&p[2 * pairs_ - 1 - j].l),
+                                       _mm256_set1_pd(coefficients_[j]));
+                }
+                const __m256d sum = _mm256_add_pd(hi, lo);
+                _mm_storeu_pd(&output_[2 * i + 1].l, _mm256_castpd256_pd128(sum));
+                _mm_storeu_pd(&output_[2 * i + 3].l, _mm256_extractf128_pd(sum, 1));
+            }
+#endif
+            for (; i < input.size(); ++i) {
+                const auto* p = scratch_.data() + i;
+                output_[2 * i] = p[pairs_ - 1];
+                double hl = 0.0, ll = 0.0, hr = 0.0, lr = 0.0;
+                for (unsigned j = 0; j < pairs_; ++j) {
+                    const double c = coefficients_[j];
+                    double sl, el, sr, er;
+                    two_sum_scalar(p[j].l, p[2 * pairs_ - 1 - j].l, sl, el);
+                    dd_fmadd_scalar(hl, ll, sl, c);
+                    dd_fmadd_scalar(hl, ll, el, c);
+                    two_sum_scalar(p[j].r, p[2 * pairs_ - 1 - j].r, sr, er);
+                    dd_fmadd_scalar(hr, lr, sr, c);
+                    dd_fmadd_scalar(hr, lr, er, c);
+                }
+                output_[2 * i + 1] = {hl + ll, hr + lr};
+            }
+            const auto history = 2 * pairs_ - 1;
+            std::copy_n(scratch_.end() - history, history, scratch_.begin());
+            scratch_.resize(history);
+            return output_;
+        }
+#if defined(__aarch64__)
+        for (;i+1<input.size();i+=2) {
+            const auto* p=scratch_.data()+i;
             output_[2*i]=p[pairs_-1];
             output_[2*i+2]=p[pairs_];
-            output_[2*i+4]=p[pairs_+1];
-            output_[2*i+6]=p[pairs_+2];
-            _mm_storeu_pd(&output_[2*i+1].l,_mm512_castpd512_pd128(sum));
-            _mm_storeu_pd(&output_[2*i+3].l,_mm512_extractf64x2_pd(sum,1));
-            _mm_storeu_pd(&output_[2*i+5].l,_mm512_extractf64x2_pd(sum,2));
-            _mm_storeu_pd(&output_[2*i+7].l,_mm512_extractf64x2_pd(sum,3));
+            float64x2_t sum0=vdupq_n_f64(0.0);
+            float64x2_t sum1=vdupq_n_f64(0.0);
+            for (unsigned j=0;j<pairs_;++j) {
+                const float64x2_t c=vdupq_n_f64(coefficients_[j]);
+                const float64x2_t pair0=vaddq_f64(vld1q_f64(&p[j].l),vld1q_f64(&p[2*pairs_-1-j].l));
+                const float64x2_t pair1=vaddq_f64(vld1q_f64(&p[j+1].l),vld1q_f64(&p[2*pairs_-j].l));
+                sum0=vfmaq_f64(sum0,pair0,c);
+                sum1=vfmaq_f64(sum1,pair1,c);
+            }
+            vst1q_f64(&output_[2*i+1].l,sum0);
+            vst1q_f64(&output_[2*i+3].l,sum1);
+        }
+        if (i<input.size()) {
+            const auto* p=scratch_.data()+i;
+            output_[2*i]=p[pairs_-1];
+            float64x2_t sum=vdupq_n_f64(0.0);
+            for (unsigned j=0;j<pairs_;++j) {
+                const float64x2_t pair=vaddq_f64(vld1q_f64(&p[j].l),vld1q_f64(&p[2*pairs_-1-j].l));
+                sum=vfmaq_f64(sum,pair,vdupq_n_f64(coefficients_[j]));
+            }
+            vst1q_f64(&output_[2*i+1].l,sum);
+        }
+#elif defined(__x86_64__) || defined(_M_X64)
+#if defined(__clang__) || defined(__GNUC__)
+        if (double_rate_avx512_available()) {
+            i = double_rate_fp64_avx512(scratch_.data(), output_.data(), input.size(), coefficients_.data(), pairs_);
         }
 #endif
         for (;i+1<input.size();i+=2) {
@@ -294,6 +603,19 @@ public:
             }
             _mm_storeu_pd(&output_[2*i+1].l,sum);
         }
+#else
+        for (;i<input.size();++i) {
+            const auto* p=scratch_.data()+i;
+            output_[2*i]=p[pairs_-1];
+            double sl=0.0, sr=0.0;
+            for (unsigned j=0;j<pairs_;++j) {
+                const double c=coefficients_[j];
+                sl+=(p[j].l+p[2*pairs_-1-j].l)*c;
+                sr+=(p[j].r+p[2*pairs_-1-j].r)*c;
+            }
+            output_[2*i+1]={sl,sr};
+        }
+#endif
         const auto history=2*pairs_-1;
         std::copy_n(scratch_.end()-history,history,scratch_.begin());
         scratch_.resize(history);
@@ -301,8 +623,12 @@ public:
     }
 private:
     unsigned pairs_;
+    Precision precision_=Precision::fp64;
     std::vector<double> coefficients_;
     std::vector<Frame> scratch_,output_;
+    std::vector<Dd> coeffs_dd_;
+    std::vector<Frame> scratch_hi_,scratch_lo_;
+    std::vector<DdFrame> output_dd_;
 };
 
 unsigned validate(DspOptions o) {
@@ -393,11 +719,19 @@ struct Converter::Impl {
                 const auto ratio=std::max(1u,intermediate/o.input_rate);
                 const auto stride=std::min(16u,std::bit_floor(ratio));
                 current_rate=o.input_rate*stride;
-                std::filesystem::path module;
-                if (o.cuda_module)
-                    module=std::filesystem::path(o.cuda_module).parent_path()/L"nupols_fdl.ptx";
-                nonuniform=std::make_unique<NonuniformFir>(o.filter.fft_taps,stride,o.filter.shape,o.filter.band,1024,
-                                                           module,o.gpu_device);
+                if (o.filter.precision==Precision::dd106) {
+                    std::filesystem::path module_dd;
+                    if (o.cuda_module)
+                        module_dd=std::filesystem::path(o.cuda_module).parent_path()/L"nupols_fdl_dd.ptx";
+                    nonuniform_dd=std::make_unique<NonuniformFirDd>(o.filter.fft_taps,stride,o.filter.shape,
+                                                                    o.filter.band,1024,module_dd,o.gpu_device);
+                } else {
+                    std::filesystem::path module;
+                    if (o.cuda_module)
+                        module=std::filesystem::path(o.cuda_module).parent_path()/L"nupols_fdl.ptx";
+                    nonuniform=std::make_unique<NonuniformFir>(o.filter.fft_taps,stride,o.filter.shape,
+                                                               o.filter.band,1024,module,o.gpu_device);
+                }
                 nonuniform_delay=double(o.filter.fft_taps/2)/current_rate;
                 nonuniform_taps=o.filter.fft_taps;
             }
@@ -408,8 +742,13 @@ struct Converter::Impl {
             }
             for (;uint64_t(current_rate)*10<uint64_t(intermediate)*9;current_rate*=2) {
                 const unsigned ratio=std::max(1u,current_rate/o.input_rate);
-                const unsigned pairs=analog_short?analog_grid_pairs(ratio):reference_grid_pairs(ratio);
-                before_grid.emplace_back(pairs,analog_short?16.:24.);
+                const bool nupols_4m=o.filter.nonuniform;
+                const unsigned pairs=analog_short?analog_grid_pairs(ratio)
+                                    :nupols_4m?(ratio<=16?32u:24u)
+                                    :reference_grid_pairs(ratio);
+                const double beta=analog_short?16.:nupols_4m?28.:24.;
+                const Precision stage_prec=nupols_4m?o.filter.precision:Precision::fp64;
+                before_grid.emplace_back(pairs,beta,stage_prec);
                 before_delay=2*before_delay+2*pairs;
                 const unsigned next_rate=current_rate*2;
                 if (!o.pcm_output && !amp_in_before_grid && next_rate>=o.base_rate*16u &&
@@ -445,14 +784,22 @@ struct Converter::Impl {
             pcm_quantizer=std::make_unique<PcmQuantizer>(o.pcm_output_rate,o.pcm_bits,o.pcm_shaper,gain);
         } else {
             const auto steps=std::countr_zero(options.multiplier/options.filter.stage);
+            const bool nupols_4m=o.filter.nonuniform;
+            const Precision stage_prec=nupols_4m?o.filter.precision:Precision::fp64;
             unsigned delay_bits=0;
             for (int i=0;i<steps;++i) {
-                const unsigned pairs=analog_short?8:high_quality?16:i==0?(options.filter.stage==8?24:20):i==1?16:12;
+                const unsigned pairs=analog_short?8:nupols_4m?20:high_quality?16:i==0?(options.filter.stage==8?24:20):i==1?16:12;
+                const double beta=analog_short?16.:nupols_4m?26.:high_quality?22.:20.;
                 delay_bits=2*delay_bits+2*pairs;
-                stages.emplace_back(pairs,analog_short?16.:high_quality?22.:20.);
+                stages.emplace_back(pairs,beta,stage_prec);
             }
+#if defined(__ANDROID__)
+            constexpr unsigned kParallelMinMult = 128u;
+#else
+            constexpr unsigned kParallelMinMult = 256u;
+#endif
             modulation=std::make_unique<ModulationPipeline>(options.noise,options.base_rate*options.multiplier,
-                gain,delay_bits,options.parallel_modulation && (options.multiplier>=256 || options.noise.beam),
+                gain,delay_bits,options.parallel_modulation && (options.multiplier>=kParallelMinMult || options.noise.beam),
                 options.trellis_segment_threads,options.trellis_segment_ms,options.trellis_warmup_ms,
                 options.trellis_force_ecores);
         }
@@ -466,6 +813,8 @@ struct Converter::Impl {
     std::unique_ptr<Resampler> primary;
     std::unique_ptr<PartitionedFir> long_fir;
     std::unique_ptr<NonuniformFir> nonuniform;
+    std::unique_ptr<NonuniformFirDd> nonuniform_dd;
+    std::vector<Frame> dd_out_frames;
     std::unique_ptr<AdaptiveTransientFir> adaptive_fir;
     std::vector<DoubleRate> before_grid;
     unsigned before_delay=0,nonuniform_taps=0;
@@ -476,6 +825,7 @@ struct Converter::Impl {
     std::unique_ptr<SafeHeadroom> headroom;
     std::vector<Frame> modulation_input;
     std::vector<Frame> gain_scratch;
+    std::vector<Frame> dd_in_fallback;
     double init_volume_db=0.;
     double output_sample_rate=0.;
     double current_rel_gain=1.;
@@ -519,6 +869,11 @@ struct Converter::Impl {
                 std::fill(gain_scratch.begin(),gain_scratch.end(),Frame{0.,0.});
                 return gain_scratch;
             }
+#if defined(__aarch64__)
+            const float64x2_t gv=vdupq_n_f64(current_rel_gain);
+            for (size_t i=0;i<frames.size();++i)
+                vst1q_f64(&gain_scratch[i].l,vmulq_f64(vld1q_f64(&frames[i].l),gv));
+#elif defined(__x86_64__) || defined(_M_X64)
             const __m256d gv=_mm256_set1_pd(current_rel_gain);
             size_t i=0;
             for (;i+1<frames.size();i+=2) {
@@ -527,6 +882,10 @@ struct Converter::Impl {
             }
             for (;i<frames.size();++i)
                 gain_scratch[i]={frames[i].l*current_rel_gain,frames[i].r*current_rel_gain};
+#else
+            for (size_t i=0;i<frames.size();++i)
+                gain_scratch[i]={frames[i].l*current_rel_gain,frames[i].r*current_rel_gain};
+#endif
             return gain_scratch;
         }
         // Piecewise-linear cosine ramp (knot spacing <= 64 samples; < 22 us at DSD rates, C1-smooth)
@@ -557,6 +916,11 @@ struct Converter::Impl {
             if (g==0.0) {
                 std::fill(gain_scratch.begin()+i,gain_scratch.end(),Frame{0.,0.});
             } else {
+#if defined(__aarch64__)
+                const float64x2_t gv=vdupq_n_f64(g);
+                for (;i<frames.size();++i)
+                    vst1q_f64(&gain_scratch[i].l,vmulq_f64(vld1q_f64(&frames[i].l),gv));
+#elif defined(__x86_64__) || defined(_M_X64)
                 const __m256d gv=_mm256_set1_pd(g);
                 for (;i+1<frames.size();i+=2) {
                     const auto v=_mm256_loadu_pd(&frames[i].l);
@@ -564,22 +928,142 @@ struct Converter::Impl {
                 }
                 for (;i<frames.size();++i)
                     gain_scratch[i]={frames[i].l*g,frames[i].r*g};
+#else
+                for (;i<frames.size();++i)
+                    gain_scratch[i]={frames[i].l*g,frames[i].r*g};
+#endif
             }
         }
         return gain_scratch;
     }
 
     std::span<const Frame> apply_tube_stage(std::span<const Frame> frames) {
-        if (!tube_stage || !tube_stage->active() || frames.empty()) return frames;
+        if (!tube_stage || !tube_stage->needs_processing() || frames.empty()) return frames;
         const auto t0=std::chrono::steady_clock::now();
         amp_scratch.assign(frames.begin(),frames.end());
         tube_stage->process(amp_scratch);
-        stage_amp_sec+=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+        if (tube_stage->active()) {
+            stage_amp_sec+=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+        }
         return amp_scratch;
     }
 
+    // Apply live volume/fade gain directly in 106-bit Double-Double and collapse once to Frame.
+    std::span<const Frame> apply_live_gain_dd_collapse(std::span<const DdFrame> dd_frames) {
+        dd_out_frames.resize(dd_frames.size());
+        if (dd_frames.empty()) return dd_out_frames;
+        if (fade_len == 0 && current_rel_gain == 1.0) {
+            for (size_t k = 0; k < dd_frames.size(); ++k)
+                dd_out_frames[k] = {dd_frames[k].l.hi + dd_frames[k].l.lo,
+                                    dd_frames[k].r.hi + dd_frames[k].r.lo};
+            return dd_out_frames;
+        }
+        if (fade_len == 0) {
+            if (current_rel_gain == 0.0) {
+                std::fill(dd_out_frames.begin(), dd_out_frames.end(), Frame{0., 0.});
+                return dd_out_frames;
+            }
+            const double g = current_rel_gain;
+            for (size_t k = 0; k < dd_frames.size(); ++k) {
+                const Dd l = dd_ops::mul_d(dd_frames[k].l, g);
+                const Dd r = dd_ops::mul_d(dd_frames[k].r, g);
+                dd_out_frames[k] = {l.hi + l.lo, r.hi + r.lo};
+            }
+            return dd_out_frames;
+        }
+        const size_t knot = options.pcm_output ? 16u : 64u;
+        size_t i = 0;
+        while (i < dd_frames.size() && fade_pos < fade_len) {
+            const size_t n = std::min({knot, dd_frames.size() - i, fade_len - fade_pos});
+            const double w0 = 0.5 * (1.0 - std::cos(pi * double(fade_pos) / double(fade_len)));
+            const double w1 = 0.5 * (1.0 - std::cos(pi * double(fade_pos + n) / double(fade_len)));
+            const double g0 = fade_from + (fade_to - fade_from) * w0;
+            const double g1 = fade_from + (fade_to - fade_from) * w1;
+            const double dg = (g1 - g0) / double(n);
+            for (size_t k = 0; k < n; ++k) {
+                const double g = g0 + dg * double(k + 1);
+                const Dd l = dd_ops::mul_d(dd_frames[i + k].l, g);
+                const Dd r = dd_ops::mul_d(dd_frames[i + k].r, g);
+                dd_out_frames[i + k] = {l.hi + l.lo, r.hi + r.lo};
+            }
+            fade_pos += n;
+            i += n;
+            current_rel_gain = g1;
+        }
+        if (fade_pos >= fade_len) {
+            fade_len = 0;
+            fade_pos = 0;
+            current_rel_gain = target_rel_gain;
+        }
+        for (; i < dd_frames.size(); ++i) {
+            const double g = current_rel_gain;
+            if (g == 0.0) {
+                dd_out_frames[i] = {0.0, 0.0};
+            } else {
+                const Dd l = dd_ops::mul_d(dd_frames[i].l, g);
+                const Dd r = dd_ops::mul_d(dd_frames[i].r, g);
+                dd_out_frames[i] = {l.hi + l.lo, r.hi + r.lo};
+            }
+        }
+        return dd_out_frames;
+    }
+
+    // Pure End-to-End 106-bit path: DdFrame input -> NonuniformFirDd -> before_grid -> stages -> 106-bit live gain -> single rounding
+    std::span<const Frame> interpolate_and_gain_dd(std::span<const DdFrame> input_dd, double ppm) {
+        const bool tube_active = tube_stage && tube_stage->needs_processing();
+        if (nonuniform_dd && !tube_active && !primary) {
+            std::span<const DdFrame> dd_frames = nonuniform_dd->run_dd(input_dd);
+            for (size_t i = 0; i < before_grid.size(); ++i)
+                dd_frames = before_grid[i].run_dd(dd_frames);
+            const auto skip = std::min<size_t>(before_delay, dd_frames.size());
+            before_delay -= static_cast<unsigned>(skip);
+            dd_frames = dd_frames.subspan(skip);
+            for (size_t i = 0; i < stages.size(); ++i)
+                dd_frames = stages[i].run_dd(dd_frames);
+            return apply_live_gain_dd_collapse(dd_frames);
+        }
+        if (nonuniform_dd) {
+            std::span<const DdFrame> dd_frames = nonuniform_dd->run_dd(input_dd);
+            const auto collapse_dd = [&](std::span<const DdFrame> src) -> std::span<const Frame> {
+                dd_out_frames.resize(src.size());
+                for (size_t k = 0; k < src.size(); ++k)
+                    dd_out_frames[k] = {src[k].l.hi + src[k].l.lo, src[k].r.hi + src[k].r.lo};
+                return dd_out_frames;
+            };
+            std::span<const Frame> frames;
+            bool collapsed = false;
+            for (size_t i = 0; i < before_grid.size(); ++i) {
+                if (!collapsed && tube_active && amp_in_before_grid && i == before_amp_index) {
+                    frames = apply_tube_stage(collapse_dd(dd_frames));
+                    collapsed = true;
+                }
+                if (!collapsed) dd_frames = before_grid[i].run_dd(dd_frames);
+                else frames = before_grid[i].run(frames);
+            }
+            if (!collapsed) frames = collapse_dd(dd_frames);
+            if (tube_active && amp_in_before_grid && before_amp_index == before_grid.size())
+                frames = apply_tube_stage(frames);
+            const auto skip = std::min<size_t>(before_delay, frames.size());
+            before_delay -= static_cast<unsigned>(skip);
+            frames = frames.subspan(skip);
+            if (primary) frames = primary->run(frames, ppm);
+            size_t stage_index = 0;
+            if (tube_active && !amp_in_before_grid && !frames.empty()) {
+                for (unsigned rate = intermediate; rate < amp_rate && stage_index < stages.size(); rate *= 2)
+                    frames = stages[stage_index++].run(frames);
+                frames = apply_tube_stage(frames);
+            }
+            for (; stage_index < stages.size(); ++stage_index) frames = stages[stage_index].run(frames);
+            return apply_live_gain(frames);
+        }
+        dd_in_fallback.resize(input_dd.size());
+        for (size_t k = 0; k < input_dd.size(); ++k)
+            dd_in_fallback[k] = {input_dd[k].l.hi + input_dd[k].l.lo, input_dd[k].r.hi + input_dd[k].r.lo};
+        return apply_live_gain(interpolate(dd_in_fallback, ppm));
+    }
+
     std::span<const Frame> interpolate(std::span<const Frame> frames,double ppm) {
-        const bool tube_active=tube_stage && tube_stage->active();
+        const bool tube_active=tube_stage && tube_stage->needs_processing();
         if (adaptive_fir) {
             frames=adaptive_fir->run(frames);
             for (size_t i=0;i<before_grid.size();++i) {
@@ -592,6 +1076,41 @@ struct Converter::Impl {
             const auto skip=std::min<size_t>(before_delay,frames.size());
             before_delay-=static_cast<unsigned>(skip);
             frames=frames.subspan(skip);
+        } else if (nonuniform_dd) {
+            std::span<const DdFrame> dd_frames = nonuniform_dd->run_dd(frames);
+            const auto collapse_dd = [&](std::span<const DdFrame> src) -> std::span<const Frame> {
+                dd_out_frames.resize(src.size());
+                for (size_t k = 0; k < src.size(); ++k)
+                    dd_out_frames[k] = {src[k].l.hi + src[k].l.lo, src[k].r.hi + src[k].r.lo};
+                return dd_out_frames;
+            };
+            if (!tube_active && !primary) {
+                // Pure End-to-End 106-bit Double-Double signal path:
+                // NonuniformFirDd (4M/8M WTA) -> before_grid (106-bit) -> stages (106-bit) -> single final rounding!
+                for (size_t i = 0; i < before_grid.size(); ++i)
+                    dd_frames = before_grid[i].run_dd(dd_frames);
+                const auto skip = std::min<size_t>(before_delay, dd_frames.size());
+                before_delay -= static_cast<unsigned>(skip);
+                dd_frames = dd_frames.subspan(skip);
+                for (size_t i = 0; i < stages.size(); ++i)
+                    dd_frames = stages[i].run_dd(dd_frames);
+                return collapse_dd(dd_frames);
+            }
+            bool collapsed = false;
+            for (size_t i = 0; i < before_grid.size(); ++i) {
+                if (!collapsed && tube_active && amp_in_before_grid && i == before_amp_index) {
+                    frames = apply_tube_stage(collapse_dd(dd_frames));
+                    collapsed = true;
+                }
+                if (!collapsed) dd_frames = before_grid[i].run_dd(dd_frames);
+                else frames = before_grid[i].run(frames);
+            }
+            if (!collapsed) frames = collapse_dd(dd_frames);
+            if (tube_active && amp_in_before_grid && before_amp_index == before_grid.size())
+                frames = apply_tube_stage(frames);
+            const auto skip = std::min<size_t>(before_delay, frames.size());
+            before_delay -= static_cast<unsigned>(skip);
+            frames = frames.subspan(skip);
         } else if (nonuniform) {
             frames=nonuniform->run(frames);
             for (size_t i=0;i<before_grid.size();++i) {
@@ -686,7 +1205,7 @@ std::span<const BytePair> Converter::finish(const std::function<void()>& on_bloc
     std::array<Frame,2048> quiet{};
     s.draining=true;
     const auto target=static_cast<uint64_t>(std::floor(s.target_bytes+1e-7L));
-    const auto limit=static_cast<unsigned>(s.options.input_rate*(fir_delay_seconds()+.5))/quiet.size()+4;
+    const auto limit=static_cast<size_t>(static_cast<double>(s.options.input_rate)*(fir_delay_seconds()+.5))/quiet.size()+4;
     for (size_t i=0;s.delivered<target && i<limit;++i) {
         if (on_block) on_block();
         const auto generated=process(quiet,s.last_ppm);
@@ -705,6 +1224,35 @@ std::span<const BytePair> Converter::finish(const std::function<void()>& on_bloc
     s.finished=true;
     return s.tail;
 }
+void Converter::finish_streaming(const std::function<bool(std::span<const BytePair>)>& sink) {
+    auto& s=*impl;
+    if (s.finished) return;
+    std::array<Frame,2048> quiet{};
+    s.draining=true;
+    const auto target=static_cast<uint64_t>(std::floor(s.target_bytes+1e-7L));
+    const auto limit=static_cast<size_t>(static_cast<double>(s.options.input_rate)*(fir_delay_seconds()+.5))/quiet.size()+4;
+    bool aborted=false;
+    for (size_t i=0;s.delivered<target && i<limit;++i) {
+        const auto generated=process(quiet,s.last_ppm);
+        if (sink && !sink(generated)) {
+            aborted=true;
+            break;
+        }
+    }
+    if (!aborted && s.delivered<target) {
+        s.result.clear();
+        s.modulation->flush(s.result);
+        const auto take=std::min<uint64_t>(s.result.size(),target-s.delivered);
+        if (take>0 && sink && !sink(std::span<const BytePair>(s.result.data(),static_cast<size_t>(take)))) {
+            aborted=true;
+        }
+        s.delivered+=take;
+    }
+    if (!aborted && s.delivered!=target && (!s.options.adaptive_clock || s.delivered<target))
+        throw std::runtime_error("Failed to drain the FIR to the exact stream length");
+    s.modulation->collect(s.result);
+    s.finished=true;
+}
 std::span<const PcmFrame32> Converter::process_pcm(std::span<const Frame> input, double ppm) {
     auto& s=*impl;
     if (!s.options.pcm_output) throw std::logic_error("Converter is not configured for PCM output");
@@ -720,7 +1268,10 @@ std::span<const PcmFrame32> Converter::process_pcm(std::span<const Frame> input,
     const auto frames=s.apply_live_gain(raw_frames);
     s.pcm_result.clear();
     s.pcm_result.reserve(frames.size());
-    const auto emit=[&s](Frame frame){ s.pcm_result.push_back(s.pcm_quantizer->quantize(frame)); };
+    const auto emit=[&s](Frame frame){
+        PcmFrame32 out{};
+        if (s.pcm_quantizer->quantize_emit(frame,out)) s.pcm_result.push_back(out);
+    };
     if (s.headroom) s.headroom->run(frames,emit);
     else {
         double pk=s.live_peak_fallback;
@@ -745,7 +1296,7 @@ std::span<const PcmFrame32> Converter::finish_pcm(const std::function<void()>& o
     std::array<Frame,2048> quiet{};
     s.draining=true;
     const auto target=static_cast<uint64_t>(std::floor(s.target_bytes+1e-7L));
-    const auto limit=static_cast<unsigned>(s.options.input_rate*(fir_delay_seconds()+.5))/quiet.size()+6;
+    const auto limit=static_cast<size_t>(static_cast<double>(s.options.input_rate)*(fir_delay_seconds()+.5))/quiet.size()+6;
     for (size_t i=0;s.delivered<target && i<limit;++i) {
         if (on_block) on_block();
         const auto generated=process_pcm(quiet,s.last_ppm);
@@ -756,15 +1307,117 @@ std::span<const PcmFrame32> Converter::finish_pcm(const std::function<void()>& o
     s.finished=true;
     return s.pcm_tail;
 }
+void Converter::finish_pcm_streaming(const std::function<bool(std::span<const PcmFrame32>)>& sink) {
+    auto& s=*impl;
+    if (!s.options.pcm_output) throw std::logic_error("Converter is not configured for PCM output");
+    if (s.finished) return;
+    std::array<Frame,2048> quiet{};
+    s.draining=true;
+    const auto target=static_cast<uint64_t>(std::floor(s.target_bytes+1e-7L));
+    const auto limit=static_cast<size_t>(static_cast<double>(s.options.input_rate)*(fir_delay_seconds()+.5))/quiet.size()+6;
+    bool aborted=false;
+    for (size_t i=0;s.delivered<target && i<limit;++i) {
+        const auto generated=process_pcm(quiet,s.last_ppm);
+        if (sink && !sink(generated)) {
+            aborted=true;
+            break;
+        }
+    }
+    if (!aborted && s.delivered!=target && (!s.options.adaptive_clock || s.delivered<target))
+        throw std::runtime_error("Failed to drain the FIR to the exact PCM stream length");
+    s.finished=true;
+}
+std::span<const BytePair> Converter::process_dd(std::span<const DdFrame> input, double ppm) {
+    auto& s=*impl;
+    if (s.finished) throw std::logic_error("Converter has finished");
+    if (!s.draining) {
+        const auto trim=s.options.adaptive_clock?std::clamp(ppm,-1500.,1500.):0;
+        s.last_ppm=trim;
+        s.target_bytes+=static_cast<long double>(input.size())*s.options.base_rate*s.options.multiplier
+            /(8.L*s.options.input_rate*(1+trim*1e-6L));
+    }
+    const auto t_fir0=std::chrono::steady_clock::now();
+    const auto amp_before=s.stage_amp_sec;
+    const auto frames=s.interpolate_and_gain_dd(input,ppm);
+    const auto t_fir1=std::chrono::steady_clock::now();
+    if (s.headroom) {
+        s.modulation_input.reserve(frames.size());
+        s.headroom->run(frames,[&s](Frame frame){s.modulation_input.push_back(frame);});
+    } else {
+        double pk=s.live_peak_fallback;
+        for (const auto& f:frames) pk=std::max({pk,std::abs(f.l),std::abs(f.r)});
+        s.live_peak_fallback=pk;
+        s.modulation_input.assign(frames.begin(),frames.end());
+    }
+    const auto t_pre1=std::chrono::steady_clock::now();
+    s.stage_fir_sec+=std::chrono::duration<double>(t_fir1-t_fir0).count()-(s.stage_amp_sec-amp_before);
+    s.stage_pre_dsp_sec+=std::chrono::duration<double>(t_pre1-t_fir1).count();
+    s.total_fir_sec+=std::chrono::duration<double>(t_pre1-t_fir0).count();
+    s.result.clear();
+    if (s.modulation->parallel()) s.modulation->collect(s.result);
+    if (!s.draining || s.delivered+s.result.size()<static_cast<uint64_t>(std::floor(s.target_bytes+1e-7L))) {
+        s.modulation->submit(s.modulation_input);
+        if (!s.modulation->parallel()) s.modulation->collect(s.result);
+    } else s.modulation_input.clear();
+    const auto t_mod1=std::chrono::steady_clock::now();
+    s.stage_mod_wait_sec+=std::chrono::duration<double>(t_mod1-t_pre1).count();
+    if (s.draining) {
+        const auto target=static_cast<uint64_t>(std::floor(s.target_bytes+1e-7L));
+        s.result.resize(std::min<uint64_t>(s.result.size(),target>s.delivered?target-s.delivered:0));
+    }
+    s.delivered+=s.result.size();
+    return s.result;
+}
+std::span<const PcmFrame32> Converter::process_pcm_dd(std::span<const DdFrame> input, double ppm) {
+    auto& s=*impl;
+    if (!s.options.pcm_output) throw std::logic_error("Converter is not configured for PCM output");
+    if (s.finished) throw std::logic_error("Converter has finished");
+    if (!s.draining) {
+        const auto trim=s.options.adaptive_clock?std::clamp(ppm,-1500.,1500.):0;
+        s.last_ppm=trim;
+        s.target_bytes+=static_cast<long double>(input.size())*s.options.pcm_output_rate
+            /(static_cast<long double>(s.options.input_rate)*(1+trim*1e-6L));
+    }
+    const auto t_fir0=std::chrono::steady_clock::now();
+    const auto frames=s.interpolate_and_gain_dd(input,ppm);
+    s.pcm_result.clear();
+    s.pcm_result.reserve(frames.size());
+    const auto emit=[&s](Frame frame){
+        PcmFrame32 out{};
+        if (s.pcm_quantizer->quantize_emit(frame,out)) s.pcm_result.push_back(out);
+    };
+    if (s.headroom) s.headroom->run(frames,emit);
+    else {
+        double pk=s.live_peak_fallback;
+        for (const auto& frame:frames) {
+            pk=std::max({pk,std::abs(frame.l),std::abs(frame.r)});
+            emit(frame);
+        }
+        s.live_peak_fallback=pk;
+    }
+    s.total_fir_sec+=std::chrono::duration<double>(std::chrono::steady_clock::now()-t_fir0).count();
+    if (s.draining) {
+        const auto target=static_cast<uint64_t>(std::floor(s.target_bytes+1e-7L));
+        s.pcm_result.resize(std::min<uint64_t>(s.pcm_result.size(),target>s.delivered?target-s.delivered:0));
+    }
+    s.delivered+=s.pcm_result.size();
+    return s.pcm_result;
+}
+bool Converter::accepts_dd_input() const { return impl->nonuniform_dd != nullptr; }
 bool Converter::gpu_active() const { return gpu_fdl_active() || gpu_polyphase_active(); }
 bool Converter::gpu_fdl_active() const {
     return (impl->nonuniform && impl->nonuniform->gpu_active()) ||
+           (impl->nonuniform_dd && impl->nonuniform_dd->gpu_active()) ||
            (impl->long_fir && impl->long_fir->gpu_active());
 }
 bool Converter::gpu_polyphase_active() const { return impl->primary && impl->primary->gpu_active(); }
 std::string Converter::gpu_backend() const {
     if (impl->nonuniform) {
         auto b=impl->nonuniform->gpu_backend();
+        if (!b.empty()) return b;
+    }
+    if (impl->nonuniform_dd) {
+        auto b=impl->nonuniform_dd->gpu_backend();
         if (!b.empty()) return b;
     }
     if (impl->long_fir) {
@@ -779,11 +1432,12 @@ std::string Converter::gpu_backend() const {
 }
 uint64_t Converter::gpu_fdl_blocks() const {
     if (impl->nonuniform) return impl->nonuniform->gpu_blocks();
+    if (impl->nonuniform_dd) return impl->nonuniform_dd->gpu_blocks();
     if (impl->long_fir) return impl->long_fir->gpu_blocks();
     return 0;
 }
 unsigned Converter::fir_taps() const {
-    if (impl->nonuniform || impl->adaptive_fir) return impl->nonuniform_taps;
+    if (impl->nonuniform || impl->nonuniform_dd || impl->adaptive_fir) return impl->nonuniform_taps;
     return impl->long_fir?impl->long_fir->taps():impl->primary->taps();
 }
 double Converter::fir_delay_seconds() const {
@@ -827,6 +1481,7 @@ StageTimings Converter::stage_timings() const {
 bool Converter::parallel_modulation() const { return impl->modulation && impl->modulation->parallel(); }
 bool Converter::segment_parallel_modulation() const { return impl->modulation && impl->modulation->segment_parallel(); }
 double Converter::modulation_buffered_seconds() const { return impl->modulation?impl->modulation->buffered_seconds():0.; }
+int32_t Converter::modulation_worker_tid() const { return impl->modulation?impl->modulation->worker_tid():0; }
 unsigned Converter::pcm_active_shaper_order() const {
     return impl->pcm_quantizer?impl->pcm_quantizer->active_order():0;
 }
