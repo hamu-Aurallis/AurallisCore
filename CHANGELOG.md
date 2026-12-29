@@ -2,6 +2,46 @@
 
 All notable changes to **Aurallis Core** are documented here.
 
+## [2.1.0] — 2026-12-29 — UI Craft Redesign (Sidebar Layout, Material Symbols, List-Detail Settings, Airy Sky Light Mode) & 60/120Hz Playback Freeze Fix
+
+### 日本語（重要度順）
+
+#### 1. ネイティブ GPU UI 全面ブラッシュアップ（サイドバー刷新・Material Symbols・設定刷新・ライトモード改善）
+- **左サイドバー＋下部フルワイド・トランスポートバー構成へ刷新**：左上の冗長なアプリアイコン・ソフト名・バージョン表示を廃止して `Player | ASIO 入力` 切替とテーマ切替ボタンを最上部へすっきり配置し、選択中タブは Fluent 2 準拠の左ゴールドピルで視認性を高めました（バージョン表示は `詳細設定 → About` へ集約）。
+- **Material Symbols 準拠ベクターアイコン統一**：全ナビゲーション・ツールバー・コントロールのアイコンを Direct2D による 24×24 角丸ストロークの Material Symbols 準拠デザインへ全面刷新しました。
+- **詳細設定を Material 3 List-Detail 構成へ刷新**：左カテゴリレール（`オーディオ入出力` / `DSP・エンジン` / `再生・ライブラリ` / `外観・言語`）＋右スクロール対応 Fluent 2 横並びグループ行＋`互換性・詳細オプション` アコーディオンへ整理し、見通しと操作性を大幅に改善しました。
+- **Airy Sky ライトモード ＆ Now Playing の洗練**：ライトモード背景を Android 版と統一感のある淡い朝空グラデーション＋すりガラス調サーフェスへ刷新。Now Playing 表示中は下部バー左の曲情報・重複ハートを自動非表示化して情報重複を解消し、ジャケットぼかし背景グラデーションを強化しました（ライトモード時も Now Playing のみ白背景＋ジャケットグラデーションを採用）。
+- **下部バー曲情報＆アルバム単位再生キュー**：左下ミニトラック表示を「曲名／アルバム名／アーティスト名」の 3 行構成へ整理し（出力フォーマット重複を削除）、フォルダ再生時のキュー投入を「フォルダ全曲」から「選択中アルバムの曲のみ」へ改善しました（プレイリスト再生時はプレイリスト全曲を維持）。
+
+#### 2. 60Hz / 120Hz 環境での再生時クリック不能フリーズの根本修正 ＆ 診断レポート強化
+- **再生開始後にマウスクリックが反応しなくなる不具合を修正**：`WM_FRAME_TICK` で入力キュー（`QS_MOUSEBUTTON | QS_KEY`）を最優先処理し、`FramePacer` へ毎フレーム最小アイドル間隔（`2 ms`）および `DwmFlush()` 即時返却スピン検知＋モニター Hz 上限キャップ付き高精度 WaitableTimer フォールバックを導入。さらに再生中の `@pos` / `@speed` / `@norm` 受信時に発生していた同期 `Present1(1, 0)` の二重実行を廃止し、`WM_CAPTURECHANGED` / `WM_CANCELMODE` でのドラッグ状態安全リセットを追加しました。
+- **診断レポートへ UI / 描画 / FramePacer 診断ログを追加**：`詳細設定 → 診断レポート` で出力されるレポートに GPU アダプター・DirectComposition・DPI・DWM リフレッシュレート・`FramePacer` 統計・`Present1` 実測時間・ストール回数・直近描画イベントログを自動記載するようにしました。
+
+#### 3. その他の修正・改善
+- **仮想 ASIO「ドライバ使用中」警告の自動復帰修正**：Roon 等の外部プレーヤー停止後も共有メモリ解放タイミングのずれで「ドライバ使用中」表示が残り続ける不具合を、停止中の軽量ポーリングおよびウィンドウ復帰時の自動再確認で解消しました。
+- **共通 DSP コア（`Aurallis Core DSP`）同期維持**：ネイティブ ALAC デコーダー（`alac_decoder.hpp`）を含む共通 DSP コアを Android 版と SHA-256 完全一致で同期しています。
+
+---
+
+### English (Ordered by Impact)
+
+#### 1. Native GPU UI Craft Redesign (Sidebar Navigation, Material Symbols, List-Detail Settings & Airy Sky Light Mode)
+- **Cleaner Sidebar & Full-Width Bottom Transport Bar**: Removed redundant top-left app icon, title, and version header from the sidebar (version info is consolidated under `Settings → About`), placed the `Player | ASIO Input` mode switcher and theme toggle cleanly at the top, and added Fluent 2-style left gold active pills.
+- **Unified Material Symbols Vector Iconography**: Replaced legacy glyphs across navigation and controls with custom 24×24 rounded-stroke Direct2D vector icons following Material Symbols Rounded proportions.
+- **Material 3 List-Detail Settings Overhaul**: Redesigned `Settings` with a left category rail (`Audio I/O`, `DSP & Engine`, `Playback & Library`, `Appearance & Language`), right-side scrollable Fluent 2 horizontal grouped rows, and a collapsible `Compatibility & Advanced` accordion.
+- **Airy Sky Light Mode & Refined Now Playing**: Updated Light Mode to a soft pastel sky gradient with translucent frosted surfaces matching Aurallis Core for Android. Eliminated Now Playing metadata duplication by automatically hiding the bottom-left mini-track and duplicate heart while on Now Playing, and strengthened the ambient album-art gradient (including a clean white base + vivid album-art gradient in Light Mode).
+- **3-Line Mini-Track Info & Album-Scoped Queue**: Updated the bottom-left track readout to Title / Album / Artist (removing redundant output format text), and changed folder playback to enqueue only the selected album's tracks instead of dumping the entire folder (playlist playback continues to enqueue the full playlist).
+
+#### 2. Root-Cause Fix for 60Hz / 120Hz Playback Click-Freeze & Render Diagnostics
+- **Fixed Mouse Click Unresponsiveness During Playback**: Prioritized pending mouse/keyboard messages (`QS_MOUSEBUTTON | QS_KEY`) ahead of frame ticks, moved `AcknowledgeTick()` after `OnAnimTick()`, added a `2 ms` minimum idle gap plus fast-return `DwmFlush()` spin detection with a monitor-Hz-capped waitable-timer fallback in `FramePacer`, eliminated duplicate synchronous `Present1(1, 0)` calls during `@pos`/`@speed`/`@norm` bursts, and added `WM_CAPTURECHANGED` / `WM_CANCELMODE` drag-state resets.
+- **UI / Rendering / FramePacer Diagnostics in Diagnostic Reports**: Automatically appends GPU adapter, DirectComposition, DPI, DWM refresh rate, `FramePacer` timing/fallback stats, `Present1` stall counters, and recent render events to exported diagnostic reports.
+
+#### 3. Other Fixes & Improvements
+- **Virtual ASIO "Driver In Use" Auto-Recovery**: Fixed an issue where the "Driver in use" warning stayed stuck after external players like Roon released the shared memory; the UI now automatically re-polls while idle and on window activation.
+- **Unified DSP Core Parity**: Maintains 100% SHA-256 parity with `Aurallis Core DSP` (including native `alac_decoder.hpp`) shared with Aurallis Core for Android.
+
+---
+
 ## [2.0.0] — 2026-12-28 — Native C++20 GPU UI, End-to-End 106-bit DSP, Built-In Player v2 & Easy/Advanced UX Overhaul
 
 ### 日本語（重要度順）

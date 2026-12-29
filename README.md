@@ -2,7 +2,7 @@
 
 **English** | **[日本語 (Japanese)](README.ja.md)**
 
-[![Version](https://img.shields.io/badge/release-v2.0.0-d4b06c?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v2.1.0-d4b06c?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1b2434?style=flat-square)](#system-requirements)
 [![UI](https://img.shields.io/badge/UI-Native%20C%2B%2B20%20GPU-60a5fa?style=flat-square)](#why-aurallis-core)
 [![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64%20%2F%20106--bit%20DD-7ab2f5?style=flat-square)](#why-aurallis-core)
@@ -15,7 +15,7 @@
 
 ---
 
-## Screenshots (v2.0.0 Native C++20 GPU UI)
+## Screenshots (v2.1.0 Native C++20 GPU UI)
 
 ### HOME — Easy Mode & Advanced Mode (`106-bit FULL`, CUDA/OpenCL GPU, Live 32-Band Spectrum & Organic Engine)
 ![Aurallis Core — HOME (Easy Mode: Load & Sound Style Presets, Simplified Organic Engine & Live Spectrum)](docs/images/aurallis-home-easy.jpg)
@@ -31,6 +31,11 @@
 ![Aurallis Core — Fullscreen Now Playing (50:50 Split, Blurred Artwork & Synced Lyrics via LRCLIB)](docs/images/aurallis-now-playing-lyrics.jpg)
 
 ![Aurallis Core — Fullscreen Now Playing (Inline 32-Band OLED Spectrum & Drag-Reorder Queue)](docs/images/aurallis-now-playing-queue.jpg)
+
+### Airy Sky Light Mode & List-Detail Settings (`v2.1.0`)
+![Aurallis Core — HOME (Airy Sky Light Mode & Live 32-Band Spectrum)](docs/images/aurallis-home-light.jpg)
+
+![Aurallis Core — Settings (Material 3 List-Detail & Grouped Rows)](docs/images/aurallis-settings.jpg)
 
 ---
 
@@ -70,7 +75,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 | **[FILTER_AND_MODULATOR_GUIDE.md](FILTER_AND_MODULATOR_GUIDE.md)** | Full Japanese filter, modulator & PCM shaper guide (日本語) |
 | **[REFERENCE_DSP.md](REFERENCE_DSP.md)** | Technical specifications & digital audit measurements (`aura-*`, `Aurallis7`, GPU FP64, QoS, FFT) |
 | **[FILTERS.md](FILTERS.md)** | Specifications for cascaded polyphase Sinc (`casc-sinc-*`), long FFT Sinc (`sinc-64k..16m`), and 1-loop ΔΣ modulators |
-| **[CHANGELOG.md](CHANGELOG.md)** | Release history & full v2.0.0 release notes |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history & full v2.1.0 release notes |
 
 ---
 
@@ -89,7 +94,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 ## Quick Start (4 Steps)
 
 ### Step 1: Download & Extract to a Permanent Folder
-1. Download `AurallisCore-2.0.0-win-x64.zip` from the **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** page.
+1. Download `AurallisCore-2.1.0-win-x64.zip` from the **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** page.
 2. Right-click the ZIP → **Properties** → check **Unblock** (if shown) → **OK**.
 3. Extract to a permanent location such as `C:\Tools\AurallisCore`.
    > *Note*: If you register the virtual ASIO driver, Windows records the absolute path to `bin\AurallisCoreDriver.dll`. If you move the folder later, simply re-run driver registration.

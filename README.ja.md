@@ -2,7 +2,7 @@
 
 **[English (README.md)](README.md)** | **日本語**
 
-[![Version](https://img.shields.io/badge/release-v2.0.0-d4b06c?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v2.1.0-d4b06c?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1b2434?style=flat-square)](#動作要件)
 [![UI](https://img.shields.io/badge/UI-Native%20C%2B%2B20%20GPU-60a5fa?style=flat-square)](#aurallis-core-が追求した技術とこだわり)
 [![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64%20%2F%20106--bit%20DD-7ab2f5?style=flat-square)](#aurallis-core-が追求した技術とこだわり)
@@ -15,7 +15,7 @@
 
 ---
 
-## スクリーンショット（v2.0.0 ネイティブ C++20 GPU UI）
+## スクリーンショット（v2.1.0 ネイティブ C++20 GPU UI）
 
 ### HOME —「かんたん」モード ＆「高度」モード（106-bit FULL・GPU 演算・32 バンドスペアナ・Organic Engine）
 ![Aurallis Core — HOME（かんたんモード：負荷×音の傾向プリセット・簡易 Organic Engine・32バンドスペアナ）](docs/images/aurallis-home-easy.jpg)
@@ -31,6 +31,11 @@
 ![Aurallis Core — 全画面 Now Playing（50:50 中央分割・ジャケットブラー背景・LRCLIB 同期歌詞）](docs/images/aurallis-now-playing-lyrics.jpg)
 
 ![Aurallis Core — 全画面 Now Playing（32バンド OLED スペアナ展開・ドラッグ並び替え対応再生リスト）](docs/images/aurallis-now-playing-queue.jpg)
+
+### ライトモード（Airy Sky）＆ 詳細設定（List-Detail 構成・v2.1.0）
+![Aurallis Core — HOME（Airy Sky ライトモード・ライブ32バンドスペアナ）](docs/images/aurallis-home-light.jpg)
+
+![Aurallis Core — 詳細設定（カテゴリレール＋グループ行構成）](docs/images/aurallis-settings.jpg)
 
 ---
 
@@ -71,7 +76,7 @@
 | **[REFERENCE_DSP.md](REFERENCE_DSP.md)** | 独自 `aura-*` フィルター・`Aurallis7` トレリス変調器・GPU／QoS 設計の技術仕様と実測監査データ |
 | **[FILTERS.md](FILTERS.md)** | 汎用多相 Sinc（`casc-sinc-*`）・長大 FFT Sinc（`sinc-64k〜16m`）・1 ループ ΔΣ 変調器の仕様 |
 | **[README.txt](README.txt)** | メモ帳でもすぐ読める簡易導入・操作ガイド |
-| **[CHANGELOG.md](CHANGELOG.md)** | リリース履歴・v2.0.0 全変更内容 |
+| **[CHANGELOG.md](CHANGELOG.md)** | リリース履歴・v2.1.0 全変更内容 |
 
 ### ファイル構成
 
@@ -100,7 +105,7 @@
 
 ### ステップ 1：ZIP を移動しないフォルダーへ展開する
 
-1. **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** から `AurallisCore-2.0.0-win-x64.zip` をダウンロードし、**右クリック →「プロパティ」** を開いて下部に「許可する」が出ていればチェックを入れて **「OK」** を押します。
+1. **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** から `AurallisCore-2.1.0-win-x64.zip` をダウンロードし、**右クリック →「プロパティ」** を開いて下部に「許可する」が出ていればチェックを入れて **「OK」** を押します。
 2. `C:\Tools\AurallisCore` や `ドキュメント\AurallisCore` など、**あとから場所を移動しないフォルダー** へ展開します。
    - ※仮想ドライバーを登録すると `bin\AurallisCoreDriver.dll` の絶対パスが Windows へ記録されます。展開先をあとから移動した場合は、再登録を行ってください。
 

@@ -39,7 +39,7 @@ struct TrackLyrics {
 
 namespace lyrics {
 
-inline constexpr const wchar_t* kLrclibUserAgent = L"AurallisCore/2.0.0 (https://github.com/hamu-Aurallis/AurallisCore)";
+inline constexpr const wchar_t* kLrclibUserAgent = L"AurallisCore/2.1.0 (https://github.com/hamu-Aurallis/AurallisCore)";
 
 inline std::string Sha256Hex32(const std::string& input) {
     BCRYPT_ALG_HANDLE alg = nullptr;

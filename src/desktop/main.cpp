@@ -55,8 +55,9 @@ constexpr UINT_PTR kAnimTimerId         = 1;
 constexpr UINT_PTR kPeqDebTimerId       = 2;
 constexpr UINT_PTR kSpDebTimerId        = 3;
 constexpr UINT_PTR kToastTimerId        = 4;
+constexpr UINT_PTR kEnvPollTimerId      = 5;
 
-enum class MainTab { Settings = 0, PeqDsp = 1, Home = 2, Player = 3 };
+enum class MainTab { Settings = 0, PeqDsp = 1, Home = 2, Player = 3, NowPlaying = 4 };
 
 enum ComboId {
     CMB_MODE = 1,
@@ -229,20 +230,27 @@ public:
             engine_->ForceStop();
             engine_.reset();
         }
+        current_art_bmp_.Reset();
+        current_art_blur_bmp_.Reset();
+        thumb_cache_.clear();
         gpu_.Shutdown();
     }
 
     bool CreateAndShow(HINSTANCE hInst, MainTab initial_tab, int initial_settings_subtab = 0, int force_light_mode = -1,
                        int force_player_view = -1, const std::wstring& force_folder = L"", int force_album_idx = -1, bool force_loopback_ui = false,
                        int force_now_playing = -1, bool force_np_spec = false, bool force_np_detail = false) {
+        hinst_ = hInst;
         active_tab_ = initial_tab;
         settings_subtab_ = initial_settings_subtab;
         auto_open_album_idx_ = force_album_idx;
         if (force_now_playing == 0 || force_now_playing == 1) {
+            active_tab_ = MainTab::NowPlaying;
             now_playing_open_ = true;
             np_right_tab_ = force_now_playing;
             np_show_spectrum_ = force_np_spec;
             np_show_detail_ = force_np_detail;
+        } else {
+            now_playing_open_ = (active_tab_ == MainTab::NowPlaying);
         }
         if (force_loopback_ui) {
             prefs_.input = "loopback";
@@ -275,8 +283,8 @@ public:
         }
         RECT work{};
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-        int want_w = static_cast<int>(std::round(1400.0f * init_dpi / 96.0f));
-        int want_h = static_cast<int>(std::round(920.0f * init_dpi / 96.0f));
+        int want_w = static_cast<int>(std::round(1540.0f * init_dpi / 96.0f));
+        int want_h = static_cast<int>(std::round(940.0f * init_dpi / 96.0f));
         int max_w = std::max(880, static_cast<int>(work.right - work.left) - 24);
         int max_h = std::max(620, static_cast<int>(work.bottom - work.top) - 24);
         int w = std::min(want_w, max_w);
@@ -300,6 +308,14 @@ public:
                        static_cast<uint32_t>(std::max<LONG>(1, rc.bottom - rc.top)), dpi_)) {
             MessageBoxW(hwnd_, L"Direct3D 11 / Direct2D 1.1 の初期化に失敗しました。", L"Aurallis Core", MB_ICONERROR);
             return false;
+        }
+        {
+            char ibuf[220];
+            std::snprintf(ibuf, sizeof(ibuf), "GPU Init OK: dcomp=%d warp=%d %ux%u@%.0fdpi mon_hz=%.2f fps_limit=%d",
+                          gpu_.IsDirectComposition() ? 1 : 0, gpu_.IsWarpSoftware() ? 1 : 0,
+                          gpu_.WidthPx(), gpu_.HeightPx(), gpu_.Dpi(),
+                          FramePacer::QueryDwmRefreshHz(), prefs_.ui_fps_limit);
+            RecordRenderLog(ibuf);
         }
 
         engine_ = std::make_unique<EngineBridge>(app_dir_, hwnd_);
@@ -419,6 +435,7 @@ private:
                 if (wp == SIZE_MINIMIZED) {
                     minimized_ = true;
                     UpdateAnimTimer();
+                    UpdateEnvPollTimer();
                     return 0;
                 }
                 bool restored = minimized_;
@@ -432,9 +449,17 @@ private:
                     dirty_.MarkFull();
                     RenderFrame(!in_size_move_);
                     UpdateAnimTimer();
+                    UpdateEnvPollTimer();
+                    if (restored) RefreshAsioBusyIfChanged();
                 }
                 return 0;
             }
+
+            case WM_ACTIVATE:
+                if (LOWORD(wp) != WA_INACTIVE) {
+                    RefreshAsioBusyIfChanged();
+                }
+                break;
 
             case WM_DPICHANGED: {
                 dpi_ = static_cast<float>(HIWORD(wp));
@@ -464,6 +489,7 @@ private:
                 if (wp == kAnimTimerId && !minimized_) OnAnimTick();
                 else if (wp == kPeqDebTimerId) { KillTimer(hwnd, kPeqDebTimerId); ApplyPreDspLiveNow(); }
                 else if (wp == kSpDebTimerId)  { KillTimer(hwnd, kSpDebTimerId);  ApplyPreDspLiveNow(); }
+                else if (wp == kEnvPollTimerId) { RefreshAsioBusyIfChanged(); }
                 else if (wp == kToastTimerId) {
                     KillTimer(hwnd, kToastTimerId);
                     player_toast_text_.clear();
@@ -474,8 +500,21 @@ private:
                 return 0;
 
             case WM_FRAME_TICK:
+                // Defer rendering if ANY mouse button or keyboard input is currently queued (use LOWORD, not HIWORD!).
+                // Acknowledge AFTER OnAnimTick() completes so FramePacer never queues back-to-back ticks during Present1().
+                if (!minimized_) {
+                    if (LOWORD(GetQueueStatus(QS_MOUSEBUTTON | QS_KEY)) == 0) {
+                        OnAnimTick();
+                    } else {
+                        ++render_input_deferred_count_;
+                    }
+                }
                 frame_pacer_.AcknowledgeTick();
-                if (!minimized_) OnAnimTick();
+                return 0;
+
+            case WM_CAPTURECHANGED:
+            case WM_CANCELMODE:
+                CancelAllDrags();
                 return 0;
 
             case WM_ENGINE_EVENT:
@@ -497,6 +536,8 @@ private:
                     SyncPlayingTrackIndexFromNowPlaying();
                     track_scroll_y_ = 0.0f;
                     album_scroll_y_ = 0.0f;
+                    album_scroller_.Stop();
+                    track_scroller_.Stop();
                     active_album_detail_ = -1;
                     active_artist_detail_.clear();
                     scanning_folder_ = false;
@@ -507,13 +548,13 @@ private:
                         RebuildInteractiveRects();
                     }
                     player_list_reg_.MarkDirty();
-                    player_deck_reg_.MarkDirty();
+                    footer_reg_.MarkDirty();
                     if (now_playing_open_) {
                         dirty_.MarkFull();
                         RenderFrame(true);
                     } else {
                         SchedulePartialRedraw(player_list_reg_.rect);
-                        SchedulePartialRedraw(player_deck_reg_.rect);
+                        SchedulePartialRedraw(footer_reg_.rect);
                     }
                     delete res;
                 }
@@ -528,6 +569,8 @@ private:
                         has_current_lyrics_ = res.found;
                         current_lyrics_ = res.found ? std::move(res.lyrics) : TrackLyrics{};
                         np_lyrics_scroll_y_ = 0.0f;
+                        np_lyrics_focus_idx_ = -1.0f;
+                        np_lyrics_scroller_.Stop();
                         np_lyrics_manual_until_ = 0.0;
                         if (now_playing_open_) {
                             dirty_.MarkFull();
@@ -691,6 +734,8 @@ private:
                 KillTimer(hwnd, kPeqDebTimerId);
                 KillTimer(hwnd, kSpDebTimerId);
                 KillTimer(hwnd, kToastTimerId);
+                KillTimer(hwnd, kEnvPollTimerId);
+                env_poll_timer_on_ = false;
                 PostQuitMessage(0);
                 return 0;
         }
@@ -704,18 +749,56 @@ private:
         if (!hwnd_) return;
         BOOL dark = theme::IsLightMode() ? FALSE : TRUE;
         DwmSetWindowAttribute(hwnd_, 20, &dark, sizeof(dark));
-        COLORREF caption_col = theme::IsLightMode() ? RGB(242, 247, 254) : RGB(15, 19, 27);
+        COLORREF caption_col = theme::IsLightMode() ? RGB(241, 247, 255) : RGB(13, 13, 15);
         DwmSetWindowAttribute(hwnd_, 35, &caption_col, sizeof(caption_col));
     }
 
-    void ToggleLightMode() {
-        prefs_.light_mode = !prefs_.light_mode;
+    void CancelAllDrags() {
+        bool any = dragging_volume_ || dragging_transport_vol_ || dragging_seek_ || dragging_np_seek_ ||
+                   dragging_norm_lufs_ || dragging_list_scrollbar_ || dragging_np_scrollbar_ ||
+                   (dragging_peq_node_ >= 0) || (drag_knob_id_ != 0) || (dragging_np_queue_idx_ >= 0) ||
+                   popup_.dragging_scrollbar || (pressed_id_ != 0);
+        dragging_volume_ = false;
+        dragging_transport_vol_ = false;
+        dragging_seek_ = false;
+        dragging_np_seek_ = false;
+        dragging_norm_lufs_ = false;
+        dragging_list_scrollbar_ = false;
+        dragging_np_scrollbar_ = false;
+        dragging_peq_node_ = -1;
+        drag_knob_id_ = 0;
+        dragging_np_queue_idx_ = -1;
+        np_queue_drag_target_ = -1;
+        popup_.dragging_scrollbar = false;
+        pressed_id_ = 0;
+        if (any) {
+            ++render_capture_cancel_count_;
+            RecordRenderLog("Capture/drag state reset via WM_CAPTURECHANGED/WM_CANCELMODE");
+        }
+    }
+
+    void RecordRenderLog(const std::string& msg) {
+        std::time_t now = std::time(nullptr);
+        std::tm tm{}; localtime_s(&tm, &now);
+        char ts[32];
+        std::snprintf(ts, sizeof(ts), "[%02d:%02d:%02d] ", tm.tm_hour, tm.tm_min, tm.tm_sec);
+        recent_render_logs_.push_back(std::string(ts) + msg);
+        while (recent_render_logs_.size() > 60) recent_render_logs_.pop_front();
+    }
+
+    void SetLightMode(bool light) {
+        if (prefs_.light_mode == light) return;
+        prefs_.light_mode = light;
         theme::ApplyTheme(prefs_.light_mode);
         ApplyWindowCaptionTheme();
         SaveAllNow();
         InvalidateAllRegions();
         dirty_.MarkFull();
         RenderFrame(true);
+    }
+
+    void ToggleLightMode() {
+        SetLightMode(!prefs_.light_mode);
     }
 
     void InvalidateAllRegions() {
@@ -730,8 +813,8 @@ private:
         dsp_stage_reg_.MarkDirty();
         dsp_loud_reg_.MarkDirty();
         dsp_conv_reg_.MarkDirty();
-        player_side_reg_.MarkDirty();
-        player_deck_reg_.MarkDirty();
+        header_reg_.MarkDirty();
+        footer_reg_.MarkDirty();
         player_list_reg_.MarkDirty();
         settings_bar_reg_.MarkDirty();
         settings_io_reg_.MarkDirty();
@@ -744,47 +827,47 @@ private:
         float W = gpu_.WidthDip();
         float H = gpu_.HeightDip();
         float dpi = gpu_.Dpi();
-        ui_sc_ = std::clamp(std::min(W / 1380.0f, H / 900.0f), 0.96f, 1.38f);
-        constexpr float pad = 16.0f;
-        constexpr float gap = 12.0f;
-        constexpr float header_h = 56.0f;
-        constexpr float footer_h = 68.0f;
+        ui_sc_ = std::clamp(std::min(W / 1380.0f, H / 900.0f), 0.94f, 1.36f);
+        constexpr float sidebar_w = 228.0f;
+        constexpr float transport_h = 76.0f;
+        constexpr float pad = 22.0f;
+        constexpr float gap = 16.0f;
 
         backdrop_reg_.SetBounds(D2D1::RectF(0.0f, 0.0f, W, H), dpi, true);
-        header_reg_.SetBounds(D2D1::RectF(0.0f, 0.0f, W, header_h), dpi, true);
-        footer_reg_.SetBounds(D2D1::RectF(0.0f, H - footer_h, W, H), dpi, true);
+        // header_reg_ hosts the persistent Left Sidebar; footer_reg_ hosts the Dedicated Bottom Transport Bar
+        header_reg_.SetBounds(D2D1::RectF(0.0f, 0.0f, sidebar_w, std::max(100.0f, H - transport_h)), dpi, true);
+        footer_reg_.SetBounds(D2D1::RectF(0.0f, std::max(100.0f, H - transport_h), W, H), dpi, true);
 
-        D2D1_RECT_F body = D2D1::RectF(pad, header_h + 10.0f, W - pad, H - footer_h - 10.0f);
+        canvas_rect_ = D2D1::RectF(sidebar_w, 0.0f, W, std::max(100.0f, H - transport_h));
+        D2D1_RECT_F body = D2D1::RectF(canvas_rect_.left + pad, canvas_rect_.top + 20.0f,
+                                       canvas_rect_.right - pad, canvas_rect_.bottom - 18.0f);
         float bw = std::max(300.0f, theme::RectW(body));
 
         auto tab_vis = [&](MainTab t) {
             return active_tab_ == t || (tab_anim_t_ < 1.0f && prev_tab_ == t);
         };
 
-        // 1. HOME (exact original 57/43 OLED top row + 66/34 bottom deck with Organic Engine)
+        // 1. HOME (Signal Path + Recessed OLED Spectrum top row; Sound Control/Organic + Volume bottom row; zero warning banner)
         bool show_home = tab_vis(MainTab::Home);
-        bool home_banner = active_ && active_player_session_;
-        float hb_h = home_banner ? 42.0f : 0.0f;
-        home_banner_rect_ = home_banner ? D2D1::RectF(body.left, body.top, body.right, body.top + 36.0f) : D2D1::RectF(0, 0, 0, 0);
-        float ht = body.top + hb_h;
+        home_banner_rect_ = D2D1::RectF(0, 0, 0, 0);
+        float ht = body.top;
         float hh = std::max(240.0f, body.bottom - ht);
-        float top_h = std::clamp(hh * 0.40f, 184.0f, 290.0f);
-        float sig_w = std::clamp(bw * 0.56f, 400.0f, bw - 300.0f);
+        float top_h = std::clamp(hh * 0.37f, 186.0f, 276.0f);
+        float sig_w = std::clamp(bw * 0.57f, 380.0f, bw - 280.0f);
         home_signal_reg_.SetBounds(D2D1::RectF(body.left, ht, body.left + sig_w, ht + top_h), dpi, show_home);
         home_spec_rect_ = D2D1::RectF(body.left + sig_w + gap, ht, body.right, ht + top_h);
 
         float bot_t = ht + top_h + gap;
-        // Widen HOME Volume card slightly left to house both FP64 Volume Dial + Loudness Normalization cleanly!
-        float vol_w = std::clamp(bw * 0.295f, 316.0f, 396.0f);
+        float vol_w = std::clamp(bw * 0.28f, 286.0f, 360.0f);
         home_controls_reg_.SetBounds(D2D1::RectF(body.left, bot_t, body.right - vol_w - gap, body.bottom), dpi, show_home);
         home_volume_reg_.SetBounds(D2D1::RectF(body.right - vol_w, bot_t, body.right, body.bottom), dpi, show_home);
 
-        // 2. PEQ / DSP (exact original 34.5% Spatial + 65.5% PEQ top 74%, 3 cards bottom 26%)
+        // 2. PEQ / SPATIAL AUDIO (34% Spatial + 66% PEQ top, 3 DSP cards bottom)
         bool show_dsp = tab_vis(MainTab::PeqDsp);
         float dh = std::max(280.0f, theme::RectH(body));
-        float dsp_bot_h = std::clamp(dh * 0.25f, 152.0f, 240.0f);
+        float dsp_bot_h = std::clamp(dh * 0.24f, 148.0f, 224.0f);
         float dsp_top_b = body.bottom - dsp_bot_h - gap;
-        float sp_w = std::clamp(bw * 0.345f, 290.0f, 440.0f);
+        float sp_w = std::clamp(bw * 0.34f, 280.0f, 420.0f);
         dsp_spatial_reg_.SetBounds(D2D1::RectF(body.left, body.top, body.left + sp_w, dsp_top_b), dpi, show_dsp);
         dsp_peq_reg_.SetBounds(D2D1::RectF(body.left + sp_w + gap, body.top, body.right, dsp_top_b), dpi, show_dsp);
 
@@ -794,29 +877,24 @@ private:
         dsp_loud_reg_.SetBounds(D2D1::RectF(body.left + c3_w + gap, dsp_bot_t, body.left + 2.0f * c3_w + gap, body.bottom), dpi, show_dsp);
         dsp_conv_reg_.SetBounds(D2D1::RectF(body.left + 2.0f * (c3_w + gap), dsp_bot_t, body.right, body.bottom), dpi, show_dsp);
 
-        // 3. PLAYER (exact original 2-pane: Left 21% Folders/Playlists + Right 79% Deck 34% / Library 66%)
+        // 3. LIBRARY (Full Main Canvas dedicated to borderless Albums / Tracks / Artists; folders & transport live in Sidebar + Bottom Bar)
         bool show_pl = tab_vis(MainTab::Player);
-        bool pl_banner = active_ && !active_player_session_;
-        float pb_h = pl_banner ? 42.0f : 0.0f;
-        player_banner_rect_ = pl_banner ? D2D1::RectF(body.left, body.top, body.right, body.top + 36.0f) : D2D1::RectF(0, 0, 0, 0);
-        float pt = body.top + pb_h;
-        float side_w = std::clamp(bw * 0.21f, 200.0f, 270.0f);
-        player_side_reg_.SetBounds(D2D1::RectF(body.left, pt, body.left + side_w, body.bottom), dpi, show_pl);
+        player_banner_rect_ = D2D1::RectF(0, 0, 0, 0);
+        player_side_reg_.SetBounds(D2D1::RectF(0, 0, 0, 0), dpi, false);
+        player_deck_reg_.SetBounds(D2D1::RectF(0, 0, 0, 0), dpi, false);
+        player_spec_rect_ = D2D1::RectF(0, 0, 0, 0);
+        player_list_reg_.SetBounds(canvas_rect_, dpi, show_pl);
 
-        float pr_l = body.left + side_w + gap;
-        float ph = std::max(240.0f, body.bottom - pt);
-        float deck_h = std::clamp(ph * 0.37f, 224.0f, 440.0f);
-        player_deck_reg_.SetBounds(D2D1::RectF(pr_l, pt, body.right, pt + deck_h), dpi, show_pl);
-        player_list_reg_.SetBounds(D2D1::RectF(pr_l, pt + deck_h + gap, body.right, body.bottom), dpi, show_pl);
-
-        // 4. SETTINGS & ABOUT (top sub-tab bar + 2 columns or About full canvas)
+        // 4. SETTINGS & ABOUT (Material 3 List-Detail: Left Category Rail + Right Scrollable Fluent 2 Groups)
         bool show_set = tab_vis(MainTab::Settings);
-        float sbar_h = 40.0f;
+        float sbar_h = 38.0f;
         settings_bar_reg_.SetBounds(D2D1::RectF(body.left, body.top, body.right, body.top + sbar_h), dpi, show_set);
-        float sc_t = body.top + sbar_h + 10.0f;
-        float col_w = (bw - gap) * 0.5f;
-        settings_io_reg_.SetBounds(D2D1::RectF(body.left, sc_t, body.left + col_w, body.bottom), dpi, show_set && settings_subtab_ == 0);
-        settings_engine_reg_.SetBounds(D2D1::RectF(body.left + col_w + gap, sc_t, body.right, body.bottom), dpi, show_set && settings_subtab_ == 0);
+        float sc_t = body.top + sbar_h + 16.0f;
+        float cat_w = std::clamp(bw * 0.17f, 176.0f, 204.0f);
+        float pane_l = body.left + cat_w + 20.0f;
+        float pane_r = std::min(body.right, pane_l + 880.0f);
+        settings_io_reg_.SetBounds(D2D1::RectF(body.left, sc_t, body.left + cat_w, body.bottom), dpi, show_set && settings_subtab_ == 0);
+        settings_engine_reg_.SetBounds(D2D1::RectF(pane_l, sc_t, std::max(pane_l + 320.0f, pane_r), body.bottom), dpi, show_set && settings_subtab_ == 0);
         about_reg_.SetBounds(D2D1::RectF(body.left, sc_t, body.right, body.bottom), dpi, show_set && settings_subtab_ == 1);
 
         if (force_all) InvalidateAllRegions();
@@ -827,24 +905,138 @@ private:
         knobs_.clear();
         combos_.clear();
 
-        // Header theme quick-toggle pill right next to status pill
-        float hw_hdr = theme::RectW(header_reg_.rect);
-        header_theme_rect_ = D2D1::RectF(hw_hdr - 278.0f, 13.0f, hw_hdr - 184.0f, 43.0f);
+        // === ZONE 1: PERSISTENT LEFT SIDEBAR (header_reg_) ===
+        // No redundant brand logo / software name / version block (shown in OS titlebar, taskbar & About)
+        const auto& sb_r = header_reg_.rect;
+        float sx0 = sb_r.left + 12.0f;
+        float sx1 = sb_r.right - 12.0f;
+        float sw_in = std::max(120.0f, sx1 - sx0);
 
-        // Footer bar (thicker 68px bar: 詳細設定 · PEQ/DSP · HOME · PLAYER | Mini-Player | 停止 · 開始)
-        float fw = theme::RectW(footer_reg_.rect);
-        float fh = 42.0f;
-        float fy = footer_reg_.rect.top + (theme::RectH(footer_reg_.rect) - fh) * 0.5f;
-        nav_settings_rect_ = D2D1::RectF(16.0f, fy, 134.0f, fy + fh);
-        nav_peq_rect_      = D2D1::RectF(142.0f, fy, 268.0f, fy + fh);
-        nav_home_rect_     = D2D1::RectF(276.0f, fy, 382.0f, fy + fh);
-        nav_player_rect_   = D2D1::RectF(390.0f, fy, 504.0f, fy + fh);
+        // Top row: [Player | ASIO 入力] + compact Light/Dark Theme toggle button
+        float src_y = sb_r.top + 16.0f;
+        float src_h = 32.0f;
+        float theme_btn_sz = 32.0f;
+        header_theme_rect_ = D2D1::RectF(sx1 - theme_btn_sz, src_y, sx1, src_y + theme_btn_sz);
+        src_seg_bg_rect_ = D2D1::RectF(sx0, src_y, header_theme_rect_.left - 8.0f, src_y + src_h);
+        float src_hw = (theme::RectW(src_seg_bg_rect_) - 8.0f) * 0.5f;
+        src_player_rect_ = D2D1::RectF(src_seg_bg_rect_.left + 3.0f, src_seg_bg_rect_.top + 3.0f,
+                                       src_seg_bg_rect_.left + 3.0f + src_hw, src_seg_bg_rect_.bottom - 3.0f);
+        src_asio_rect_   = D2D1::RectF(src_player_rect_.right + 2.0f, src_seg_bg_rect_.top + 3.0f,
+                                       src_seg_bg_rect_.right - 3.0f, src_seg_bg_rect_.bottom - 3.0f);
 
-        start_btn_rect_ = D2D1::RectF(fw - 122.0f, fy, fw - 16.0f, fy + fh);
-        stop_btn_rect_  = D2D1::RectF(fw - 232.0f, fy, fw - 130.0f, fy + fh);
-        diag_btn_rect_  = D2D1::RectF(0, 0, 0, 0); // Integrated into Settings tab
-        mini_player_layout_ = nowplaying::ComputeMiniPlayerLayout(footer_reg_.rect, nav_player_rect_.right + 14.0f, stop_btn_rect_.left - 14.0f);
-        np_layout_ = nowplaying::ComputeFullscreenLayout(gpu_.WidthDip(), gpu_.HeightDip(), ui_sc_, np_show_spectrum_);
+        // Primary 5-Item Navigation Rail (4px Fluent 2 grid)
+        float ny = src_seg_bg_rect_.bottom + 14.0f;
+        float nh = 36.0f;
+        float ng = 4.0f;
+        nav_nowplaying_rect_ = D2D1::RectF(sx0, ny, sx1, ny + nh); ny += nh + ng;
+        nav_player_rect_     = D2D1::RectF(sx0, ny, sx1, ny + nh); ny += nh + ng;
+        nav_home_rect_       = D2D1::RectF(sx0, ny, sx1, ny + nh); ny += nh + ng;
+        nav_peq_rect_        = D2D1::RectF(sx0, ny, sx1, ny + nh); ny += nh + ng;
+        nav_settings_rect_   = D2D1::RectF(sx0, ny, sx1, ny + nh); ny += nh + 14.0f;
+
+        // Bottom Engine Status Card (inside Sidebar bottom)
+        float st_h = 84.0f;
+        sidebar_status_rect_ = D2D1::RectF(sx0, sb_r.bottom - 14.0f - st_h, sx1, sb_r.bottom - 14.0f);
+        D2D1_RECT_F act_r = D2D1::RectF(sidebar_status_rect_.left + 10.0f, sidebar_status_rect_.bottom - 34.0f,
+                                        sidebar_status_rect_.right - 10.0f, sidebar_status_rect_.bottom - 8.0f);
+        if (active_) {
+            stop_btn_rect_ = act_r;
+            start_btn_rect_ = D2D1::RectF(0, 0, 0, 0);
+        } else {
+            start_btn_rect_ = act_r;
+            stop_btn_rect_ = D2D1::RectF(0, 0, 0, 0);
+        }
+        diag_btn_rect_ = D2D1::RectF(0, 0, 0, 0);
+
+        // Integrated Folders / Playlists Browser in Sidebar middle section
+        float lib_top = ny + 8.0f;
+        float lib_bot = sidebar_status_rect_.top - 12.0f;
+        float tab_h = 26.0f;
+        pl_side_seg_bg_rect_ = D2D1::RectF(sx0, lib_top, sx1, lib_top + tab_h);
+        pl_tab_folders_rect_   = D2D1::RectF(pl_side_seg_bg_rect_.left + 2.5f, pl_side_seg_bg_rect_.top + 2.5f,
+                                             pl_side_seg_bg_rect_.left + 2.5f + (sw_in - 7.0f) * 0.5f, pl_side_seg_bg_rect_.bottom - 2.5f);
+        pl_tab_playlists_rect_ = D2D1::RectF(pl_tab_folders_rect_.right + 2.0f, pl_side_seg_bg_rect_.top + 2.5f,
+                                             pl_side_seg_bg_rect_.right - 2.5f, pl_side_seg_bg_rect_.bottom - 2.5f);
+
+        float sbh = 26.0f;
+        if (lib_.left_tab == 0) {
+            float half_w = (sw_in - 6.0f) * 0.5f;
+            pl_side_add_rect_ = D2D1::RectF(sx0, lib_bot - sbh, sx0 + half_w, lib_bot);
+            pl_side_del_rect_ = D2D1::RectF(pl_side_add_rect_.right + 6.0f, lib_bot - sbh, sx1, lib_bot);
+            pl_pl_new_rect_ = pl_pl_ren_rect_ = pl_pl_del_rect_ = pl_pl_up_rect_ = pl_pl_dn_rect_ = D2D1::RectF(0, 0, 0, 0);
+            pl_side_list_rect_ = D2D1::RectF(sx0, pl_side_seg_bg_rect_.bottom + 6.0f, sx1, pl_side_add_rect_.top - 6.0f);
+        } else {
+            float row2_t = lib_bot - sbh;
+            float row1_t = row2_t - 4.0f - sbh;
+            float w3 = (sw_in - 8.0f) / 3.0f;
+            pl_pl_new_rect_ = D2D1::RectF(sx0, row1_t, sx0 + w3, row1_t + sbh);
+            pl_pl_ren_rect_ = D2D1::RectF(sx0 + w3 + 4.0f, row1_t, sx0 + 2.0f * w3 + 4.0f, row1_t + sbh);
+            pl_pl_del_rect_ = D2D1::RectF(sx0 + 2.0f * w3 + 8.0f, row1_t, sx1, row1_t + sbh);
+            float ord_w = 28.0f;
+            float m3u_w = (sw_in - ord_w * 2.0f - 12.0f) * 0.5f;
+            pl_pl_up_rect_    = D2D1::RectF(sx0, row2_t, sx0 + ord_w, row2_t + sbh);
+            pl_pl_dn_rect_    = D2D1::RectF(pl_pl_up_rect_.right + 4.0f, row2_t, pl_pl_up_rect_.right + 4.0f + ord_w, row2_t + sbh);
+            pl_side_add_rect_ = D2D1::RectF(pl_pl_dn_rect_.right + 4.0f, row2_t, pl_pl_dn_rect_.right + 4.0f + m3u_w, row2_t + sbh);
+            pl_side_del_rect_ = D2D1::RectF(pl_side_add_rect_.right + 4.0f, row2_t, sx1, row2_t + sbh);
+            pl_side_list_rect_ = D2D1::RectF(sx0, pl_side_seg_bg_rect_.bottom + 6.0f, sx1, row1_t - 6.0f);
+        }
+
+        // === ZONE 3: DEDICATED FULL-WIDTH BOTTOM TRANSPORT BAR (footer_reg_) ===
+        const auto& fr = footer_reg_.rect;
+        float fw = theme::RectW(fr);
+        float fcy = (fr.top + fr.bottom) * 0.5f;
+        const bool is_np_tab = (active_tab_ == MainTab::NowPlaying);
+
+        // Left: Clickable Current Track Area (Hidden on Now Playing to eliminate duplicated track/artist/format info!)
+        float left_w_tr = std::clamp(fw * 0.24f, 220.0f, 300.0f);
+        if (is_np_tab) {
+            transport_track_rect_ = D2D1::RectF(0, 0, 0, 0);
+        } else {
+            transport_track_rect_ = D2D1::RectF(fr.left + 16.0f, fr.top + 12.0f, fr.left + 16.0f + left_w_tr, fr.bottom - 12.0f);
+        }
+
+        // Right: Speaker Mute + Horizontal Volume Slider + dB Readout
+        float vol_lbl_w = 52.0f;
+        float vol_sl_w = 104.0f;
+        float mute_sz = 28.0f;
+        float right_x1 = fr.right - 18.0f;
+        transport_vol_rect_  = D2D1::RectF(right_x1 - vol_lbl_w - 8.0f - vol_sl_w, fcy - 12.0f, right_x1 - vol_lbl_w - 8.0f, fcy + 12.0f);
+        transport_mute_rect_ = D2D1::RectF(transport_vol_rect_.left - 6.0f - mute_sz, fcy - mute_sz * 0.5f, transport_vol_rect_.left - 6.0f, fcy + mute_sz * 0.5f);
+
+        // Center: Transport Buttons + Scrubbable Progress Bar
+        float center_l = fr.left + 16.0f + left_w_tr + 20.0f;
+        float center_r = transport_mute_rect_.left - 24.0f;
+        float center_w = std::clamp(center_r - center_l, 240.0f, 560.0f);
+        float center_cx = is_np_tab ? (fr.left + fw * 0.5f) : ((center_l + center_r) * 0.5f);
+        float c_x0 = center_cx - center_w * 0.5f;
+        float c_x1 = center_cx + center_w * 0.5f;
+
+        float play_sz = 36.0f;
+        float sm_sz = 30.0f;
+        float btn_gap = 10.0f;
+        float btn_cy = fr.top + 26.0f;
+        // On Now Playing, omit duplicated heart button (heart sits beside track title on main stage)
+        float tot_bw = is_np_tab ? (sm_sz * 4.0f + play_sz + btn_gap * 4.0f)
+                                 : (sm_sz * 5.0f + play_sz + btn_gap * 5.0f);
+        float bx = center_cx - tot_bw * 0.5f;
+        player_shuffle_rect_  = D2D1::RectF(bx, btn_cy - sm_sz * 0.5f, bx + sm_sz, btn_cy + sm_sz * 0.5f); bx += sm_sz + btn_gap;
+        player_prev_rect_     = D2D1::RectF(bx, btn_cy - sm_sz * 0.5f, bx + sm_sz, btn_cy + sm_sz * 0.5f); bx += sm_sz + btn_gap;
+        player_play_rect_     = D2D1::RectF(bx, btn_cy - play_sz * 0.5f, bx + play_sz, btn_cy + play_sz * 0.5f); bx += play_sz + btn_gap;
+        player_next_rect_     = D2D1::RectF(bx, btn_cy - sm_sz * 0.5f, bx + sm_sz, btn_cy + sm_sz * 0.5f); bx += sm_sz + btn_gap;
+        player_repeat_rect_   = D2D1::RectF(bx, btn_cy - sm_sz * 0.5f, bx + sm_sz, btn_cy + sm_sz * 0.5f); bx += sm_sz + btn_gap;
+        player_deck_fav_rect_ = is_np_tab ? D2D1::RectF(0, 0, 0, 0)
+                                          : D2D1::RectF(bx, btn_cy - sm_sz * 0.5f, bx + sm_sz, btn_cy + sm_sz * 0.5f);
+        player_stop_rect_ = D2D1::RectF(0, 0, 0, 0);
+        player_mute_rect_ = D2D1::RectF(0, 0, 0, 0);
+        player_art_rect_ = D2D1::RectF(0, 0, 0, 0);
+
+        // Scrubbable progress bar centered below transport buttons
+        float time_w = 42.0f;
+        player_seek_rect_ = D2D1::RectF(c_x0 + time_w + 8.0f, fr.bottom - 24.0f, c_x1 - time_w - 8.0f, fr.bottom - 8.0f);
+        mini_player_layout_.visible = false;
+
+        // Embedded Now Playing Layout inside Main Content Canvas
+        np_layout_ = nowplaying::ComputeFullscreenLayout(canvas_rect_, ui_sc_, np_show_spectrum_, true);
 
         // HOME controls + embedded Aurallis Organic Engine Deck
         if (active_tab_ == MainTab::Home) {
@@ -852,7 +1044,7 @@ private:
             float x0 = r.left + 16.0f;
             float x1 = r.right - 16.0f;
             float inner_w = std::max(280.0f, x1 - x0);
-            float left_w = inner_w * 0.45f;
+            float left_w = inner_w * 0.41f;
             float right_x = x0 + left_w + 14.0f;
             float y0 = r.top + 48.0f;
             float avail_h = std::max(180.0f, r.bottom - y0 - 12.0f);
@@ -944,7 +1136,7 @@ private:
             // Portrait aspect-locked visual box so fullscreen scales naturally without distortion
             float vis_top = amp_deck_rect_.top + 14.0f + th_amp;
             float vis_h = std::max(80.0f, (amp_deck_rect_.bottom - 10.0f) - vis_top);
-            float vis_w = std::clamp(vis_h * 0.48f, 68.0f, 188.0f);
+            float vis_w = std::clamp(vis_h * 0.44f, 68.0f, 168.0f);
             amp_visual_rect_ = D2D1::RectF(amp_deck_rect_.left + 10.0f, vis_top,
                                            amp_deck_rect_.left + 10.0f + vis_w, amp_deck_rect_.bottom - 10.0f);
             float rx0 = amp_visual_rect_.right + 12.0f;
@@ -966,13 +1158,13 @@ private:
                     amp_int_rects_[si] = D2D1::RectF(sx, seg_top, sx + seg_w, seg_bot);
                 }
             } else {
-                float int_w = std::clamp(rw_all * 0.36f, 102.0f, 156.0f);
-                float mode_w = std::max(96.0f, rw_all - int_w - 8.0f);
+                float int_w = std::clamp(rw_all * 0.36f, 112.0f, 148.0f);
+                float mode_w = std::max(120.0f, rw_all - int_w - 8.0f);
                 combos_.push_back({ CMB_AMP_MODE, D2D1::RectF(rx0, vis_top - 2.0f, rx0 + mode_w, vis_top + 50.0f), !stopping_ });
                 float ix0 = rx0 + mode_w + 8.0f;
-                float seg_top = vis_top + 18.0f;
+                float seg_top = vis_top + 20.0f;
                 float seg_bot = vis_top + 50.0f;
-                float seg_gap = 3.0f;
+                float seg_gap = 2.0f;
                 float seg_w = (rx1 - ix0 - seg_gap * 2.0f) / 3.0f;
                 amp_int_label_rect_ = D2D1::RectF(ix0, vis_top - 2.0f, rx1, vis_top + 16.0f);
                 for (int si = 0; si < 3; ++si) {
@@ -1043,7 +1235,7 @@ private:
 
             float hrtf_t = sp_stage_rect_.bottom + 6.0f;
             sp_brir_clear_rect_  = D2D1::RectF(sr.right - 38.0f, hrtf_t + 22.0f, sr.right - 12.0f, hrtf_t + 50.0f);
-            sp_brir_browse_rect_ = D2D1::RectF(sp_brir_clear_rect_.left - 68.0f, hrtf_t + 22.0f, sp_brir_clear_rect_.left - 6.0f, hrtf_t + 50.0f);
+            sp_brir_browse_rect_ = D2D1::RectF(sp_brir_clear_rect_.left - 74.0f, hrtf_t + 22.0f, sp_brir_clear_rect_.left - 6.0f, hrtf_t + 50.0f);
             combos_.push_back({ CMB_SPATIAL_HRTF, D2D1::RectF(sr.left + 12.0f, hrtf_t, sp_brir_browse_rect_.left - 6.0f, hrtf_t + 50.0f), true });
 
             // 2x3 Spatial Rotary Knobs (fill available cell height cleanly at 4K fullscreen!)
@@ -1120,8 +1312,8 @@ private:
             const auto& st = dsp_stage_reg_.rect;
             float bot_body_h = std::max(80.0f, theme::RectH(st) - 46.0f);
             float sw3 = (theme::RectW(st) - 24.0f) / 3.0f;
-            float skr = std::clamp(std::min(sw3 * 0.28f, (bot_body_h - 46.0f) * 0.44f), 15.0f, 38.0f);
-            float scy = st.top + 42.0f + (bot_body_h - 38.0f) * 0.46f;
+            float skr = std::clamp(std::min(sw3 * 0.27f, (bot_body_h - 54.0f) * 0.42f), 14.5f, 34.0f);
+            float scy = st.top + 42.0f + (bot_body_h - 46.0f) * 0.44f;
             knobs_.push_back({ KNOB_STAGE_XFEED, D2D1::Point2F(st.left + 12.0f + sw3 * 0.5f, scy), skr, 0, 10, 0, 1, false, !dsp_.HasActiveSpatial() });
             knobs_.push_back({ KNOB_STAGE_BAL,   D2D1::Point2F(st.left + 12.0f + sw3 * 1.5f, scy), skr, -6, 6, 0, 0.1, false, true });
             float st_ph = std::clamp(26.0f * ui_sc_, 24.0f, 34.0f);
@@ -1150,190 +1342,326 @@ private:
             knobs_.push_back({ KNOB_CONV_GAIN, D2D1::Point2F(conv_kx, scy), skr, -24, 12, 0.0, 0.2, false, true });
         }
 
-        // PLAYER interactive rects (scales generously at fullscreen!)
+        // LIBRARY interactive rects (Full Canvas Apple Music Library!)
         if (active_tab_ == MainTab::Player) {
-            const auto& ps = player_side_reg_.rect;
-            float sw = (theme::RectW(ps) - 28.0f) * 0.5f;
-            float sbh = std::clamp(28.0f * ui_sc_, 26.0f, 34.0f);
-            pl_tab_folders_rect_   = D2D1::RectF(ps.left + 12.0f, ps.top + 12.0f, ps.left + 12.0f + sw, ps.top + 12.0f + sbh);
-            pl_tab_playlists_rect_ = D2D1::RectF(pl_tab_folders_rect_.right + 4.0f, ps.top + 12.0f, ps.right - 12.0f, ps.top + 12.0f + sbh);
-
-            if (lib_.left_tab == 0) {
-                pl_side_add_rect_ = D2D1::RectF(ps.left + 12.0f, ps.bottom - 12.0f - sbh, ps.left + 12.0f + sw, ps.bottom - 12.0f);
-                pl_side_del_rect_ = D2D1::RectF(pl_side_add_rect_.right + 4.0f, ps.bottom - 12.0f - sbh, ps.right - 12.0f, ps.bottom - 12.0f);
-                pl_pl_new_rect_ = pl_pl_ren_rect_ = pl_pl_del_rect_ = pl_pl_up_rect_ = pl_pl_dn_rect_ = D2D1::RectF(0, 0, 0, 0);
-                pl_side_list_rect_ = D2D1::RectF(ps.left + 10.0f, pl_tab_folders_rect_.bottom + 8.0f, ps.right - 10.0f, pl_side_add_rect_.top - 8.0f);
-            } else {
-                // 2 compact rows for full Playlist management: Row 1 (+新規, 名前変更, 削除), Row 2 (▲, ▼, M3U読込, M3U保存)
-                float row2_t = ps.bottom - 10.0f - sbh;
-                float row1_t = row2_t - 5.0f - sbh;
-                float in_w = theme::RectW(ps) - 24.0f;
-                float x0 = ps.left + 12.0f;
-                float w3 = (in_w - 8.0f) / 3.0f;
-                pl_pl_new_rect_ = D2D1::RectF(x0, row1_t, x0 + w3, row1_t + sbh);
-                pl_pl_ren_rect_ = D2D1::RectF(x0 + w3 + 4.0f, row1_t, x0 + 2.0f * w3 + 4.0f, row1_t + sbh);
-                pl_pl_del_rect_ = D2D1::RectF(x0 + 2.0f * w3 + 8.0f, row1_t, ps.right - 12.0f, row1_t + sbh);
-
-                float ord_w = std::clamp(in_w * 0.16f, 26.0f, 36.0f);
-                float m3u_w = (in_w - ord_w * 2.0f - 12.0f) * 0.5f;
-                pl_pl_up_rect_    = D2D1::RectF(x0, row2_t, x0 + ord_w, row2_t + sbh);
-                pl_pl_dn_rect_    = D2D1::RectF(pl_pl_up_rect_.right + 4.0f, row2_t, pl_pl_up_rect_.right + 4.0f + ord_w, row2_t + sbh);
-                pl_side_add_rect_ = D2D1::RectF(pl_pl_dn_rect_.right + 4.0f, row2_t, pl_pl_dn_rect_.right + 4.0f + m3u_w, row2_t + sbh);
-                pl_side_del_rect_ = D2D1::RectF(pl_side_add_rect_.right + 4.0f, row2_t, ps.right - 12.0f, row2_t + sbh);
-                pl_side_list_rect_ = D2D1::RectF(ps.left + 10.0f, pl_tab_folders_rect_.bottom + 8.0f, ps.right - 10.0f, row1_t - 8.0f);
-            }
-
-            const auto& r = player_deck_reg_.rect;
-            float art_sz = std::clamp(theme::RectH(r) - 28.0f, 136.0f, 290.0f);
-            player_art_rect_ = D2D1::RectF(r.left + 14.0f, r.top + (theme::RectH(r) - art_sz) * 0.5f,
-                                           r.left + 14.0f + art_sz, r.top + (theme::RectH(r) + art_sz) * 0.5f);
-
-            float vol_w = std::clamp(theme::RectW(r) * 0.14f, 148.0f, 204.0f);
-            float min_center_w = std::clamp(theme::RectW(r) * 0.27f, 265.0f, 640.0f);
-            float max_spec_w = std::max(220.0f, theme::RectW(r) - art_sz - vol_w - min_center_w - 76.0f);
-            float desired_spec_w = std::max(theme::RectW(r) * 0.36f, (theme::RectH(r) - 24.0f) * 1.85f);
-            float spec_w = std::clamp(desired_spec_w, 220.0f, max_spec_w);
-            D2D1_RECT_F vbox = D2D1::RectF(r.right - 14.0f - vol_w, r.top + 12.0f, r.right - 14.0f, r.bottom - 12.0f);
-            float pmh = std::clamp(26.0f * ui_sc_, 24.0f, 34.0f);
-            player_mute_rect_ = D2D1::RectF(vbox.left + 18.0f, vbox.bottom - 4.0f - pmh, vbox.right - 18.0f, vbox.bottom - 4.0f);
-            // Center digital volume dial + dB readout vertically between title header and mute button
-            float dial_area_top = vbox.top + 22.0f;
-            float dial_area_bot = player_mute_rect_.top - 6.0f;
-            float dial_area_h = std::max(72.0f, dial_area_bot - dial_area_top);
-            player_dial_radius_ = std::clamp(std::min(vol_w * 0.31f, (dial_area_h - 30.0f) * 0.46f), 30.0f, 64.0f);
-            float dial_block_h = player_dial_radius_ * 2.0f + 26.0f;
-            float dial_top = dial_area_top + std::max(0.0f, (dial_area_h - dial_block_h) * 0.5f);
-            player_dial_center_ = D2D1::Point2F((vbox.left + vbox.right) * 0.5f, dial_top + player_dial_radius_);
-            player_spec_rect_ = D2D1::RectF(vbox.left - 12.0f - spec_w, r.top + 12.0f, vbox.left - 12.0f, r.bottom - 12.0f);
-
-            float cx0 = player_art_rect_.right + 22.0f;
-            float cx1 = std::max(cx0 + 180.0f, player_spec_rect_.left - 18.0f);
-            float bh = std::clamp(34.0f * ui_sc_, 32.0f, 44.0f);
-            float by = r.bottom - 14.0f - bh;
-            player_seek_rect_ = D2D1::RectF(cx0, by - 36.0f, cx1, by - 16.0f);
-
-            float avail_tr = std::max(180.0f, cx1 - cx0);
-            float g = 6.0f;
-            float total_u = 42.0f + 58.0f + 42.0f + 42.0f + 42.0f + 42.0f + 42.0f;
-            float sc_tr = std::min(1.24f * ui_sc_, (avail_tr - g * 6.0f) / total_u);
-            float bx = cx0;
-            auto place_btn = [&](D2D1_RECT_F& dst, float uw) {
-                float bw_btn = std::max(30.0f, uw * sc_tr);
-                dst = D2D1::RectF(bx, by, bx + bw_btn, by + bh);
-                bx += bw_btn + g;
-            };
-            place_btn(player_prev_rect_,    42.0f);
-            place_btn(player_play_rect_,    58.0f);
-            place_btn(player_stop_rect_,    42.0f);
-            place_btn(player_next_rect_,    42.0f);
-            place_btn(player_shuffle_rect_, 42.0f);
-            place_btn(player_repeat_rect_,  42.0f);
-            place_btn(player_deck_fav_rect_, 42.0f);
-            player_banner_stop_rect_ = D2D1::RectF(player_banner_rect_.right - 148.0f, player_banner_rect_.top + 4.0f,
-                                                   player_banner_rect_.right - 10.0f, player_banner_rect_.bottom - 4.0f);
-
             const auto& lr = player_list_reg_.rect;
-            float ty = lr.top + 46.0f;
-            pl_view_albums_rect_  = D2D1::RectF(lr.left + 14.0f, ty, lr.left + 104.0f, ty + 30.0f);
-            pl_view_tracks_rect_  = D2D1::RectF(lr.left + 110.0f, ty, lr.left + 190.0f, ty + 30.0f);
-            pl_view_artists_rect_ = D2D1::RectF(lr.left + 196.0f, ty, lr.left + 300.0f, ty + 30.0f);
-            pl_back_rect_         = D2D1::RectF(lr.left + 312.0f, ty, lr.left + 388.0f, ty + 30.0f);
-            player_add_files_rect_= D2D1::RectF(lr.right - 126.0f, ty, lr.right - 14.0f, ty + 30.0f);
-            pl_fav_add_rect_      = D2D1::RectF(0, 0, 0, 0); // Replaced by direct ♡ icons on every album & track
-            float left_of_add = player_add_files_rect_.left;
+            float lx0 = lr.left + 26.0f;
+            float lx1 = lr.right - 26.0f;
+            float ty = lr.top + 26.0f;
+            float seg_h = 32.0f;
+
+            // Right-aligned controls: [+ Add Files] | [Smaller/Larger or Track Reorder] | [Albums | Tracks | Artists]
+            player_add_files_rect_ = D2D1::RectF(lx1 - 122.0f, ty, lx1, ty + seg_h);
+            float right_cursor = player_add_files_rect_.left - 10.0f;
+
             if (lib_.view_mode == 0 && active_album_detail_ < 0) {
-                pl_zoom_in_rect_  = D2D1::RectF(left_of_add - 66.0f, ty, left_of_add - 6.0f, ty + 30.0f);
-                pl_zoom_out_rect_ = D2D1::RectF(pl_zoom_in_rect_.left - 66.0f, ty, pl_zoom_in_rect_.left - 6.0f, ty + 30.0f);
-                left_of_add = pl_zoom_out_rect_.left;
+                pl_zoom_in_rect_  = D2D1::RectF(right_cursor - 54.0f, ty, right_cursor, ty + seg_h);
+                pl_zoom_out_rect_ = D2D1::RectF(pl_zoom_in_rect_.left - 6.0f - 54.0f, ty, pl_zoom_in_rect_.left - 6.0f, ty + seg_h);
+                right_cursor = pl_zoom_out_rect_.left - 10.0f;
             } else {
                 pl_zoom_in_rect_ = pl_zoom_out_rect_ = D2D1::RectF(0, 0, 0, 0);
             }
+
             if (viewing_playlist_idx_ >= 0) {
-                pl_trk_rm_rect_ = D2D1::RectF(left_of_add - 78.0f, ty, left_of_add - 8.0f, ty + 30.0f);
-                pl_trk_dn_rect_ = D2D1::RectF(pl_trk_rm_rect_.left - 38.0f, ty, pl_trk_rm_rect_.left - 4.0f, ty + 30.0f);
-                pl_trk_up_rect_ = D2D1::RectF(pl_trk_dn_rect_.left - 38.0f, ty, pl_trk_dn_rect_.left - 4.0f, ty + 30.0f);
+                pl_trk_rm_rect_ = D2D1::RectF(right_cursor - 72.0f, ty, right_cursor, ty + seg_h);
+                pl_trk_dn_rect_ = D2D1::RectF(pl_trk_rm_rect_.left - 34.0f, ty, pl_trk_rm_rect_.left - 4.0f, ty + seg_h);
+                pl_trk_up_rect_ = D2D1::RectF(pl_trk_dn_rect_.left - 34.0f, ty, pl_trk_dn_rect_.left - 4.0f, ty + seg_h);
+                right_cursor = pl_trk_up_rect_.left - 10.0f;
             } else {
                 pl_trk_up_rect_ = pl_trk_dn_rect_ = pl_trk_rm_rect_ = D2D1::RectF(0, 0, 0, 0);
             }
-            pl_undo_rect_ = D2D1::RectF(lr.right - 104.0f, lr.top + 8.0f, lr.right - 16.0f, lr.top + 32.0f);
-            player_list_view_rect_= D2D1::RectF(lr.left + 12.0f, ty + 38.0f, lr.right - 12.0f, lr.bottom - 12.0f);
+
+            // Apple HIG Segmented Switcher: [Albums | Tracks | Artists]
+            float seg_w = 248.0f;
+            pl_view_seg_bg_rect_ = D2D1::RectF(right_cursor - seg_w, ty, right_cursor, ty + seg_h);
+            float bw3 = (seg_w - 10.0f) / 3.0f;
+            pl_view_albums_rect_  = D2D1::RectF(pl_view_seg_bg_rect_.left + 3.0f, ty + 3.0f, pl_view_seg_bg_rect_.left + 3.0f + bw3, ty + seg_h - 3.0f);
+            pl_view_tracks_rect_  = D2D1::RectF(pl_view_albums_rect_.right + 2.0f, ty + 3.0f, pl_view_albums_rect_.right + 2.0f + bw3, ty + seg_h - 3.0f);
+            pl_view_artists_rect_ = D2D1::RectF(pl_view_tracks_rect_.right + 2.0f, ty + 3.0f, pl_view_seg_bg_rect_.right - 3.0f, ty + seg_h - 3.0f);
+
+            // Back button ("戻る" / "Back" - Rule 1 exact label) right next to segmented switcher when in detail
+            pl_back_rect_ = D2D1::RectF(pl_view_seg_bg_rect_.left - 78.0f, ty, pl_view_seg_bg_rect_.left - 10.0f, ty + seg_h);
+            pl_undo_rect_ = D2D1::RectF(pl_view_seg_bg_rect_.left - 96.0f, ty + 3.0f, pl_view_seg_bg_rect_.left - 10.0f, ty + seg_h - 3.0f);
+            pl_fav_add_rect_ = D2D1::RectF(0, 0, 0, 0);
+
+            player_list_view_rect_ = D2D1::RectF(lx0, lr.top + 86.0f, lx1, lr.bottom - 14.0f);
         }
 
         // SETTINGS & ABOUT interactive rects
         if (active_tab_ == MainTab::Settings) {
             const auto& sb = settings_bar_reg_.rect;
-            set_sub0_rect_ = D2D1::RectF(sb.left, sb.top + 2.0f, sb.left + 116.0f, sb.bottom - 2.0f);
-            set_sub1_rect_ = D2D1::RectF(sb.left + 124.0f, sb.top + 2.0f, sb.left + 350.0f, sb.bottom - 2.0f);
-            set_guide_rect_ = D2D1::RectF(sb.left + 358.0f, sb.top + 2.0f, sb.left + 492.0f, sb.bottom - 2.0f);
-            set_rescan_rect_ = D2D1::RectF(sb.right - 134.0f, sb.top + 2.0f, sb.right, sb.bottom - 2.0f);
-            set_diag_rect_   = D2D1::RectF(set_rescan_rect_.left - 132.0f, sb.top + 2.0f, set_rescan_rect_.left - 8.0f, sb.bottom - 2.0f);
-            set_driver_rect_ = D2D1::RectF(set_diag_rect_.left - 154.0f, sb.top + 2.0f, set_diag_rect_.left - 8.0f, sb.bottom - 2.0f);
+            float sh_t = sb.top + 2.0f;
+            float sh_b = sb.bottom - 2.0f;
+            set_sub_seg_rect_ = D2D1::RectF(sb.left, sh_t, sb.left + 372.0f, sh_b);
+            set_sub0_rect_    = D2D1::RectF(set_sub_seg_rect_.left + 3.0f, sh_t + 3.0f, set_sub_seg_rect_.left + 96.0f, sh_b - 3.0f);
+            set_sub1_rect_    = D2D1::RectF(set_sub0_rect_.right + 2.0f, sh_t + 3.0f, set_sub0_rect_.right + 132.0f, sh_b - 3.0f);
+            set_guide_rect_   = D2D1::RectF(set_sub1_rect_.right + 2.0f, sh_t + 3.0f, set_sub_seg_rect_.right - 3.0f, sh_b - 3.0f);
+
+            set_rescan_rect_ = D2D1::RectF(sb.right - 134.0f, sh_t + 1.0f, sb.right, sh_b - 1.0f);
+            set_diag_rect_   = D2D1::RectF(set_rescan_rect_.left - 132.0f, sh_t + 1.0f, set_rescan_rect_.left - 8.0f, sh_b - 1.0f);
+            set_driver_rect_ = D2D1::RectF(set_diag_rect_.left - 156.0f, sh_t + 1.0f, set_diag_rect_.left - 8.0f, sh_b - 1.0f);
 
             if (settings_subtab_ == 0) {
-                const auto& io = settings_io_reg_.rect;
-                float x0 = io.left + 16.0f, x1 = io.right - 16.0f;
-                float y0 = io.top + 48.0f;
-                bool show_cap = (prefs_.input == "loopback");
-                float rh = show_cap ? 50.0f : 54.0f;
-                float rg = show_cap ? 8.0f : 10.0f;
-                bool asio_dsd = (!prefs_.IsPcm() && prefs_.output == "native");
-                int row_i = 0;
-                auto add_io = [&](int cid, bool en) {
-                    float yt = y0 + row_i * (rh + rg);
-                    combos_.push_back({ cid, D2D1::RectF(x0, yt, x1, yt + rh), en });
-                    ++row_i;
-                };
-                add_io(CMB_INPUT, !active_);
-                if (show_cap) add_io(CMB_CAPTURE_DEVICE, !active_);
-                add_io(CMB_OUTPUT, !active_);
-                add_io(CMB_DEVICE, !active_);
-                add_io(CMB_FAMILY, !active_);
-                if (prefs_.IsPcm()) {
-                    add_io(CMB_PCM_BITS, !active_);
-                    float yt = y0 + row_i * (rh + rg) + 6.0f;
-                    set_pcm_int_rect_ = D2D1::RectF(x0, yt, x1, yt + 40.0f);
-                } else {
-                    add_io(CMB_ASIO_ORDER, !active_ && asio_dsd);
-                    add_io(CMB_ASIO_UNITS, !active_ && asio_dsd);
+                // Left Category Rail (4 sections)
+                const auto& cr = settings_io_reg_.rect;
+                for (int i = 0; i < 4; ++i) {
+                    float cy0 = cr.top + i * 40.0f;
+                    set_cat_rects_[i] = D2D1::RectF(cr.left, cy0, cr.right, cy0 + 36.0f);
                 }
-
-                const auto& en = settings_engine_reg_.rect;
-                float ex0 = en.left + 16.0f, ex1 = en.right - 16.0f;
-                float ey0 = en.top + 46.0f;
-                float erh = 44.0f, erg = 6.0f;
-                combos_.push_back({ CMB_BUFFER,        D2D1::RectF(ex0, ey0 + 0 * (erh + erg), ex1, ey0 + 0 * (erh + erg) + erh), !active_ });
-                combos_.push_back({ CMB_TRELLIS,       D2D1::RectF(ex0, ey0 + 1 * (erh + erg), ex1, ey0 + 1 * (erh + erg) + erh), !active_ });
-                combos_.push_back({ CMB_GPU_DEV,       D2D1::RectF(ex0, ey0 + 2 * (erh + erg), ex1, ey0 + 2 * (erh + erg) + erh), !active_ });
-                combos_.push_back({ CMB_DSP_PRECISION, D2D1::RectF(ex0, ey0 + 3 * (erh + erg), ex1, ey0 + 3 * (erh + erg) + erh), true });
-                combos_.push_back({ CMB_UI_FPS,        D2D1::RectF(ex0, ey0 + 4 * (erh + erg), ex1, ey0 + 4 * (erh + erg) + erh), true });
-
-                // Full-width iOS-style toggle rows (unified champagne-gold active color, 7 rows incl. Gapless & Light Mode)
-                float ty = ey0 + 5 * (erh + erg) + 4.0f;
-                float lang_h = std::clamp(32.0f * ui_sc_, 28.0f, 36.0f);
-                float avail_th = std::max(196.0f, (en.bottom - 10.0f - lang_h - 6.0f) - ty);
-                float stg = 3.5f;
-                float sth = std::clamp((avail_th - stg * 6.0f) / 7.0f, 25.0f, 36.0f);
-                set_headroom_rect_  = D2D1::RectF(ex0, ty + 0 * (sth + stg), ex1, ty + 0 * (sth + stg) + sth);
-                set_cuda_rect_      = D2D1::RectF(ex0, ty + 1 * (sth + stg), ex1, ty + 1 * (sth + stg) + sth);
-                set_reconn_rect_    = D2D1::RectF(ex0, ty + 2 * (sth + stg), ex1, ty + 2 * (sth + stg) + sth);
-                set_autostart_rect_ = D2D1::RectF(ex0, ty + 3 * (sth + stg), ex1, ty + 3 * (sth + stg) + sth);
-                set_gapless_rect_   = D2D1::RectF(ex0, ty + 4 * (sth + stg), ex1, ty + 4 * (sth + stg) + sth);
-                set_unlim_rect_     = D2D1::RectF(ex0, ty + 5 * (sth + stg), ex1, ty + 5 * (sth + stg) + sth);
-                set_light_rect_     = D2D1::RectF(ex0, ty + 6 * (sth + stg), ex1, ty + 6 * (sth + stg) + sth);
-                set_lang_rect_      = D2D1::RectF(ex0, en.bottom - 10.0f - lang_h, ex0 + 240.0f, en.bottom - 10.0f);
+                LayoutSettingsScrollContent();
             } else {
                 const auto& ab = about_reg_.rect;
-                // Software Update Card (y: 126..292)
                 float up_btn_y = ab.top + 236.0f;
                 about_upd_check_rect_   = D2D1::RectF(ab.left + 36.0f, up_btn_y, ab.left + 216.0f, up_btn_y + 36.0f);
                 about_upd_apply_rect_   = D2D1::RectF(ab.left + 228.0f, up_btn_y, ab.left + 448.0f, up_btn_y + 36.0f);
                 about_upd_startup_rect_ = D2D1::RectF(ab.right - 336.0f, up_btn_y - 2.0f, ab.right - 36.0f, up_btn_y + 38.0f);
 
-                // Developer Support Card (y: 306..466)
                 about_booth_rect_  = D2D1::RectF(ab.left + 36.0f, ab.top + 412.0f, ab.left + 272.0f, ab.top + 450.0f);
                 about_github_rect_ = D2D1::RectF(ab.left + 284.0f, ab.top + 412.0f, ab.left + 502.0f, ab.top + 450.0f);
             }
         }
+    }
+
+    // Shared layout calculator for Fluent 2 scrollable grouped Settings rows
+    struct SettingsSectionBox {
+        std::wstring title;
+        bool show_autosave = false;
+        float header_y = 0.0f;
+        D2D1_RECT_F card_rect{};
+    };
+    struct SettingsRowItem {
+        enum Kind { Combo, Toggle, Disclosure, ThemeSeg, LangSeg } kind = Combo;
+        int id = 0;
+        std::wstring title;
+        std::wstring desc;
+        bool enabled = true;
+        bool toggle_val = false;
+        bool is_compat_child = false;
+        D2D1_RECT_F row_rect{};   // local to settings_engine_reg_ (after scroll)
+        D2D1_RECT_F ctrl_rect{};  // local to settings_engine_reg_ (after scroll)
+        bool draw_divider = true;
+    };
+
+    void BuildSettingsLayoutData(std::vector<SettingsSectionBox>& secs, std::vector<SettingsRowItem>& rows, bool populate_world_hits) {
+        secs.clear();
+        rows.clear();
+        const auto& pane = settings_engine_reg_.rect;
+        float pw = std::max(320.0f, theme::RectW(pane) - 12.0f); // reserve right 12px for scrollbar
+        float ph = std::max(120.0f, theme::RectH(pane));
+        float row_h = 56.0f;
+        float disc_h = 44.0f;
+        float ctrl_w = std::clamp(pw * 0.36f, 224.0f, 286.0f);
+        float ctrl_h = 34.0f;
+
+        bool show_cap = (prefs_.input == "loopback");
+        bool asio_dsd = (!prefs_.IsPcm() && prefs_.output == "native");
+
+        // Pass 1: Measure content height and section offsets (unscrolled local Y)
+        float y = 2.0f;
+        auto begin_sec = [&](int cat_idx, const std::wstring& title, bool autosave) -> size_t {
+            settings_sec_offsets_[cat_idx] = std::max(0.0f, y - 2.0f);
+            SettingsSectionBox s;
+            s.title = title;
+            s.show_autosave = autosave;
+            s.header_y = y;
+            y += 26.0f;
+            s.card_rect = D2D1::RectF(0.0f, y, pw, y);
+            secs.push_back(s);
+            return secs.size() - 1;
+        };
+        auto add_row = [&](size_t sidx, SettingsRowItem item, float h) {
+            item.row_rect = D2D1::RectF(0.0f, y, pw, y + h);
+            float cy = y + h * 0.5f;
+            item.ctrl_rect = D2D1::RectF(pw - 18.0f - ctrl_w, cy - ctrl_h * 0.5f, pw - 18.0f, cy + ctrl_h * 0.5f);
+            rows.push_back(std::move(item));
+            y += h;
+            secs[sidx].card_rect.bottom = y;
+        };
+        auto finish_sec = [&](size_t sidx) {
+            (void)sidx;
+            if (!rows.empty()) rows.back().draw_divider = false;
+            y += 22.0f;
+        };
+
+        // Section 0: Audio I/O & Clock
+        {
+            size_t s = begin_sec(0, T(L"オーディオ入出力・クロック", L"Audio I/O & Clock"), true);
+            add_row(s, { SettingsRowItem::Combo, CMB_INPUT, ComboCaption(CMB_INPUT),
+                         T(L"外部アプリ（Roon 等）から音声を受ける入力経路", L"Input source for external audio apps"), !active_ }, row_h);
+            if (show_cap) {
+                add_row(s, { SettingsRowItem::Combo, CMB_CAPTURE_DEVICE, ComboCaption(CMB_CAPTURE_DEVICE),
+                             T(L"WASAPI ループバックまたは物理録音デバイス", L"WASAPI loopback or physical capture device"), !active_ }, row_h);
+            }
+            add_row(s, { SettingsRowItem::Combo, CMB_OUTPUT, ComboCaption(CMB_OUTPUT),
+                         T(L"DAC へのビット完全出力プロトコル", L"Bit-perfect output protocol to your DAC"), !active_ }, row_h);
+            add_row(s, { SettingsRowItem::Combo, CMB_DEVICE, ComboCaption(CMB_DEVICE),
+                         T(L"接続先のオーディオインターフェース / USB DAC", L"Target audio interface or USB DAC"), !active_ }, row_h);
+            add_row(s, { SettingsRowItem::Combo, CMB_FAMILY, ComboCaption(CMB_FAMILY),
+                         T(L"整数倍アップサンプリングの基準クロック系統", L"Base clock family for integer upsampling"), !active_ }, row_h);
+            if (prefs_.IsPcm()) {
+                add_row(s, { SettingsRowItem::Combo, CMB_PCM_BITS, ComboCaption(CMB_PCM_BITS),
+                             T(L"PCM 出力時の量子化ビット深度", L"Output bit depth for PCM mode"), !active_ }, row_h);
+                add_row(s, { SettingsRowItem::Toggle, 508,
+                             T(L"PCM 整数倍アップサンプリング（44.1/48kHz 系統維持）", L"PCM Integer-Multiple Upsampling"),
+                             T(L"44.1k / 48k 系統を崩さず最高レートへ変換", L"Keep native 44.1k/48k clock family"),
+                             !active_, prefs_.pcm_integer_multiple }, row_h);
+            }
+            // Progressive Disclosure Accordion for rarely touched compatibility & multicore options
+            int compat_cnt = prefs_.IsPcm() ? 1 : 3;
+            std::wstring disc_lbl = prefs_.japanese
+                ? (L"互換性・詳細オプション（" + std::to_wstring(compat_cnt) + L"項目）")
+                : (L"Compatibility & Advanced Options (" + std::to_wstring(compat_cnt) + L")");
+            add_row(s, { SettingsRowItem::Disclosure, 530, disc_lbl, L"", true, settings_compat_open_ }, disc_h);
+            if (settings_compat_open_) {
+                if (!prefs_.IsPcm()) {
+                    add_row(s, { SettingsRowItem::Combo, CMB_ASIO_ORDER, ComboCaption(CMB_ASIO_ORDER),
+                                 T(L"通常は「自動」のまま推奨", L"Keep Auto unless DAC requires override"), !active_ && asio_dsd, false, true }, row_h);
+                    add_row(s, { SettingsRowItem::Combo, CMB_ASIO_UNITS, ComboCaption(CMB_ASIO_UNITS),
+                                 T(L"一部非標準ドライバでノイズが出る場合のみ変更", L"Change only for non-standard ASIO drivers"), !active_ && asio_dsd, false, true }, row_h);
+                }
+                add_row(s, { SettingsRowItem::Combo, CMB_TRELLIS, ComboCaption(CMB_TRELLIS),
+                             T(L"区間並列トレリスによる DSD512 変換の高速化", L"Segment-parallel trellis acceleration for DSD512"), !active_, false, true }, row_h);
+            }
+            finish_sec(s);
+        }
+
+        // Section 1: DSP & Engine
+        {
+            size_t s = begin_sec(1, T(L"DSP・パフォーマンスエンジン", L"DSP & Performance Engine"), false);
+            add_row(s, { SettingsRowItem::Combo, CMB_DSP_PRECISION, ComboCaption(CMB_DSP_PRECISION),
+                         T(L"再生中も 12ms クロスフェードで即時切替可能", L"Live-switchable during playback via 12ms crossfade"), true }, row_h);
+            add_row(s, { SettingsRowItem::Combo, CMB_BUFFER, ComboCaption(CMB_BUFFER),
+                         T(L"超長タップ FIR 使用時は 500〜750ms が安定", L"500–750 ms recommended for ultra-long FIR"), !active_ }, row_h);
+            add_row(s, { SettingsRowItem::Combo, CMB_GPU_DEV, ComboCaption(CMB_GPU_DEV),
+                         T(L"CUDA / OpenCL による長タップ畳み込みオフロード", L"GPU offload device for long-tap NUPOLS FIR"), !active_ }, row_h);
+            add_row(s, { SettingsRowItem::Toggle, 502, L"SafeHeadroom",
+                         T(L"アップサンプリング時のインターサンプルピーク保護", L"Protect against inter-sample peak clipping"),
+                         !active_, prefs_.safe_headroom }, row_h);
+            add_row(s, { SettingsRowItem::Toggle, 503, T(L"GPU FIR 高速化", L"GPU FIR Accel"),
+                         T(L"NUPOLS 超長タップフィルターを GPU で並列演算", L"Accelerate long-tap NUPOLS FIR on GPU"),
+                         !active_, prefs_.cuda }, row_h);
+            add_row(s, { SettingsRowItem::Toggle, 505, T(L"DAC 自動再接続", L"Auto Reconnect"),
+                         T(L"USB 抜き差しや電源復帰時に自動で出力を再開", L"Automatically resume output after DAC reconnect"),
+                         !active_, prefs_.auto_reconnect }, row_h);
+            finish_sec(s);
+        }
+
+        // Section 2: Playback & Library
+        {
+            size_t s = begin_sec(2, T(L"再生・ライブラリ", L"Playback & Library"), false);
+            add_row(s, { SettingsRowItem::Toggle, 516,
+                         T(L"ギャップレス再生（シームレス連続再生）", L"Gapless Playback (Seamless)"),
+                         T(L"同一レート楽曲間を 0 サンプル無切断で連続再生", L"Zero-sample gapless transitions for matching rates"),
+                         true, prefs_.gapless_playback }, row_h);
+            add_row(s, { SettingsRowItem::Toggle, 507,
+                         T(L"プレーヤーのフォルダ別曲数上限（3000曲）を撤廃", L"Remove Player 3000-track folder limit"),
+                         T(L"大規模ローカルライブラリを一括読み込み", L"Load large local music folders without 3000-track cap"),
+                         true, prefs_.player_unlimited_tracks }, row_h);
+            add_row(s, { SettingsRowItem::Toggle, 506,
+                         T(L"起動時に自動開始", L"Auto Start"),
+                         T(L"アプリ起動直後に外部入力エンジンを自動待機", L"Start external input engine automatically on launch"),
+                         true, prefs_.auto_start }, row_h);
+            finish_sec(s);
+        }
+
+        // Section 3: Appearance & Language
+        {
+            size_t s = begin_sec(3, T(L"外観・言語", L"Appearance & Language"), false);
+            add_row(s, { SettingsRowItem::ThemeSeg, 509, T(L"外観テーマ", L"Appearance Theme"),
+                         T(L"ライトモードでは青みがかった空背景＋すりガラス調を維持", L"Airy sky-tinted frosted backdrop in Light Mode"),
+                         true, theme::IsLightMode() }, row_h);
+            add_row(s, { SettingsRowItem::Combo, CMB_UI_FPS, ComboCaption(CMB_UI_FPS),
+                         T(L"DirectComposition VSync 描画フレームレート上限", L"DirectComposition VSync frame rate cap"), true }, row_h);
+            add_row(s, { SettingsRowItem::LangSeg, 504, T(L"表示言語", L"Display Language"),
+                         T(L"インターフェースおよびガイドの表示言語", L"Interface and reference guide language"),
+                         true, !prefs_.japanese }, row_h);
+            finish_sec(s);
+        }
+
+        float total_h = std::max(0.0f, y - 10.0f);
+        settings_max_scroll_ = std::max(0.0f, total_h - ph);
+        settings_scroll_y_ = std::clamp(settings_scroll_y_, 0.0f, settings_max_scroll_);
+
+        // Apply scroll offset to local rects
+        for (auto& s : secs) {
+            s.header_y -= settings_scroll_y_;
+            s.card_rect.top -= settings_scroll_y_;
+            s.card_rect.bottom -= settings_scroll_y_;
+        }
+        for (auto& r : rows) {
+            r.row_rect.top -= settings_scroll_y_;
+            r.row_rect.bottom -= settings_scroll_y_;
+            r.ctrl_rect.top -= settings_scroll_y_;
+            r.ctrl_rect.bottom -= settings_scroll_y_;
+        }
+
+        // Update active category highlight from scroll position ONLY when not explicitly pinned by clicking a category
+        if (!settings_cat_manual_) {
+            int active_cat = 0;
+            for (int i = 0; i < 4; ++i) {
+                if (settings_scroll_y_ + 48.0f >= settings_sec_offsets_[i]) active_cat = i;
+            }
+            if (settings_max_scroll_ > 1.0f && settings_scroll_y_ >= settings_max_scroll_ - 12.0f) active_cat = 3;
+            settings_active_cat_ = active_cat;
+        }
+
+        if (!populate_world_hits) return;
+
+        // Reset settings hit rects before repopulating visible controls
+        set_headroom_rect_ = set_cuda_rect_ = set_reconn_rect_ = set_autostart_rect_ = D2D1::RectF(0, 0, 0, 0);
+        set_gapless_rect_ = set_unlim_rect_ = set_light_rect_ = set_lang_rect_ = set_pcm_int_rect_ = D2D1::RectF(0, 0, 0, 0);
+        set_compat_rect_ = set_theme_seg_rect_ = set_theme_dark_rect_ = set_theme_light_rect_ = D2D1::RectF(0, 0, 0, 0);
+        set_lang_seg_rect_ = set_lang_ja_rect_ = set_lang_en_rect_ = D2D1::RectF(0, 0, 0, 0);
+
+        auto to_world = [&](const D2D1_RECT_F& lr) {
+            return D2D1::RectF(pane.left + lr.left, pane.top + lr.top, pane.left + lr.right, pane.top + lr.bottom);
+        };
+        auto clip_visible = [&](const D2D1_RECT_F& wr) -> D2D1_RECT_F {
+            D2D1_RECT_F c = D2D1::RectF(wr.left, std::max(wr.top, pane.top), wr.right, std::min(wr.bottom, pane.bottom));
+            if (c.bottom <= c.top + 4.0f) return D2D1::RectF(0, 0, 0, 0);
+            return c;
+        };
+
+        for (const auto& item : rows) {
+            D2D1_RECT_F wr = clip_visible(to_world(item.row_rect));
+            if (theme::RectH(wr) <= 0.0f) continue;
+            if (item.kind == SettingsRowItem::Combo) {
+                D2D1_RECT_F cw = clip_visible(to_world(item.ctrl_rect));
+                if (theme::RectH(cw) > 8.0f) combos_.push_back({ item.id, cw, item.enabled });
+            } else if (item.kind == SettingsRowItem::Disclosure) {
+                set_compat_rect_ = wr;
+            } else if (item.kind == SettingsRowItem::Toggle) {
+                if (item.id == 502) set_headroom_rect_  = wr;
+                else if (item.id == 503) set_cuda_rect_ = wr;
+                else if (item.id == 505) set_reconn_rect_ = wr;
+                else if (item.id == 506) set_autostart_rect_ = wr;
+                else if (item.id == 507) set_unlim_rect_ = wr;
+                else if (item.id == 508) set_pcm_int_rect_ = wr;
+                else if (item.id == 516) set_gapless_rect_ = wr;
+            } else if (item.kind == SettingsRowItem::ThemeSeg) {
+                D2D1_RECT_F sg = clip_visible(to_world(item.ctrl_rect));
+                if (theme::RectH(sg) > 8.0f) {
+                    set_theme_seg_rect_ = sg;
+                    float hw = (theme::RectW(sg) - 8.0f) * 0.5f;
+                    set_theme_dark_rect_  = D2D1::RectF(sg.left + 3.0f, sg.top + 3.0f, sg.left + 3.0f + hw, sg.bottom - 3.0f);
+                    set_theme_light_rect_ = D2D1::RectF(set_theme_dark_rect_.right + 2.0f, sg.top + 3.0f, sg.right - 3.0f, sg.bottom - 3.0f);
+                }
+            } else if (item.kind == SettingsRowItem::LangSeg) {
+                D2D1_RECT_F sg = clip_visible(to_world(item.ctrl_rect));
+                if (theme::RectH(sg) > 8.0f) {
+                    set_lang_seg_rect_ = sg;
+                    float hw = (theme::RectW(sg) - 8.0f) * 0.5f;
+                    set_lang_ja_rect_ = D2D1::RectF(sg.left + 3.0f, sg.top + 3.0f, sg.left + 3.0f + hw, sg.bottom - 3.0f);
+                    set_lang_en_rect_ = D2D1::RectF(set_lang_ja_rect_.right + 2.0f, sg.top + 3.0f, sg.right - 3.0f, sg.bottom - 3.0f);
+                }
+            }
+        }
+    }
+
+    void LayoutSettingsScrollContent() {
+        std::vector<SettingsSectionBox> secs;
+        std::vector<SettingsRowItem> rows;
+        BuildSettingsLayoutData(secs, rows, true);
     }
 
     // =========================================================================
@@ -1379,9 +1707,7 @@ private:
             ensure(dsp_loud_reg_,    [this](ID2D1DeviceContext* c, float w, float h) { DrawDspLoudnessCard(c, w, h); });
             ensure(dsp_conv_reg_,    [this](ID2D1DeviceContext* c, float w, float h) { DrawDspConvCard(c, w, h); });
         }
-        if (player_deck_reg_.visible) {
-            ensure(player_side_reg_, [this](ID2D1DeviceContext* c, float w, float h) { DrawPlayerSideCard(c, w, h); });
-            ensure(player_deck_reg_, [this](ID2D1DeviceContext* c, float w, float h) { DrawPlayerDeckCard(c, w, h); });
+        if (player_list_reg_.visible) {
             ensure(player_list_reg_, [this](ID2D1DeviceContext* c, float w, float h) { DrawPlayerListCard(c, w, h); });
         }
         if (settings_bar_reg_.visible) {
@@ -1404,52 +1730,8 @@ private:
 
         auto composite_all = [&]() {
             backdrop_reg_.BlitTo(ctx);
-            header_reg_.BlitTo(ctx);
-            footer_reg_.BlitTo(ctx);
 
-            auto draw_tab = [&](MainTab tab, float alpha, float sx) {
-                if (alpha <= 0.005f) return;
-                if (tab == MainTab::Home) {
-                    if (active_ && active_player_session_) DrawExclusionBanner(ctx, home_banner_rect_, home_banner_stop_rect_, true);
-                    home_signal_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                    home_controls_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                    home_volume_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                    D2D1_RECT_F sr = D2D1::RectF(home_spec_rect_.left + sx, home_spec_rect_.top, home_spec_rect_.right + sx, home_spec_rect_.bottom);
-                    widgets::DrawSpectrumOled(gpu_, ctx, sr, spectrum_, state_kind_, false);
-                } else if (tab == MainTab::PeqDsp) {
-                    dsp_spatial_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                    dsp_peq_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                    dsp_stage_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                    dsp_loud_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                    dsp_conv_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                } else if (tab == MainTab::Player) {
-                    if (active_ && !active_player_session_) DrawExclusionBanner(ctx, player_banner_rect_, player_banner_stop_rect_, false);
-                    player_side_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                    player_deck_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                    player_list_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                    D2D1_RECT_F sr = D2D1::RectF(player_spec_rect_.left + sx, player_spec_rect_.top, player_spec_rect_.right + sx, player_spec_rect_.bottom);
-                    widgets::DrawSpectrumOled(gpu_, ctx, sr, spectrum_, active_player_session_ ? state_kind_ : "idle", true);
-                } else {
-                    settings_bar_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                    if (settings_subtab_ == 0) {
-                        settings_io_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                        settings_engine_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                    } else {
-                        about_reg_.BlitTo(ctx, alpha, sx, 0.0f);
-                    }
-                }
-            };
-
-            if (tab_anim_t_ < 1.0f) {
-                float e = 1.0f - std::pow(1.0f - tab_anim_t_, 3.0f);
-                float dir = (static_cast<int>(active_tab_) > static_cast<int>(prev_tab_)) ? 1.0f : -1.0f;
-                draw_tab(prev_tab_, 1.0f - e, -dir * 14.0f * e);
-                draw_tab(active_tab_, e, dir * 14.0f * (1.0f - e));
-            } else {
-                draw_tab(active_tab_, 1.0f, 0.0f);
-            }
-
-            if (now_playing_open_) {
+            auto draw_now_playing = [&]() {
                 nowplaying::FullscreenDrawState nps{};
                 nps.art_bmp = current_art_bmp_.Get();
                 nps.art_blur_bmp = current_art_blur_bmp_.Get();
@@ -1471,9 +1753,10 @@ private:
                 nps.has_lyrics = has_current_lyrics_;
                 nps.lyrics = current_lyrics_;
                 nps.lyrics_scroll_y = np_lyrics_scroll_y_;
+                nps.lyrics_focus_idx = np_lyrics_focus_idx_;
                 nps.queue_scroll_y = np_queue_scroll_y_;
-                nps.queue = !play_queue_.empty() ? &play_queue_ : &tracks_;
-                nps.queue_playing_idx = !play_queue_.empty() ? play_queue_idx_ : playing_track_idx_;
+                nps.queue = &play_queue_;
+                nps.queue_playing_idx = play_queue_idx_;
                 nps.hover_id = hover_id_;
                 nps.pressed_id = pressed_id_;
                 nps.hover_scrollbar = hover_np_scrollbar_;
@@ -1488,7 +1771,52 @@ private:
                 };
                 nps.ja = prefs_.japanese;
                 nowplaying::DrawFullscreenNowPlaying(gpu_, ctx, np_layout_, nps);
+            };
+
+            auto draw_tab = [&](MainTab tab, float alpha, float sx) {
+                if (alpha <= 0.005f) return;
+                if (tab == MainTab::NowPlaying) {
+                    draw_now_playing();
+                } else if (tab == MainTab::Home) {
+                    home_signal_reg_.BlitTo(ctx, alpha, sx, 0.0f);
+                    home_controls_reg_.BlitTo(ctx, alpha, sx, 0.0f);
+                    home_volume_reg_.BlitTo(ctx, alpha, sx, 0.0f);
+                    D2D1_RECT_F sr = D2D1::RectF(home_spec_rect_.left + sx, home_spec_rect_.top, home_spec_rect_.right + sx, home_spec_rect_.bottom);
+                    widgets::DrawSpectrumOled(gpu_, ctx, sr, spectrum_, state_kind_, false);
+                } else if (tab == MainTab::PeqDsp) {
+                    dsp_spatial_reg_.BlitTo(ctx, alpha, sx, 0.0f);
+                    dsp_peq_reg_.BlitTo(ctx, alpha, sx, 0.0f);
+                    dsp_stage_reg_.BlitTo(ctx, alpha, sx, 0.0f);
+                    dsp_loud_reg_.BlitTo(ctx, alpha, sx, 0.0f);
+                    dsp_conv_reg_.BlitTo(ctx, alpha, sx, 0.0f);
+                } else if (tab == MainTab::Player) {
+                    player_list_reg_.BlitTo(ctx, alpha, sx, 0.0f);
+                } else {
+                    settings_bar_reg_.BlitTo(ctx, alpha, sx, 0.0f);
+                    if (settings_subtab_ == 0) {
+                        settings_io_reg_.BlitTo(ctx, alpha, sx, 0.0f);
+                        settings_engine_reg_.BlitTo(ctx, alpha, sx, 0.0f);
+                    } else {
+                        about_reg_.BlitTo(ctx, alpha, sx, 0.0f);
+                    }
+                }
+            };
+
+            // Clip main content strictly to Main Content Canvas so transitions never bleed into Sidebar or Transport Bar
+            ctx->PushAxisAlignedClip(canvas_rect_, D2D1_ANTIALIAS_MODE_ALIASED);
+            if (tab_anim_t_ < 1.0f && active_tab_ != MainTab::NowPlaying && prev_tab_ != MainTab::NowPlaying) {
+                float e = 1.0f - std::pow(1.0f - tab_anim_t_, 3.0f);
+                float dir = (static_cast<int>(active_tab_) > static_cast<int>(prev_tab_)) ? 1.0f : -1.0f;
+                draw_tab(prev_tab_, 1.0f - e, -dir * 12.0f * e);
+                draw_tab(active_tab_, e, dir * 12.0f * (1.0f - e));
+            } else {
+                draw_tab(active_tab_, 1.0f, 0.0f);
             }
+            ctx->PopAxisAlignedClip();
+
+            // Persistent Left Sidebar & Dedicated Bottom Transport Bar
+            header_reg_.BlitTo(ctx);
+            footer_reg_.BlitTo(ctx);
 
             if (popup_.open) widgets::DrawDropdownPopup(gpu_, ctx, popup_);
             if (info_modal_open_) {
@@ -1523,184 +1851,459 @@ private:
         std::vector<RECT> empty;
         gpu_.EndDrawAndPresent(full ? empty : dirty_.PresentRects(), vsync);
         dirty_.AdvanceFrame();
+        if (full && hwnd_ && GetUpdateRect(hwnd_, nullptr, FALSE)) {
+            ValidateRect(hwnd_, nullptr);
+        }
 
         auto t1 = std::chrono::steady_clock::now();
         last_frame_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (last_frame_ms_ > max_frame_ms_) max_frame_ms_ = last_frame_ms_;
+        frame_ms_sum_ += last_frame_ms_;
+        if (last_frame_ms_ >= 35.0) {
+            ++render_stall_count_;
+            if (render_stall_count_ <= 12 || (render_stall_count_ % 20 == 0)) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), "Slow frame #%llu: total=%.1fms present=%.1fms vsync=%d full=%d tab=%d",
+                              static_cast<unsigned long long>(frame_counter_), last_frame_ms_, gpu_.LastPresentMs(),
+                              vsync ? 1 : 0, full ? 1 : 0, static_cast<int>(active_tab_));
+                RecordRenderLog(buf);
+            }
+        }
         last_regions_rendered_ = rendered;
         last_regions_total_ = total;
         ++frame_counter_;
     }
 
     // =========================================================================
-    // Header & Footer (Exact Aurallis Core Brand Wordmark + 4-Tab Bar)
+    // Zone 1: Left Navigation Sidebar (Apple Music / Roon Standard)
     // =========================================================================
     void DrawHeader(ID2D1DeviceContext* ctx, float w, float h) {
-        ctx->FillRectangle(D2D1::RectF(0, 0, w, h), gpu_.Solid(theme::BgHeader));
-        ctx->DrawLine(D2D1::Point2F(0, h - 0.5f), D2D1::Point2F(w, h - 0.5f), gpu_.Solid(theme::BorderSubtle), 1.0f);
+        ctx->FillRectangle(D2D1::RectF(0, 0, w, h), gpu_.Solid(theme::BgSidebar));
+        ctx->DrawLine(D2D1::Point2F(w - 0.5f, 0), D2D1::Point2F(w - 0.5f, h), gpu_.Solid(theme::BorderHairline), 1.0f);
 
-        // Clean mixed-case wordmark: Aurallis Core [v1.4.0] with mathematically exact spacing
-        auto* fmt = gpu_.Fonts().display_big.Get();
-        float w_au = std::ceil(gpu_.MeasureTextWidth(L"Aurallis", fmt));
-        float w_co = std::ceil(gpu_.MeasureTextWidth(L"Core", fmt));
-        float x0 = 20.0f;
-        float x_co = x0 + w_au + 8.0f;
-        float x_ver = x_co + w_co + 12.0f;
+        auto loc = [&](const D2D1_RECT_F& wr) {
+            return D2D1::RectF(wr.left - header_reg_.rect.left, wr.top - header_reg_.rect.top,
+                               wr.right - header_reg_.rect.left, wr.bottom - header_reg_.rect.top);
+        };
 
-        // Subtle champagne-gold accent underline cleanly matching wordmark width
-        ctx->DrawLine(D2D1::Point2F(x0, h - 1.5f), D2D1::Point2F(x_co + w_co, h - 1.5f),
-                      gpu_.Solid(D2D1::ColorF(theme::Gold.r, theme::Gold.g, theme::Gold.b, 0.65f)), 1.5f);
+        // 1. Source Switcher Segmented Pill: [Player | ASIO 入力] + Compact Theme Toggle (No redundant logo/title/version!)
+        bool is_ext_mode = active_ ? !active_player_session_ : external_source_mode_;
+        widgets::DrawSegmentedContainer(gpu_, ctx, loc(src_seg_bg_rect_), 9.0f);
+        widgets::DrawSegmentedItem(gpu_, ctx, loc(src_player_rect_), L"Player",
+                                   !is_ext_mode, hover_id_ == 108, true, false);
+        widgets::DrawSegmentedItem(gpu_, ctx, loc(src_asio_rect_),
+                                   prefs_.input == "loopback" ? T(L"WASAPI", L"WASAPI") : T(L"ASIO 入力", L"ASIO In"),
+                                   is_ext_mode, hover_id_ == 109, true, false);
 
-        gpu_.DrawTextEllipsis(L"Aurallis", fmt, D2D1::RectF(x0, 10.0f, x0 + w_au + 4.0f, h - 10.0f), theme::GoldBright);
-        gpu_.DrawTextEllipsis(L"Core", fmt, D2D1::RectF(x_co, 10.0f, x_co + w_co + 4.0f, h - 10.0f), theme::TextPrimary);
-
-        D2D1_RECT_F vp = D2D1::RectF(x_ver, 17.0f, x_ver + 56.0f, h - 17.0f);
-        ctx->FillRoundedRectangle(D2D1::RoundedRect(vp, 5.0f, 5.0f), gpu_.Solid(theme::BgControl));
-        ctx->DrawRoundedRectangle(D2D1::RoundedRect(vp, 5.0f, 5.0f), gpu_.Solid(theme::BorderSubtle), 1.0f);
-        gpu_.DrawTextEllipsis(L"v2.0.0", gpu_.Fonts().mono_small.Get(), vp, theme::TextMuted,
-                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        // Quick Dark / Light mode toggle button right next to Status Pill
-        widgets::DrawPillToggle(gpu_, ctx, header_theme_rect_,
-                                theme::IsLightMode() ? T(L"ライト", L"Light") : T(L"ダーク", L"Dark"),
-                                theme::IsLightMode(), hover_id_ == 107, true, theme::Gold, true);
-
-        std::wstring pill_lbl = status_label_;
-        if (active_ && active_player_session_) {
-            if (state_kind_ == "playing") pill_lbl = T(L"Player 再生中", L"Player Playing");
-            else if (state_kind_ == "buffering") pill_lbl = T(L"Player 準備中", L"Player Buffering");
-            else if (state_kind_ == "waiting") pill_lbl = T(L"Player 待機中", L"Player Ready");
+        // Compact Material Symbols Sun / Moon Theme Toggle Button beside source switcher
+        {
+            D2D1_RECT_F tr = loc(header_theme_rect_);
+            bool hov = (hover_id_ == 107);
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(tr, 8.0f, 8.0f),
+                                      gpu_.Solid(hov ? theme::BgControlHov : theme::BgSubCard));
+            if (hov) {
+                ctx->DrawRoundedRectangle(D2D1::RoundedRect(tr, 8.0f, 8.0f), gpu_.Solid(theme::BorderFocus), 0.9f);
+            }
+            widgets::DrawThemeGlyph(gpu_, ctx, (tr.left + tr.right) * 0.5f, (tr.top + tr.bottom) * 0.5f,
+                                    7.5f, theme::IsLightMode(), hov ? theme::GoldBright : theme::TextSecondary);
         }
-        widgets::DrawStatusPill(gpu_, ctx, D2D1::RectF(w - 174.0f, 13.0f, w - 16.0f, h - 13.0f), pill_lbl, state_kind_);
+
+        // 3. Primary Navigation Rail (5 Views)
+        widgets::DrawSidebarNavItem(gpu_, ctx, loc(nav_nowplaying_rect_), L"Now Playing",
+                                    widgets::NavIcon::NowPlaying, active_tab_ == MainTab::NowPlaying, hover_id_ == 111);
+        widgets::DrawSidebarNavItem(gpu_, ctx, loc(nav_player_rect_), T(L"ライブラリ", L"Library"),
+                                    widgets::NavIcon::Player, active_tab_ == MainTab::Player, hover_id_ == 103);
+        widgets::DrawSidebarNavItem(gpu_, ctx, loc(nav_home_rect_), T(L"サウンド / HOME", L"Sound / HOME"),
+                                    widgets::NavIcon::Home, active_tab_ == MainTab::Home, hover_id_ == 102);
+        widgets::DrawSidebarNavItem(gpu_, ctx, loc(nav_peq_rect_), T(L"PEQ / DSP", L"PEQ / DSP"),
+                                    widgets::NavIcon::Waveform, active_tab_ == MainTab::PeqDsp, hover_id_ == 101);
+        widgets::DrawSidebarNavItem(gpu_, ctx, loc(nav_settings_rect_), T(L"詳細設定", L"Settings"),
+                                    widgets::NavIcon::Settings, active_tab_ == MainTab::Settings, hover_id_ == 100);
+        if (has_update_result_ && latest_update_.ok && latest_update_.update_available) {
+            D2D1_RECT_F sr = loc(nav_settings_rect_);
+            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sr.right - 12.0f, (sr.top + sr.bottom) * 0.5f), 3.6f, 3.6f),
+                             gpu_.Solid(theme::GoldBright));
+        }
+
+        // Hairline divider between Primary Navigation and Integrated Library Browser
+        float div_y = loc(pl_side_seg_bg_rect_).top - 9.0f;
+        ctx->DrawLine(D2D1::Point2F(16.0f, div_y), D2D1::Point2F(w - 16.0f, div_y), gpu_.Solid(theme::BorderHairline), 1.0f);
+
+        // 4. Integrated Folders & Playlists Browser (Zero giant black box!)
+        widgets::DrawSegmentedContainer(gpu_, ctx, loc(pl_side_seg_bg_rect_), 8.0f);
+        widgets::DrawSegmentedItem(gpu_, ctx, loc(pl_tab_folders_rect_), T(L"フォルダ", L"Folders"),
+                                   lib_.left_tab == 0, hover_id_ == 430, true, false);
+        widgets::DrawSegmentedItem(gpu_, ctx, loc(pl_tab_playlists_rect_), T(L"プレイリスト", L"Playlists"),
+                                   lib_.left_tab == 1, hover_id_ == 431, true, false);
+
+        D2D1_RECT_F list = loc(pl_side_list_rect_);
+        ctx->PushAxisAlignedClip(list, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        if (lib_.left_tab == 0) {
+            if (folder_tree_.empty()) {
+                gpu_.DrawTextWrapped(T(L"「+ フォルダ」から\n音楽フォルダを登録", L"Click '+ Folder' to\nadd a music folder"),
+                                     gpu_.Fonts().ui_xs.Get(), theme::PadRect(list, 6.0f), theme::TextMuted,
+                                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            } else {
+                constexpr float row_h = 28.0f;
+                float view_h = std::max(1.0f, theme::RectH(list) - 4.0f);
+                float max_s = std::max(0.0f, static_cast<float>(folder_tree_.size()) * row_h - view_h);
+                folder_tree_scroll_y_ = std::clamp(folder_tree_scroll_y_, 0.0f, max_s);
+                int first = std::max(0, static_cast<int>(std::floor(folder_tree_scroll_y_ / row_h)));
+                int last = std::min(static_cast<int>(folder_tree_.size()) - 1,
+                                    static_cast<int>(std::ceil((folder_tree_scroll_y_ + view_h) / row_h)));
+                float right_e = list.right - (max_s > 1.0f ? 8.0f : 2.0f);
+
+                for (int i = first; i <= last; ++i) {
+                    const auto& nd = folder_tree_[static_cast<size_t>(i)];
+                    float y = list.top + 2.0f + i * row_h - folder_tree_scroll_y_;
+                    D2D1_RECT_F rr = D2D1::RectF(list.left, y + 1.0f, right_e, y + row_h - 1.0f);
+                    bool sel = (!selected_folder_path_.empty() && nd.path == selected_folder_path_);
+                    if (sel) {
+                        ctx->FillRoundedRectangle(D2D1::RoundedRect(rr, 7.0f, 7.0f), gpu_.Solid(theme::GoldDarkBg));
+                    } else if (hover_side_idx_ == i) {
+                        ctx->FillRoundedRectangle(D2D1::RoundedRect(rr, 7.0f, 7.0f), gpu_.Solid(theme::BgSubCard));
+                    }
+
+                    float indent = 6.0f + std::min(nd.depth, 5) * 12.0f;
+                    float chev_x = rr.left + indent;
+                    float cy = (rr.top + rr.bottom) * 0.5f;
+                    if (nd.has_children) {
+                        auto* cb = gpu_.Solid(sel ? theme::GoldBright : theme::TextMuted);
+                        if (nd.expanded) {
+                            ctx->DrawLine(D2D1::Point2F(chev_x + 1.0f, cy - 2.0f), D2D1::Point2F(chev_x + 4.5f, cy + 2.0f), cb, 1.3f);
+                            ctx->DrawLine(D2D1::Point2F(chev_x + 4.5f, cy + 2.0f), D2D1::Point2F(chev_x + 8.0f, cy - 2.0f), cb, 1.3f);
+                        } else {
+                            ctx->DrawLine(D2D1::Point2F(chev_x + 2.5f, cy - 3.5f), D2D1::Point2F(chev_x + 6.5f, cy), cb, 1.3f);
+                            ctx->DrawLine(D2D1::Point2F(chev_x + 6.5f, cy), D2D1::Point2F(chev_x + 2.5f, cy + 3.5f), cb, 1.3f);
+                        }
+                    }
+
+                    float fx = chev_x + 12.0f;
+                    D2D1_COLOR_F fcol = sel ? theme::GoldBright : theme::TextMuted;
+                    widgets::DrawMsIcon(gpu_, ctx, fx + 6.0f, cy, 14.5f, widgets::MsIcon::Folder, fcol, false);
+
+                    gpu_.DrawTextEllipsis(nd.label, sel ? gpu_.Fonts().ui_bold.Get() : gpu_.Fonts().ui_small.Get(),
+                                          D2D1::RectF(fx + 16.0f, rr.top, rr.right - 4.0f, rr.bottom),
+                                          sel ? (theme::IsLightMode() ? theme::GoldBright : theme::GoldBright) : theme::TextSecondary);
+                }
+
+                if (max_s > 1.0f) {
+                    float bar_h = std::max(24.0f, view_h * (view_h / std::max(1.0f, static_cast<float>(folder_tree_.size()) * row_h)));
+                    float bar_y = list.top + 2.0f + (folder_tree_scroll_y_ / max_s) * (view_h - bar_h);
+                    ctx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(list.right - 5.0f, bar_y, list.right - 1.0f, bar_y + bar_h), 2.0f, 2.0f),
+                                              gpu_.Solid(Rgba(140, 140, 150, 0.28f)));
+                }
+            }
+        } else {
+            constexpr float row_h = 32.0f;
+            float view_h = std::max(1.0f, theme::RectH(list) - 4.0f);
+            float max_s = std::max(0.0f, static_cast<float>(lib_.playlists.size()) * row_h - view_h);
+            playlist_scroll_y_ = std::clamp(playlist_scroll_y_, 0.0f, max_s);
+            for (size_t i = 0; i < lib_.playlists.size(); ++i) {
+                float y = list.top + 2.0f + static_cast<float>(i) * row_h - playlist_scroll_y_;
+                if (y + row_h < list.top || y > list.bottom) continue;
+                D2D1_RECT_F rr = D2D1::RectF(list.left, y + 1.0f, list.right - 2.0f, y + row_h - 1.0f);
+                bool sel = (static_cast<int>(i) == selected_playlist_idx_);
+                bool is_fav = (i == 0 || lib_.playlists[i].is_favorites);
+                if (sel) {
+                    ctx->FillRoundedRectangle(D2D1::RoundedRect(rr, 7.0f, 7.0f), gpu_.Solid(theme::GoldDarkBg));
+                } else if (hover_side_idx_ == static_cast<int>(i)) {
+                    ctx->FillRoundedRectangle(D2D1::RoundedRect(rr, 7.0f, 7.0f), gpu_.Solid(theme::BgSubCard));
+                }
+                float cy = (rr.top + rr.bottom) * 0.5f;
+                if (is_fav) {
+                    widgets::DrawHeartIcon(gpu_, ctx, D2D1::Point2F(rr.left + 13.0f, cy), 5.0f, true, false, false);
+                } else {
+                    widgets::DrawMsIcon(gpu_, ctx, rr.left + 13.0f, cy, 14.5f, widgets::MsIcon::QueueMusic,
+                                        sel ? theme::GoldBright : theme::TextMuted, false);
+                }
+                std::wstring disp = is_fav ? T(L"お気に入り", L"Favorites") : lib_.playlists[i].name;
+                gpu_.DrawTextEllipsis(disp, sel ? gpu_.Fonts().ui_bold.Get() : gpu_.Fonts().ui_small.Get(),
+                                      D2D1::RectF(rr.left + 24.0f, rr.top, rr.right - 28.0f, rr.bottom),
+                                      sel ? (theme::IsLightMode() ? theme::Gold : theme::GoldBright) : theme::TextSecondary);
+                gpu_.DrawTextEllipsis(std::to_wstring(lib_.playlists[i].tracks.size()), gpu_.Fonts().mono_small.Get(),
+                                      D2D1::RectF(rr.right - 28.0f, rr.top, rr.right - 6.0f, rr.bottom),
+                                      theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            }
+        }
+        ctx->PopAxisAlignedClip();
+
+        // Compact Folder / Playlist Action Buttons
+        if (lib_.left_tab == 0) {
+            widgets::DrawButton(gpu_, ctx, loc(pl_side_add_rect_), T(L"+ フォルダ", L"+ Folder"),
+                                false, hover_id_ == 432, pressed_id_ == 432, true);
+            widgets::DrawButton(gpu_, ctx, loc(pl_side_del_rect_), T(L"削除", L"Remove"),
+                                false, hover_id_ == 433, pressed_id_ == 433, !selected_folder_path_.empty());
+        } else {
+            bool is_custom = (selected_playlist_idx_ >= 1 && selected_playlist_idx_ < static_cast<int>(lib_.playlists.size()));
+            bool can_up = is_custom && (selected_playlist_idx_ > 1);
+            bool can_dn = is_custom && (selected_playlist_idx_ + 1 < static_cast<int>(lib_.playlists.size()));
+            widgets::DrawButton(gpu_, ctx, loc(pl_pl_new_rect_), T(L"+ 新規", L"+ New"), false, hover_id_ == 450, pressed_id_ == 450, true);
+            widgets::DrawButton(gpu_, ctx, loc(pl_pl_ren_rect_), T(L"改名", L"Ren"),    false, hover_id_ == 451, pressed_id_ == 451, is_custom);
+            widgets::DrawButton(gpu_, ctx, loc(pl_pl_del_rect_), T(L"削除", L"Del"),    false, hover_id_ == 452, pressed_id_ == 452, is_custom);
+            widgets::DrawButton(gpu_, ctx, loc(pl_pl_up_rect_),  L"▲",                  false, hover_id_ == 453, pressed_id_ == 453, can_up);
+            widgets::DrawButton(gpu_, ctx, loc(pl_pl_dn_rect_),  L"▼",                  false, hover_id_ == 454, pressed_id_ == 454, can_dn);
+            widgets::DrawButton(gpu_, ctx, loc(pl_side_add_rect_), T(L"M3U読", L"Load"), false, hover_id_ == 432, pressed_id_ == 432, true);
+            widgets::DrawButton(gpu_, ctx, loc(pl_side_del_rect_), T(L"M3U書", L"Save"), false, hover_id_ == 433, pressed_id_ == 433, selected_playlist_idx_ >= 0);
+        }
+
+        // 5. Bottom Engine Status Card (Subtle Surface 1 pill with live dot, speed, device & Start/Stop)
+        D2D1_RECT_F st = loc(sidebar_status_rect_);
+        ctx->FillRoundedRectangle(D2D1::RoundedRect(st, 11.0f, 11.0f), gpu_.Solid(theme::BgCard));
+        ctx->DrawRoundedRectangle(D2D1::RoundedRect(st, 11.0f, 11.0f), gpu_.Solid(theme::BorderHairline), 0.9f);
+
+        D2D1_COLOR_F dot_c = theme::TextMuted;
+        if (state_kind_ == "playing") dot_c = theme::Emerald;
+        else if (state_kind_ == "waiting" || state_kind_ == "buffering" || state_kind_ == "reconnecting") dot_c = theme::Amber;
+        else if (state_kind_ == "error") dot_c = theme::CoralRed;
+
+        float dy = st.top + 16.0f;
+        if (state_kind_ == "playing") {
+            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(st.left + 15.0f, dy), 5.5f, 5.5f),
+                             gpu_.Solid(D2D1::ColorF(dot_c.r, dot_c.g, dot_c.b, 0.25f)));
+        }
+        ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(st.left + 15.0f, dy), 3.3f, 3.3f), gpu_.Solid(dot_c));
+
+        std::wstring eng_lbl = active_ ? (FormatTargetHeadline() + (active_player_session_ ? L" Direct" : L" Bridge"))
+                                       : (busy_asio_ && prefs_.input == "asio" ? T(L"ASIO 使用中", L"ASIO Busy") : status_label_);
+        gpu_.DrawTextEllipsis(eng_lbl, gpu_.Fonts().ui_xs.Get(),
+                              D2D1::RectF(st.left + 24.0f, st.top + 8.0f, st.right - 52.0f, st.top + 24.0f),
+                              theme::TextPrimary);
+
+        if (active_ && state_kind_ == "playing" && live_speed_x_ > 0.01) {
+            wchar_t spb[24];
+            std::swprintf(spb, 24, L"%.2f×", live_speed_x_);
+            gpu_.DrawTextEllipsis(spb, gpu_.Fonts().mono_small.Get(),
+                                  D2D1::RectF(st.right - 52.0f, st.top + 8.0f, st.right - 10.0f, st.top + 24.0f),
+                                  theme::GoldBright, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        }
+
+        std::wstring sub_dev = FriendlyOutputName();
+        if (prefs_.cuda) sub_dev += L" · GPU";
+        gpu_.DrawTextEllipsis(sub_dev, gpu_.Fonts().mono_small.Get(),
+                              D2D1::RectF(st.left + 12.0f, st.top + 26.0f, st.right - 10.0f, st.top + 42.0f),
+                              theme::TextMuted);
+
+        if (active_) {
+            widgets::DrawButton(gpu_, ctx, loc(stop_btn_rect_),
+                                stopping_ ? T(L"停止中…", L"Stopping…") : T(L"停止", L"Stop"),
+                                false, hover_id_ == 105, pressed_id_ == 105, true);
+        } else {
+            widgets::DrawButton(gpu_, ctx, loc(start_btn_rect_),
+                                is_ext_mode ? T(L"外部変換を開始", L"Start External") : T(L"外部入力を開始", L"Start Input"),
+                                is_ext_mode, hover_id_ == 104, pressed_id_ == 104, (!busy_asio_ || prefs_.input != "asio"));
+        }
     }
 
+    // =========================================================================
+    // Zone 3: Dedicated Full-Width Bottom Transport Bar (Apple Music / Roon Standard)
+    // =========================================================================
     void DrawFooter(ID2D1DeviceContext* ctx, float w, float h) {
         ctx->FillRectangle(D2D1::RectF(0, 0, w, h), gpu_.Solid(theme::BgHeader));
-        ctx->DrawLine(D2D1::Point2F(0, 0.5f), D2D1::Point2F(w, 0.5f), gpu_.Solid(theme::BorderSubtle), 1.0f);
+        ctx->DrawLine(D2D1::Point2F(0, 0.5f), D2D1::Point2F(w, 0.5f), gpu_.Solid(theme::BorderHairline), 1.0f);
 
         auto loc = [&](const D2D1_RECT_F& wr) {
             return D2D1::RectF(wr.left - footer_reg_.rect.left, wr.top - footer_reg_.rect.top,
                                wr.right - footer_reg_.rect.left, wr.bottom - footer_reg_.rect.top);
         };
+        const bool is_np_tab = (active_tab_ == MainTab::NowPlaying);
 
-        widgets::DrawNavTab(gpu_, ctx, loc(nav_settings_rect_), T(L"詳細設定", L"Settings"),
-                            widgets::NavIcon::Settings, active_tab_ == MainTab::Settings, hover_id_ == 100);
-        if (has_update_result_ && latest_update_.ok && latest_update_.update_available) {
-            D2D1_RECT_F sr = loc(nav_settings_rect_);
-            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sr.right - 10.0f, sr.top + 10.0f), 4.0f, 4.0f), gpu_.Solid(theme::GoldBright));
-        }
-        widgets::DrawNavTab(gpu_, ctx, loc(nav_peq_rect_), L"PEQ / DSP",
-                            widgets::NavIcon::Waveform, active_tab_ == MainTab::PeqDsp, hover_id_ == 101);
-        widgets::DrawNavTab(gpu_, ctx, loc(nav_home_rect_), L"HOME",
-                            widgets::NavIcon::Home, active_tab_ == MainTab::Home, hover_id_ == 102);
-        widgets::DrawNavTab(gpu_, ctx, loc(nav_player_rect_), L"PLAYER",
-                            widgets::NavIcon::Player, active_tab_ == MainTab::Player, hover_id_ == 103);
+        // 1. Left: Clickable Current Track Area — hidden on Now Playing so title/artist/format never duplicate!
+        if (!is_np_tab && theme::RectW(transport_track_rect_) > 10.0f) {
+            D2D1_RECT_F tr = loc(transport_track_rect_);
+            bool hov = (hover_id_ == 700);
+            if (hov) {
+                ctx->FillRoundedRectangle(D2D1::RoundedRect(tr, 9.0f, 9.0f), gpu_.Solid(theme::BgSubCard));
+            }
+            float art_s = 46.0f;
+            float ay = (tr.top + tr.bottom - art_s) * 0.5f;
+            D2D1_RECT_F ar = D2D1::RectF(tr.left + 4.0f, ay, tr.left + 4.0f + art_s, ay + art_s);
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(ar, 7.0f, 7.0f), gpu_.Solid(theme::BgOled));
+            if (current_art_bmp_ && has_now_playing_) {
+                ComPtr<ID2D1Factory> fac;
+                ctx->GetFactory(fac.GetAddressOf());
+                ComPtr<ID2D1RoundedRectangleGeometry> rgeo;
+                if (fac && SUCCEEDED(fac->CreateRoundedRectangleGeometry(D2D1::RoundedRect(ar, 7.0f, 7.0f), rgeo.GetAddressOf()))) {
+                    ctx->PushLayer(D2D1::LayerParameters(ar, rgeo.Get()), nullptr);
+                    ctx->DrawBitmap(current_art_bmp_.Get(), ar, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    ctx->PopLayer();
+                } else {
+                    ctx->DrawBitmap(current_art_bmp_.Get(), ar, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                }
+            } else {
+                D2D1_POINT_2F ac{ (ar.left + ar.right) * 0.5f, (ar.top + ar.bottom) * 0.5f };
+                ctx->DrawEllipse(D2D1::Ellipse(ac, 13.0f, 13.0f), gpu_.Solid(Rgba(255, 255, 255, 0.14f)), 1.2f);
+                ctx->FillEllipse(D2D1::Ellipse(ac, 4.0f, 4.0f), gpu_.Solid(theme::GoldOnOled));
+            }
 
-        // Center Mini-Player (replaces instruction text; click to open Fullscreen Now Playing)
-        {
+            float tx0 = ar.right + 12.0f;
+            float mid_y = (tr.top + tr.bottom) * 0.5f;
             const bool ext_act = active_ && !active_player_session_;
-            std::wstring ext_t = ext_act ? (live_input_text_.empty() ? T(L"外部入力 変換中", L"External Input Active") : live_input_text_) : L"";
-            std::wstring ext_s = ext_act ? (FormatTargetHeadline() + L" · " + FormatTargetSubline()) : L"";
-            double dur = player_dur_sec_ > 0.1 ? player_dur_sec_ : (has_now_playing_ ? now_playing_track_.duration_sec : 0.0);
-            nowplaying::DrawMiniPlayer(
-                gpu_, ctx, mini_player_layout_, footer_reg_.rect,
-                current_art_bmp_.Get(),
-                has_now_playing_, now_playing_track_,
-                ext_act, ext_t, ext_s,
-                player_is_playing_, player_pos_sec_, dur,
-                state_kind_ == "error", status_detail_,
-                now_playing_open_, hover_id_, pressed_id_, prefs_.japanese);
+            if (has_now_playing_) {
+                const std::wstring& t_line = now_playing_track_.title;
+                const std::wstring& al_line = now_playing_track_.album;
+                const std::wstring& ar_line = now_playing_track_.artist;
+                if (!al_line.empty() && !ar_line.empty()) {
+                    // 3 crisp stacked lines: Title / Album / Artist (no output format)
+                    gpu_.DrawTextEllipsis(t_line, gpu_.Fonts().ui_bold.Get(),
+                                          D2D1::RectF(tx0, tr.top + 1.0f, tr.right - 6.0f, tr.top + 19.0f),
+                                          theme::TextPrimary);
+                    gpu_.DrawTextEllipsis(al_line, gpu_.Fonts().ui_xs.Get(),
+                                          D2D1::RectF(tx0, tr.top + 19.0f, tr.right - 6.0f, tr.top + 34.0f),
+                                          theme::TextSecondary);
+                    gpu_.DrawTextEllipsis(ar_line, gpu_.Fonts().ui_xs.Get(),
+                                          D2D1::RectF(tx0, tr.top + 34.0f, tr.right - 6.0f, tr.bottom - 1.0f),
+                                          theme::TextMuted);
+                } else {
+                    std::wstring sub = !ar_line.empty() ? ar_line : al_line;
+                    gpu_.DrawTextEllipsis(t_line, gpu_.Fonts().ui_bold.Get(),
+                                          D2D1::RectF(tx0, tr.top + 6.0f, tr.right - 6.0f, mid_y + 2.0f),
+                                          theme::TextPrimary);
+                    gpu_.DrawTextEllipsis(sub, gpu_.Fonts().ui_small.Get(),
+                                          D2D1::RectF(tx0, mid_y + 1.0f, tr.right - 6.0f, tr.bottom - 5.0f),
+                                          theme::TextSecondary);
+                }
+            } else if (ext_act) {
+                std::wstring t_line = live_input_text_.empty() ? T(L"外部入力 再生中", L"External Input Active") : live_input_text_;
+                std::wstring s_line = prefs_.input == "loopback" ? T(L"WASAPI ループバック", L"WASAPI Loopback")
+                                                                 : T(L"仮想ASIO入力", L"Virtual ASIO Input");
+                gpu_.DrawTextEllipsis(t_line, gpu_.Fonts().ui_bold.Get(),
+                                      D2D1::RectF(tx0, tr.top + 6.0f, tr.right - 6.0f, mid_y + 2.0f),
+                                      theme::TextPrimary);
+                gpu_.DrawTextEllipsis(s_line, gpu_.Fonts().ui_small.Get(),
+                                      D2D1::RectF(tx0, mid_y + 1.0f, tr.right - 6.0f, tr.bottom - 5.0f),
+                                      theme::TextSecondary);
+            } else {
+                gpu_.DrawTextEllipsis(T(L"Aurallis Core Player", L"Aurallis Core Player"), gpu_.Fonts().ui_bold.Get(),
+                                      D2D1::RectF(tx0, tr.top + 6.0f, tr.right - 6.0f, mid_y + 2.0f),
+                                      theme::TextSecondary);
+                gpu_.DrawTextEllipsis(T(L"クリックで Now Playing を開く", L"Click to open Now Playing"), gpu_.Fonts().ui_small.Get(),
+                                      D2D1::RectF(tx0, mid_y + 1.0f, tr.right - 6.0f, tr.bottom - 5.0f),
+                                      theme::TextMuted);
+            }
         }
 
-        widgets::DrawButton(gpu_, ctx, loc(stop_btn_rect_),
-                            stopping_ ? T(L"停止中…", L"Stopping…") : T(L"停止", L"Stop"),
-                            false, hover_id_ == 105, pressed_id_ == 105, active_);
-        widgets::DrawButton(gpu_, ctx, loc(start_btn_rect_), T(L"開始", L"Start"),
-                            true, hover_id_ == 104, pressed_id_ == 104, !active_ && (!busy_asio_ || prefs_.input != "asio"));
+        // 2. Center: Transport Controls + Scrubbable Seekbar with Tabular Timestamps
+        bool ext_blk = active_ && !active_player_session_;
+        bool can_play = (!tracks_.empty() || has_now_playing_) && !ext_blk;
+        widgets::DrawTransportButton(gpu_, ctx, loc(player_shuffle_rect_), widgets::TransportIcon::Shuffle,
+                                     false, hover_id_ == 405, pressed_id_ == 405, true, shuffle_);
+        widgets::DrawTransportButton(gpu_, ctx, loc(player_prev_rect_), widgets::TransportIcon::Prev,
+                                     false, hover_id_ == 401, pressed_id_ == 401, can_play);
+        widgets::DrawTransportButton(gpu_, ctx, loc(player_play_rect_),
+                                     (active_player_session_ && player_is_playing_) ? widgets::TransportIcon::Pause : widgets::TransportIcon::Play,
+                                     true, hover_id_ == 402, pressed_id_ == 402, can_play);
+        widgets::DrawTransportButton(gpu_, ctx, loc(player_next_rect_), widgets::TransportIcon::Next,
+                                     false, hover_id_ == 404, pressed_id_ == 404, can_play);
+        widgets::DrawTransportButton(gpu_, ctx, loc(player_repeat_rect_),
+                                     repeat_mode_ == 2 ? widgets::TransportIcon::RepeatOne : widgets::TransportIcon::Repeat,
+                                     false, hover_id_ == 406, pressed_id_ == 406, true, repeat_mode_ != 0);
+        if (!is_np_tab && theme::RectW(player_deck_fav_rect_) > 4.0f) {
+            D2D1_RECT_F fr = loc(player_deck_fav_rect_);
+            bool fav = has_now_playing_ && IsPathFavorited(now_playing_track_.TrackId());
+            bool hov = (hover_id_ == 407);
+            if (hov) ctx->FillRoundedRectangle(D2D1::RoundedRect(fr, 8.0f, 8.0f), gpu_.Solid(theme::BgControl));
+            widgets::DrawHeartIcon(gpu_, ctx, D2D1::Point2F((fr.left + fr.right) * 0.5f, (fr.top + fr.bottom) * 0.5f),
+                                   6.2f, fav, hov && has_now_playing_, false);
+        }
+
+        D2D1_RECT_F sk = loc(player_seek_rect_);
+        double dur = player_dur_sec_ > 0.1 ? player_dur_sec_ : (has_now_playing_ ? now_playing_track_.duration_sec : 0.0);
+        double pos = EffectivePlayerPosSec();
+        widgets::DrawSeekBar(gpu_, ctx, sk, pos, dur, hover_id_ == 410, dragging_seek_);
+        gpu_.DrawTextEllipsis(TrackInfo::FormatTime(pos), gpu_.Fonts().mono_small.Get(),
+                              D2D1::RectF(sk.left - 48.0f, sk.top - 1.0f, sk.left - 6.0f, sk.bottom + 1.0f),
+                              theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        gpu_.DrawTextEllipsis(TrackInfo::FormatTime(dur), gpu_.Fonts().mono_small.Get(),
+                              D2D1::RectF(sk.right + 6.0f, sk.top - 1.0f, sk.right + 48.0f, sk.bottom + 1.0f),
+                              theme::TextMuted, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        // 3. Right: Speaker Mute Icon + Horizontal Volume Slider + Monospace dB Readout
+        {
+            D2D1_RECT_F mr = loc(transport_mute_rect_);
+            bool m_hov = (hover_id_ == 301);
+            if (m_hov) ctx->FillRoundedRectangle(D2D1::RoundedRect(mr, 7.0f, 7.0f), gpu_.Solid(theme::BgControl));
+            widgets::DrawSpeakerIcon(gpu_, ctx, (mr.left + mr.right) * 0.5f, (mr.top + mr.bottom) * 0.5f,
+                                     7.2f, muted_, muted_ ? theme::Amber : (m_hov ? theme::TextPrimary : theme::TextSecondary));
+
+            D2D1_RECT_F vr = loc(transport_vol_rect_);
+            float cy = (vr.top + vr.bottom) * 0.5f;
+            bool v_hov = (hover_id_ == 302 || dragging_transport_vol_);
+            float th = v_hov ? 5.0f : 4.0f;
+            D2D1_RECT_F track = D2D1::RectF(vr.left, cy - th * 0.5f, vr.right, cy + th * 0.5f);
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(track, th * 0.5f, th * 0.5f), gpu_.Solid(theme::KnobTrack));
+
+            float vnorm = static_cast<float>(std::clamp((prefs_.volume_db + 60.0) / 60.0, 0.0, 1.0));
+            float fx = vr.left + vnorm * theme::RectW(vr);
+            if (fx > vr.left + 1.0f) {
+                ctx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(vr.left, track.top, fx, track.bottom), th * 0.5f, th * 0.5f),
+                                          gpu_.Solid(muted_ ? theme::Amber : (v_hov ? theme::GoldBright : theme::TextPrimary)));
+            }
+            float r_th = v_hov ? 6.0f : 4.8f;
+            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fx, cy), r_th, r_th),
+                             gpu_.Solid(v_hov ? theme::GoldBright : theme::TextPrimary));
+
+            wchar_t vb[24];
+            if (muted_) std::swprintf(vb, 24, L"MUTE");
+            else std::swprintf(vb, 24, L"%.1f dB", prefs_.volume_db);
+            gpu_.DrawTextEllipsis(vb, gpu_.Fonts().mono_small.Get(),
+                                  D2D1::RectF(vr.right + 6.0f, cy - 10.0f, w - 14.0f, cy + 10.0f),
+                                  muted_ ? theme::Amber : theme::TextSecondary,
+                                  DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
     }
 
-    void DrawExclusionBanner(ID2D1DeviceContext* ctx, const D2D1_RECT_F& r, const D2D1_RECT_F& btn, bool on_home) {
-        ctx->FillRoundedRectangle(D2D1::RoundedRect(r, 8.0f, 8.0f), gpu_.Solid(theme::AmberBg));
-        ctx->DrawRoundedRectangle(D2D1::RoundedRect(r, 8.0f, 8.0f), gpu_.Solid(theme::AmberBorder), 1.0f);
-        std::wstring msg = on_home
-            ? T(L"Aurallis Core Player が再生中です。外部入力を開始するには Player を停止してください。",
-                L"Aurallis Core Player is active. Stop Player before starting external driver input.")
-            : T(L"外部ドライバ変換が稼働中です。Player で再生するには外部変換を停止してください。",
-                L"External driver conversion is active. Stop it before starting Player.");
-        gpu_.DrawTextEllipsis(msg, gpu_.Fonts().ui_med.Get(),
-                              D2D1::RectF(r.left + 14.0f, r.top, btn.left - 10.0f, r.bottom), theme::Amber);
-        widgets::DrawButton(gpu_, ctx, btn,
-                            on_home ? T(L"Player を停止", L"Stop Player") : T(L"外部変換を停止", L"Stop External"),
-                            false, hover_id_ == 110, pressed_id_ == 110, true);
+    void DrawExclusionBanner(ID2D1DeviceContext*, const D2D1_RECT_F&, const D2D1_RECT_F&, bool) {
+        // Eliminated in v2.0.2: replaced by Sidebar Source Switcher [Player | ASIO Input]
     }
 
     // =========================================================================
-    // View 1: HOME (Old-UI Side-by-Side Signal Path OLED + Spectrum + Organic Engine + Volume)
+    // View 1: HOME (Surface 1 Signal Path + Recessed OLED Spectrum + Borderless Controls + Volume)
     // =========================================================================
     void DrawHomeSignalCard(ID2D1DeviceContext* ctx, float w, float h) {
-        // Full recessed OLED chassis matching original StatusDisplayPanel
-        D2D1_ROUNDED_RECT outer = D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), 11.0f, 11.0f);
-        ctx->FillRoundedRectangle(outer, gpu_.Solid(theme::BgOled));
-        ctx->DrawRoundedRectangle(outer, gpu_.Solid(theme::BorderOled), 1.2f);
+        widgets::DrawCardFrame(gpu_, ctx, w, h, L"");
 
-        D2D1_COLOR_F state_col = (state_kind_ == "playing") ? theme::Emerald
-                               : ((state_kind_ == "error" || state_kind_ == "reconnecting") ? theme::Amber
-                               : ((state_kind_ == "waiting" || state_kind_ == "buffering") ? theme::IceBlue : theme::Gold));
-
-        // Subtle ambient top edge accent glow line
-        ctx->DrawLine(D2D1::Point2F(18.0f, 1.5f), D2D1::Point2F(w - 18.0f, 1.5f),
-                      gpu_.Solid(D2D1::ColorF(state_col.r, state_col.g, state_col.b, 0.65f)), 1.6f);
-
-        float pad_x = 18.0f;
-        float pad_t = 10.0f;
+        float pad_x = 20.0f;
+        float pad_t = 14.0f;
         float inner_w = std::max(180.0f, w - pad_x * 2.0f);
 
-        // Row 1: SIGNAL PATH caption + explicit 64-bit / 106-bit precision badge + live conversion speed pill (or status detail)
         const bool pre_106 = (dsp_.dsp_precision >= 106);
         const bool fir_106 = (prefs_.one_filter.find("-106bit") != std::string::npos);
         const bool any_106 = pre_106 || fir_106;
         gpu_.DrawTextEllipsis(L"SIGNAL PATH", gpu_.Fonts().mono_small.Get(),
-                              D2D1::RectF(pad_x, pad_t, pad_x + 92.0f, pad_t + 20.0f), theme::TextOnOledMuted);
+                              D2D1::RectF(pad_x, pad_t, pad_x + 90.0f, pad_t + 20.0f), theme::TextMuted);
         {
             const std::wstring prec_lbl = (pre_106 && fir_106) ? L"106-bit FULL"
                                         : (pre_106 ? L"106-bit Pre-DSP"
                                         : (fir_106 ? L"106-bit FIR" : L"64-bit FP64"));
-            const float bw = (pre_106 && !fir_106) ? 108.0f : (any_106 ? 92.0f : 84.0f);
-            D2D1_RECT_F bp = D2D1::RectF(pad_x + 92.0f, pad_t, pad_x + 92.0f + bw, pad_t + 19.0f);
-            D2D1_COLOR_F bg = any_106
-                ? (theme::IsLightMode() ? Rgba(212, 175, 55, 0.16f) : Rgba(236, 198, 92, 0.16f))
-                : (theme::IsLightMode() ? Rgba(15, 23, 42, 0.06f) : Rgba(148, 163, 184, 0.10f));
-            D2D1_COLOR_F bd = any_106
-                ? D2D1::ColorF(theme::GoldOnOled.r, theme::GoldOnOled.g, theme::GoldOnOled.b, 0.62f)
-                : (theme::IsLightMode() ? Rgba(148, 163, 184, 0.35f) : Rgba(148, 163, 184, 0.22f));
-            D2D1_COLOR_F fg = any_106 ? theme::GoldOnOled : theme::TextOnOledMuted;
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(bp, 9.5f, 9.5f), gpu_.Solid(bg));
-            ctx->DrawRoundedRectangle(D2D1::RoundedRect(bp, 9.5f, 9.5f), gpu_.Solid(bd), 1.0f);
-            gpu_.DrawTextEllipsis(prec_lbl, gpu_.Fonts().mono_small.Get(), bp, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+            const float bw = (pre_106 && !fir_106) ? 108.0f : (any_106 ? 94.0f : 84.0f);
+            D2D1_RECT_F bp = D2D1::RectF(pad_x + 92.0f, pad_t, pad_x + 92.0f + bw, pad_t + 20.0f);
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(bp, 6.0f, 6.0f),
+                                      gpu_.Solid(any_106 ? theme::GoldDarkBg : theme::BgSubCard));
+            gpu_.DrawTextEllipsis(prec_lbl, gpu_.Fonts().mono_small.Get(), bp,
+                                  any_106 ? theme::GoldBright : theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         if (active_ && state_kind_ == "playing" && live_speed_x_ > 0.01) {
             wchar_t sb[48];
-            std::swprintf(sb, 48, L"%ls %.2fx", prefs_.japanese ? L"変換速度" : L"SPEED", live_speed_x_);
-            D2D1_COLOR_F sc = (live_speed_x_ >= 1.25) ? theme::Emerald : (live_speed_x_ >= 1.05 ? theme::GoldOnOled : theme::Amber);
-            D2D1_RECT_F pr = D2D1::RectF(w - pad_x - 126.0f, pad_t - 1.0f, w - pad_x, pad_t + 21.0f);
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(pr, 11.0f, 11.0f), gpu_.Solid(theme::EmeraldBg));
-            ctx->DrawRoundedRectangle(D2D1::RoundedRect(pr, 11.0f, 11.0f), gpu_.Solid(D2D1::ColorF(sc.r, sc.g, sc.b, 0.55f)), 1.0f);
-            gpu_.DrawTextEllipsis(sb, gpu_.Fonts().mono_small.Get(), pr, sc, DWRITE_TEXT_ALIGNMENT_CENTER);
+            std::swprintf(sb, 48, L"● %.2f× Realtime", live_speed_x_);
+            D2D1_COLOR_F sc = (live_speed_x_ >= 1.25) ? theme::Emerald : (live_speed_x_ >= 1.05 ? theme::GoldBright : theme::Amber);
+            gpu_.DrawTextEllipsis(sb, gpu_.Fonts().mono_small.Get(),
+                                  D2D1::RectF(w - pad_x - 148.0f, pad_t, w - pad_x, pad_t + 20.0f),
+                                  sc, DWRITE_TEXT_ALIGNMENT_TRAILING);
         } else {
             gpu_.DrawTextEllipsis(status_detail_, gpu_.Fonts().ui_small.Get(),
                                   D2D1::RectF(pad_x + 206.0f, pad_t, w - pad_x, pad_t + 20.0f),
-                                  state_kind_ == "error" ? theme::Amber : theme::TextOnOledSecondary,
+                                  state_kind_ == "error" ? theme::Amber : theme::TextMuted,
                                   DWRITE_TEXT_ALIGNMENT_TRAILING);
         }
 
-        // Bottom 2x2 telemetry strip geometry
         float tele_h = 84.0f;
         float strip_y = std::max(pad_t + 96.0f, h - tele_h);
 
-        // Row 2: Hero Side-by-Side Signal Path (INPUT SOURCE  →  MASTER OUTPUT)
-        std::wstring in_badge = L"VIRTUAL DRIVER";
+        std::wstring in_badge = L"Virtual ASIO";
         std::wstring in_detail = T(L"Aurallis Core（ビットパーフェクト）", L"Aurallis Core (Bit-Perfect)");
         if (active_ && active_player_session_) {
-            in_badge = L"AURALLIS CORE PLAYER";
+            in_badge = L"Aurallis Player";
             in_detail = live_input_text_.empty()
                 ? (pre_106 ? T(L"106-bit ダイレクト再生", L"106-bit Direct Playback")
                            : T(L"FP64 ダイレクト再生", L"FP64 Direct Playback"))
@@ -1710,54 +2313,46 @@ private:
             in_detail = prefs_.input == "asio" ? T(L"Aurallis Core 仮想ドライバ", L"Aurallis Core Virtual Driver")
                                                : T(L"WASAPI ループバック", L"WASAPI Loopback");
         } else if (prefs_.input == "loopback") {
-            in_badge = L"WASAPI LOOPBACK";
+            in_badge = L"WASAPI Loopback";
             in_detail = T(L"Windows 既定の再生先", L"Windows Default Playback");
         }
 
-        float avail_top = pad_t + 24.0f;
-        float hero_h = 68.0f;
-        float hero_y = avail_top + std::max(0.0f, (strip_y - avail_top - hero_h) * 0.5f);
+        float avail_top = pad_t + 26.0f;
+        float hero_h = 70.0f;
+        float hero_y = avail_top + std::max(0.0f, (strip_y - avail_top - hero_h) * 0.48f);
 
-        float arrow_w = 36.0f;
+        float arrow_w = 34.0f;
         float arrow_gap = 12.0f;
         float left_w = std::max(130.0f, (inner_w - arrow_w - arrow_gap * 2.0f) * 0.44f);
         float arrow_x = pad_x + left_w + arrow_gap;
         float right_x = arrow_x + arrow_w + arrow_gap;
         float right_w = std::max(130.0f, w - pad_x - right_x);
 
-        // Left: INPUT SOURCE
-        gpu_.DrawTextEllipsis(L"INPUT SOURCE", gpu_.Fonts().mono_small.Get(),
-                              D2D1::RectF(pad_x, hero_y, pad_x + left_w, hero_y + 15.0f), theme::TextOnOledMuted);
+        gpu_.DrawTextEllipsis(L"INPUT", gpu_.Fonts().mono_small.Get(),
+                              D2D1::RectF(pad_x, hero_y, pad_x + left_w, hero_y + 15.0f), theme::TextMuted);
         gpu_.DrawTextEllipsis(in_badge, gpu_.Fonts().display_big.Get(),
-                              D2D1::RectF(pad_x, hero_y + 16.0f, pad_x + left_w, hero_y + 48.0f), theme::TextOnOledPrimary);
+                              D2D1::RectF(pad_x, hero_y + 16.0f, pad_x + left_w, hero_y + 48.0f), theme::TextPrimary);
         gpu_.DrawTextEllipsis(in_detail, gpu_.Fonts().ui_small.Get(),
-                              D2D1::RectF(pad_x, hero_y + 49.0f, pad_x + left_w, hero_y + 66.0f), theme::TextOnOledSecondary);
+                              D2D1::RectF(pad_x, hero_y + 50.0f, pad_x + left_w, hero_y + 67.0f), theme::TextSecondary);
 
-        // Center: Vector Arrow ->
         float ay = hero_y + 32.0f;
-        D2D1_COLOR_F acol = (state_kind_ == "playing") ? theme::Emerald : theme::GoldOnOled;
-        auto* ab = gpu_.Solid(acol);
-        ctx->DrawLine(D2D1::Point2F(arrow_x, ay), D2D1::Point2F(arrow_x + arrow_w - 3.0f, ay), ab, 2.1f);
-        ctx->DrawLine(D2D1::Point2F(arrow_x + arrow_w - 10.0f, ay - 6.0f), D2D1::Point2F(arrow_x + arrow_w - 2.0f, ay), ab, 2.1f);
-        ctx->DrawLine(D2D1::Point2F(arrow_x + arrow_w - 10.0f, ay + 6.0f), D2D1::Point2F(arrow_x + arrow_w - 2.0f, ay), ab, 2.1f);
+        auto* ab = gpu_.Solid(theme::Gold);
+        ctx->DrawLine(D2D1::Point2F(arrow_x, ay), D2D1::Point2F(arrow_x + arrow_w - 3.0f, ay), ab, 1.8f);
+        ctx->DrawLine(D2D1::Point2F(arrow_x + arrow_w - 9.0f, ay - 5.5f), D2D1::Point2F(arrow_x + arrow_w - 2.0f, ay), ab, 1.8f);
+        ctx->DrawLine(D2D1::Point2F(arrow_x + arrow_w - 9.0f, ay + 5.5f), D2D1::Point2F(arrow_x + arrow_w - 2.0f, ay), ab, 1.8f);
 
-        // Right: MASTER OUTPUT (DSD256 / PCM 768 kHz)
         gpu_.DrawTextEllipsis(L"MASTER OUTPUT", gpu_.Fonts().mono_small.Get(),
-                              D2D1::RectF(right_x, hero_y, right_x + right_w, hero_y + 15.0f), theme::TextOnOledMuted);
-        D2D1_COLOR_F out_c = (state_kind_ == "playing") ? theme::Emerald : (state_kind_ == "error" ? theme::Amber : theme::GoldOnOled);
+                              D2D1::RectF(right_x, hero_y, right_x + right_w, hero_y + 15.0f), theme::TextMuted);
+        D2D1_COLOR_F out_c = (state_kind_ == "error") ? theme::Amber : theme::GoldBright;
         gpu_.DrawTextEllipsis(FormatTargetHeadline(), gpu_.Fonts().display_hero.Get(),
-                              D2D1::RectF(right_x, hero_y + 13.0f, right_x + right_w, hero_y + 49.0f), out_c);
+                              D2D1::RectF(right_x, hero_y + 12.0f, right_x + right_w, hero_y + 49.0f), out_c);
         gpu_.DrawTextEllipsis(FormatTargetSubline(), gpu_.Fonts().ui_small.Get(),
-                              D2D1::RectF(right_x, hero_y + 49.0f, right_x + right_w, hero_y + 66.0f), theme::TextOnOledSecondary);
+                              D2D1::RectF(right_x, hero_y + 50.0f, right_x + right_w, hero_y + 67.0f), theme::TextSecondary);
 
-        // Row 3: 2x2 Telemetry Grid matching original StatusDisplayPanel
-        D2D1_COLOR_F div_c = theme::IsLightMode() ? Rgba(198, 212, 232, 0.72f) : Rgba(26, 35, 50);
-        ctx->DrawLine(D2D1::Point2F(14.0f, strip_y), D2D1::Point2F(w - 14.0f, strip_y), gpu_.Solid(div_c), 1.0f);
+        ctx->DrawLine(D2D1::Point2F(pad_x, strip_y), D2D1::Point2F(w - pad_x, strip_y), gpu_.Solid(theme::BorderHairline), 1.0f);
 
-        float col_gap = 18.0f;
+        float col_gap = 20.0f;
         float col_w = std::max(80.0f, (inner_w - col_gap) * 0.5f);
-        float vdiv_x = pad_x + col_w + col_gap * 0.5f;
-        ctx->DrawLine(D2D1::Point2F(vdiv_x, strip_y + 8.0f), D2D1::Point2F(vdiv_x, h - 10.0f), gpu_.Solid(div_c), 1.0f);
 
         const std::wstring fir_prec_w = fir_106 ? L"106-bit" : L"FP64";
         std::wstring backend = (!live_backend_.empty() && active_)
@@ -1778,13 +2373,12 @@ private:
             int col = i % 2;
             int row = i / 2;
             float tx = pad_x + col * (col_w + col_gap);
-            float ty = strip_y + 7.0f + row * row_h;
+            float ty = strip_y + 8.0f + row * row_h;
             gpu_.DrawTextEllipsis(labels[i], gpu_.Fonts().mono_small.Get(),
-                                  D2D1::RectF(tx, ty, tx + col_w, ty + 14.0f), theme::TextOnOledMuted);
-            const bool hl = (i == 3 && (pre_106 || prefs_.IsAmpActive() || !pre_sum.empty())) || (i == 1 && fir_106);
+                                  D2D1::RectF(tx, ty, tx + col_w, ty + 14.0f), theme::TextMuted);
             gpu_.DrawTextEllipsis(vals[i], gpu_.Fonts().ui_small.Get(),
                                   D2D1::RectF(tx, ty + 14.0f, tx + col_w, ty + 32.0f),
-                                  hl ? theme::GoldOnOled : theme::TextOnOledPrimary);
+                                  (i == 0 || i == 1) ? theme::TextPrimary : theme::TextSecondary);
         }
     }
 
@@ -1796,21 +2390,14 @@ private:
                                wr.right - home_controls_reg_.rect.left, wr.bottom - home_controls_reg_.rect.top);
         };
 
-        // Header: [i] info button + [かんたん | 高度] segmented pill
         widgets::DrawInfoButton(gpu_, ctx, loc(info_sc_rect_), hover_id_ == 810, pressed_id_ == 810);
-        auto draw_seg = [&](const D2D1_RECT_F& r, const std::wstring& txt, bool sel, bool hov, bool left_half, bool right_half) {
-            D2D1_COLOR_F bg = sel ? theme::GoldDarkBg : (hov ? theme::BgControlHov : theme::BgControl);
-            D2D1_COLOR_F bd = sel ? theme::Gold : (hov ? theme::GoldDim : theme::BorderControl);
-            D2D1_COLOR_F fg = sel ? theme::GoldBright : (hov ? theme::TextPrimary : theme::TextSecondary);
-            float rad = (left_half || right_half) ? 5.0f : 6.0f;
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), gpu_.Solid(bg));
-            ctx->DrawRoundedRectangle(D2D1::RoundedRect(r, rad, rad), gpu_.Solid(bd), sel ? 1.15f : 0.9f);
-            gpu_.DrawTextEllipsis(txt, sel ? gpu_.Fonts().ui_bold.Get() : gpu_.Fonts().ui_xs.Get(),
-                                  theme::PadRect(r, 4.0f, 0.0f, 4.0f, 0.0f), fg,
-                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        };
-        draw_seg(loc(sc_mode_easy_rect_), T(L"かんたん", L"Easy"), prefs_.sound_control_mode == 0, hover_id_ == 800, true, false);
-        draw_seg(loc(sc_mode_adv_rect_),  T(L"高度", L"Adv"),      prefs_.sound_control_mode == 1, hover_id_ == 801, false, true);
+        {
+            D2D1_RECT_F e_r = loc(sc_mode_easy_rect_);
+            D2D1_RECT_F a_r = loc(sc_mode_adv_rect_);
+            widgets::DrawSegmentedContainer(gpu_, ctx, D2D1::RectF(e_r.left - 2.5f, e_r.top - 2.5f, a_r.right + 2.5f, a_r.bottom + 2.5f), 8.0f);
+            widgets::DrawSegmentedItem(gpu_, ctx, e_r, T(L"かんたん", L"Easy"), prefs_.sound_control_mode == 0, hover_id_ == 800, true, false);
+            widgets::DrawSegmentedItem(gpu_, ctx, a_r, T(L"高度", L"Adv"),      prefs_.sound_control_mode == 1, hover_id_ == 801, true, false);
+        }
 
         for (const auto& t : combos_) {
             if (t.id >= CMB_MODE && t.id <= CMB_MOD) {
@@ -1820,30 +2407,21 @@ private:
         }
 
         if (prefs_.sound_control_mode == 0) {
-            // Easy mode controls: System Load (Low / Mid / High) + Sound Character (4 presets) + Applied Summary
             D2D1_RECT_F l0 = loc(easy_load_rects_[0]);
             D2D1_RECT_F l2 = loc(easy_load_rects_[2]);
             gpu_.DrawTextEllipsis(T(L"システム負荷（処理精度）", L"System Load (Precision)"),
                                   gpu_.Fonts().ui_small.Get(),
                                   D2D1::RectF(l0.left, l0.top - 19.0f, l2.right, l0.top - 1.0f),
                                   theme::TextSecondary);
+            widgets::DrawSegmentedContainer(gpu_, ctx, D2D1::RectF(l0.left - 2.5f, l0.top - 2.5f, l2.right + 2.5f, l0.bottom + 2.5f), 9.0f);
             const std::wstring load_labels[3] = {
                 T(L"低（軽快）", L"Low (Light)"),
                 T(L"中（おすすめ）", L"Mid (Rec.)"),
                 T(L"高（高精度）", L"High (Ultra)")
             };
             for (int i = 0; i < 3; ++i) {
-                bool sel = (prefs_.easy_load_level == i);
-                bool hov = (hover_id_ == 802 + i);
-                D2D1_RECT_F sr = loc(easy_load_rects_[i]);
-                D2D1_COLOR_F bg = sel ? theme::GoldDarkBg : (hov ? theme::BgControlHov : theme::BgControl);
-                D2D1_COLOR_F bd = sel ? theme::Gold : (hov ? theme::GoldDim : theme::BorderControl);
-                D2D1_COLOR_F fg = sel ? theme::GoldBright : (hov ? theme::TextPrimary : theme::TextSecondary);
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(sr, 7.0f, 7.0f), gpu_.Solid(bg));
-                ctx->DrawRoundedRectangle(D2D1::RoundedRect(sr, 7.0f, 7.0f), gpu_.Solid(bd), sel ? 1.25f : 0.9f);
-                gpu_.DrawTextEllipsis(load_labels[i], sel ? gpu_.Fonts().ui_bold.Get() : gpu_.Fonts().ui_small.Get(),
-                                      theme::PadRect(sr, 4.0f, 0.0f, 4.0f, 0.0f), fg,
-                                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                widgets::DrawSegmentedItem(gpu_, ctx, loc(easy_load_rects_[i]), load_labels[i],
+                                           prefs_.easy_load_level == i, hover_id_ == 802 + i, true, false);
             }
 
             D2D1_RECT_F s0 = loc(easy_style_rects_[0]);
@@ -1868,22 +2446,22 @@ private:
                 bool sel = (prefs_.easy_sound_preset == i);
                 bool hov = (hover_id_ == 805 + i);
                 D2D1_RECT_F sr = loc(easy_style_rects_[i]);
-                D2D1_COLOR_F bg = sel ? theme::GoldDarkBg : (hov ? theme::BgControlHov : theme::BgControl);
-                D2D1_COLOR_F bd = sel ? theme::Gold : (hov ? theme::GoldDim : theme::BorderControl);
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(sr, 7.0f, 7.0f), gpu_.Solid(bg));
-                ctx->DrawRoundedRectangle(D2D1::RoundedRect(sr, 7.0f, 7.0f), gpu_.Solid(bd), sel ? 1.25f : 0.9f);
+                D2D1_COLOR_F bg = sel ? theme::GoldDarkBg : (hov ? theme::BgControl : theme::BgSubCard);
+                ctx->FillRoundedRectangle(D2D1::RoundedRect(sr, 10.0f, 10.0f), gpu_.Solid(bg));
+                if (sel) {
+                    ctx->DrawRoundedRectangle(D2D1::RoundedRect(sr, 10.0f, 10.0f), gpu_.Solid(theme::BorderFocus), 1.0f);
+                }
                 float mid_y = (sr.top + sr.bottom) * 0.5f;
                 gpu_.DrawTextEllipsis(style_titles[i], sel ? gpu_.Fonts().ui_bold.Get() : gpu_.Fonts().ui_small.Get(),
-                                      D2D1::RectF(sr.left + 8.0f, sr.top + 2.0f, sr.right - 8.0f, mid_y + 1.0f),
+                                      D2D1::RectF(sr.left + 10.0f, sr.top + 3.0f, sr.right - 8.0f, mid_y + 1.0f),
                                       sel ? theme::GoldBright : theme::TextPrimary);
                 gpu_.DrawTextEllipsis(style_subs[i], gpu_.Fonts().ui_xs.Get(),
-                                      D2D1::RectF(sr.left + 8.0f, mid_y, sr.right - 8.0f, sr.bottom - 2.0f),
-                                      sel ? theme::Gold : theme::TextMuted);
+                                      D2D1::RectF(sr.left + 10.0f, mid_y, sr.right - 8.0f, sr.bottom - 3.0f),
+                                      theme::TextSecondary);
             }
 
             D2D1_RECT_F sumr = loc(easy_summary_rect_);
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(sumr, 7.0f, 7.0f), gpu_.Solid(theme::BgSubCard));
-            ctx->DrawRoundedRectangle(D2D1::RoundedRect(sumr, 7.0f, 7.0f), gpu_.Solid(theme::BorderSubtle), 0.9f);
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(sumr, 10.0f, 10.0f), gpu_.Solid(theme::BgSubCard));
             float tx_r = loc(info_one_rect_).left - 6.0f;
             float smid = (sumr.top + sumr.bottom) * 0.5f;
             gpu_.DrawTextEllipsis(T(L"フィルター: ", L"Filter: ") + theme::Utf8ToWide(prefs_.one_filter),
@@ -1900,22 +2478,19 @@ private:
             widgets::DrawButton(gpu_, ctx, loc(easy_reset_rect_), T(L"おすすめに戻す", L"Recommended"),
                                 false, hover_id_ == 809, pressed_id_ == 809, !stopping_);
         } else {
-            // Advanced mode per-control [i] info buttons for selected 1x filter, Nx filter, and Modulator/Shaper
             widgets::DrawInfoButton(gpu_, ctx, loc(info_one_rect_), hover_id_ == 813, pressed_id_ == 813);
             widgets::DrawInfoButton(gpu_, ctx, loc(info_nx_rect_),  hover_id_ == 814, pressed_id_ == 814);
             widgets::DrawInfoButton(gpu_, ctx, loc(info_mod_rect_), hover_id_ == 815, pressed_id_ == 815);
         }
 
-        // Embedded Aurallis Organic Engine Deck
+        // Embedded Aurallis Organic Engine Sub-Surface (Surface 2 — ZERO nested outline box!)
         D2D1_RECT_F dr = loc(amp_deck_rect_);
         bool amp_lit = prefs_.IsAmpActive();
-        D2D1_ROUNDED_RECT drr = D2D1::RoundedRect(D2D1::RectF(dr.left + 0.5f, dr.top + 0.5f, dr.right - 0.5f, dr.bottom - 0.5f), 9.0f, 9.0f);
-        ctx->FillRoundedRectangle(drr, gpu_.Solid(theme::BgSubCard));
-        ctx->DrawRoundedRectangle(drr, gpu_.Solid(amp_lit ? D2D1::ColorF(theme::Gold.r, theme::Gold.g, theme::Gold.b, 0.65f) : theme::BorderSubtle), 1.0f);
+        ctx->FillRoundedRectangle(D2D1::RoundedRect(dr, 12.0f, 12.0f), gpu_.Solid(theme::BgSubCard));
 
         gpu_.DrawTextEllipsis(L"Aurallis Organic Engine", gpu_.Fonts().ui_bold.Get(),
-                              D2D1::RectF(dr.left + 12.0f, dr.top + 8.0f, loc(info_amp_rect_).left - 6.0f, dr.top + 30.0f),
-                              amp_lit ? theme::GoldBright : theme::TextPrimary);
+                              D2D1::RectF(dr.left + 14.0f, dr.top + 8.0f, loc(info_amp_rect_).left - 6.0f, dr.top + 30.0f),
+                              theme::TextPrimary);
         widgets::DrawInfoButton(gpu_, ctx, loc(info_amp_rect_), hover_id_ == 811, pressed_id_ == 811);
 
         if (prefs_.sound_control_mode != 0) {
@@ -1925,7 +2500,7 @@ private:
         }
         widgets::DrawPillToggle(gpu_, ctx, loc(amp_power_rect_),
                                 prefs_.amp_enabled ? L"ON" : L"OFF",
-                                prefs_.amp_enabled, hover_id_ == 120, !stopping_, theme::Amber);
+                                prefs_.amp_enabled, hover_id_ == 120, !stopping_, theme::Gold);
 
         auto prof = organic::GetProfile(prefs_.amp_mode);
         float int_boost = std::clamp(0.75f + 0.15f * (prefs_.amp_intensity / 100.0f), 0.75f, 1.25f);
@@ -1942,28 +2517,19 @@ private:
         }
         gpu_.DrawTextEllipsis(T(L"強度", L"Strength"), gpu_.Fonts().ui_small.Get(),
                               loc(amp_int_label_rect_), theme::TextSecondary);
-        const std::wstring int_labels[3] = { T(L"標準", L"1x"), T(L"強", L"2x"), T(L"超強", L"3x") };
-        for (int si = 0; si < 3; ++si) {
-            bool sel = (si == 0 && prefs_.amp_intensity < 150) ||
-                       (si == 1 && prefs_.amp_intensity >= 150 && prefs_.amp_intensity < 250) ||
-                       (si == 2 && prefs_.amp_intensity >= 250);
-            bool hov = (hover_id_ == 123 + si);
-            D2D1_RECT_F sr = loc(amp_int_rects_[si]);
-            D2D1_ROUNDED_RECT srr = D2D1::RoundedRect(D2D1::RectF(sr.left + 0.5f, sr.top + 0.5f, sr.right - 0.5f, sr.bottom - 0.5f), 6.0f, 6.0f);
-            D2D1_COLOR_F accent = (si == 2) ? theme::Amber : theme::Gold;
-            D2D1_COLOR_F bg = sel
-                ? (prefs_.amp_enabled ? D2D1::ColorF(accent.r, accent.g, accent.b, theme::IsLightMode() ? 0.22f : 0.24f)
-                                      : D2D1::ColorF(accent.r, accent.g, accent.b, theme::IsLightMode() ? 0.12f : 0.11f))
-                : (hov ? theme::BgControlHov : theme::BgControl);
-            D2D1_COLOR_F bd = sel
-                ? (prefs_.amp_enabled ? accent : D2D1::ColorF(accent.r, accent.g, accent.b, 0.55f))
-                : (hov ? theme::Gold : theme::BorderControl);
-            D2D1_COLOR_F fg = sel
-                ? (prefs_.amp_enabled ? theme::GoldBright : theme::TextPrimary)
-                : (hov ? theme::TextPrimary : theme::TextSecondary);
-            ctx->FillRoundedRectangle(srr, gpu_.Solid(bg));
-            ctx->DrawRoundedRectangle(srr, gpu_.Solid(bd), sel ? 1.15f : 0.9f);
-            gpu_.DrawTextEllipsis(int_labels[si], gpu_.Fonts().ui_small.Get(), sr, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+        {
+            D2D1_RECT_F s0 = loc(amp_int_rects_[0]);
+            D2D1_RECT_F s2 = loc(amp_int_rects_[2]);
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(s0.left - 2.0f, s0.top - 2.0f, s2.right + 2.0f, s0.bottom + 2.0f), 8.0f, 8.0f),
+                                      gpu_.Solid(theme::BgCard));
+            const std::wstring int_labels[3] = { T(L"標準", L"1x"), T(L"強", L"2x"), T(L"超強", L"3x") };
+            for (int si = 0; si < 3; ++si) {
+                bool sel = (si == 0 && prefs_.amp_intensity < 150) ||
+                           (si == 1 && prefs_.amp_intensity >= 150 && prefs_.amp_intensity < 250) ||
+                           (si == 2 && prefs_.amp_intensity >= 250);
+                widgets::DrawSegmentedItem(gpu_, ctx, loc(amp_int_rects_[si]), int_labels[si],
+                                           sel, hover_id_ == 123 + si, !stopping_, sel && prefs_.amp_enabled);
+            }
         }
 
         if (prefs_.sound_control_mode == 0) {
@@ -1989,7 +2555,7 @@ private:
             sp.enabled = kb.enabled;
             sp.hovered = (hover_knob_id_ == kb.id);
             sp.dragging = (drag_knob_id_ == kb.id);
-            sp.accent = theme::Gold;
+            sp.highlight_accent = false;
             int val = (kb.id == KNOB_AMP_DRIVE) ? prefs_.amp_drive : (kb.id == KNOB_AMP_IRON ? prefs_.amp_iron : prefs_.amp_harmonic);
             sp.norm = val / 100.0;
             sp.default_norm = kb.def_val / 100.0;
@@ -2054,24 +2620,16 @@ private:
                               norm_on ? theme::TextPrimary : theme::TextMuted);
         widgets::DrawPillToggle(gpu_, ctx, tg, norm_on ? L"ON" : L"OFF", norm_on, hover_id_ == 310, true, theme::Gold);
 
-        // Quiet 2-mode segmented pills: Per-Track (Player only) vs Always (Real-Time)
-        auto draw_subtle_mode = [&](const D2D1_RECT_F& r, const std::wstring& txt, bool sel, bool hov) {
-            D2D1_COLOR_F bg = sel
-                ? (theme::IsLightMode() ? Rgba(236, 224, 192, 0.42f) : Rgba(214, 179, 106, 0.14f))
-                : (hov ? theme::BgControlHov : theme::BgControl);
-            D2D1_COLOR_F bd = sel
-                ? D2D1::ColorF(theme::Gold.r, theme::Gold.g, theme::Gold.b, 0.55f)
-                : theme::BorderSubtle;
-            D2D1_COLOR_F fg = sel ? theme::TextPrimary : (norm_on ? theme::TextSecondary : theme::TextMuted);
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(r, 5.0f, 5.0f), gpu_.Solid(bg));
-            ctx->DrawRoundedRectangle(D2D1::RoundedRect(r, 5.0f, 5.0f), gpu_.Solid(bd), 0.9f);
-            gpu_.DrawTextEllipsis(txt, gpu_.Fonts().ui_xs.Get(), theme::PadRect(r, 4.0f, 0.0f, 4.0f, 0.0f), fg,
-                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        };
-        draw_subtle_mode(loc(home_norm_mode0_rect_), T(L"曲ごと (Playerのみ)", L"Per-Track (Player)"),
-                         norm_on && dsp_.loudness_norm_mode == 0, hover_id_ == 311);
-        draw_subtle_mode(loc(home_norm_mode1_rect_), T(L"常に調整", L"Always"),
-                         norm_on && dsp_.loudness_norm_mode == 1, hover_id_ == 312);
+        // Apple HIG 2-mode segmented pills: Per-Track (Player only) vs Always (Real-Time)
+        {
+            D2D1_RECT_F m0 = loc(home_norm_mode0_rect_);
+            D2D1_RECT_F m1 = loc(home_norm_mode1_rect_);
+            widgets::DrawSegmentedContainer(gpu_, ctx, D2D1::RectF(m0.left - 2.5f, m0.top - 2.5f, m1.right + 2.5f, m1.bottom + 2.5f), 8.0f);
+            widgets::DrawSegmentedItem(gpu_, ctx, m0, T(L"曲ごと (Playerのみ)", L"Per-Track (Player)"),
+                                       norm_on && dsp_.loudness_norm_mode == 0, hover_id_ == 311, true, norm_on && dsp_.loudness_norm_mode == 0);
+            widgets::DrawSegmentedItem(gpu_, ctx, m1, T(L"常に調整", L"Always"),
+                                       norm_on && dsp_.loudness_norm_mode == 1, hover_id_ == 312, true, norm_on && dsp_.loudness_norm_mode == 1);
+        }
 
         // Minimalist Horizontal LUFS Seekbar (-23 .. -10 LUFS, default -16 LUFS)
         D2D1_RECT_F sr = loc(home_norm_slider_rect_);
@@ -2140,13 +2698,11 @@ private:
     }
 
     // =========================================================================
-    // View 2: PEQ / DSP (Spatial Audio v2 + 12-Band PEQ + Stage + Loudness + Conv)
+    // View 2: PEQ / DSP (Strict Single-Accent Pro Console: Neutral Monochrome + Gold Active)
     // =========================================================================
     void DrawDspSpatialCard(ID2D1DeviceContext* ctx, float w, float h) {
         bool sp_on = dsp_.HasActiveSpatial();
-        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), 10.0f, 10.0f);
-        ctx->FillRoundedRectangle(rr, gpu_.Solid(theme::BgCard));
-        ctx->DrawRoundedRectangle(rr, gpu_.Solid(sp_on ? D2D1::ColorF(theme::Gold.r, theme::Gold.g, theme::Gold.b, 0.55f) : theme::BorderSubtle), 1.0f);
+        widgets::DrawCardFrame(gpu_, ctx, w, h, L"");
 
         auto loc = [&](const D2D1_RECT_F& wr) {
             return D2D1::RectF(wr.left - dsp_spatial_reg_.rect.left, wr.top - dsp_spatial_reg_.rect.top,
@@ -2156,11 +2712,11 @@ private:
         D2D1_RECT_F sp_pw = loc(sp_power_rect_);
         D2D1_RECT_F sp_or = loc(sp_order_rect_);
         widgets::DrawPillToggle(gpu_, ctx, sp_pw, sp_on ? L"ON" : L"OFF", sp_on, hover_id_ == 600, true, theme::Gold);
-        gpu_.DrawTextEllipsis(L"SPATIAL AUDIO", gpu_.Fonts().card_title.Get(),
-                              D2D1::RectF(sp_pw.right + 8.0f, sp_pw.top, sp_or.left - 6.0f, sp_pw.bottom), theme::TextPrimary);
-        widgets::DrawPillToggle(gpu_, ctx, sp_or,
-                                dsp_.spatial_before_peq ? T(L"空間→PEQ", L"Sp→PEQ") : T(L"PEQ→空間", L"PEQ→Sp"),
-                                true, hover_id_ == 601, true, dsp_.spatial_before_peq ? theme::IceBlue : theme::Amber, false);
+        gpu_.DrawTextEllipsis(L"Spatial Audio", gpu_.Fonts().card_title.Get(),
+                              D2D1::RectF(sp_pw.right + 10.0f, sp_pw.top, sp_or.left - 6.0f, sp_pw.bottom), theme::TextPrimary);
+        widgets::DrawButton(gpu_, ctx, sp_or,
+                            dsp_.spatial_before_peq ? T(L"空間→PEQ", L"Sp→PEQ") : T(L"PEQ→空間", L"PEQ→Sp"),
+                            false, hover_id_ == 601, pressed_id_ == 601, true, false);
 
         for (const auto& t : combos_) {
             if (t.id == CMB_SPATIAL_PRESET || t.id == CMB_SPATIAL_HRTF) {
@@ -2169,19 +2725,16 @@ private:
             }
         }
 
-        // Preset guide line directly above OLED stage
         float desc_y = loc(sp_stage_rect_).top - 18.0f;
         gpu_.DrawTextEllipsis(SpatialPresetDesc(), gpu_.Fonts().ui_xs.Get(),
                               D2D1::RectF(14.0f, desc_y, w - 14.0f, desc_y + 16.0f),
                               sp_on ? theme::TextSecondary : theme::TextMuted);
 
-        // OLED Soundstage Visual
         peqdsp::DrawSpatialStageOled(gpu_, ctx, loc(sp_stage_rect_), dsp_, hover_id_ == 602, prefs_.japanese);
 
         widgets::DrawButton(gpu_, ctx, loc(sp_brir_browse_rect_), L"BRIR…", false, hover_id_ == 603, pressed_id_ == 603, true);
         widgets::DrawButton(gpu_, ctx, loc(sp_brir_clear_rect_), L"×", false, hover_id_ == 604, pressed_id_ == 604, !dsp_.spatial_brir_path.empty());
 
-        // 2x3 Precision Spatial Knobs
         bool has_ext = (dsp_.spatial_hrtf == "external" && !dsp_.spatial_brir_path.empty());
         for (const auto& kb : knobs_) {
             if (kb.id < KNOB_SP_ANGLE || kb.id > KNOB_SP_MIX) continue;
@@ -2191,23 +2744,24 @@ private:
             sp.enabled = kb.enabled;
             sp.hovered = (hover_knob_id_ == kb.id);
             sp.dragging = (drag_knob_id_ == kb.id);
+            sp.highlight_accent = false;
             double v = GetKnobValue(kb.id);
             sp.norm = (v - kb.min_val) / std::max(1e-6, kb.max_val - kb.min_val);
             sp.active = sp_on && kb.enabled;
             wchar_t vb[24];
             if (kb.id == KNOB_SP_ANGLE) {
-                std::swprintf(vb, 24, L"±%.0f°", v); sp.accent = theme::Gold; sp.title_text = T(L"スピーカー角", L"Angle");
+                std::swprintf(vb, 24, L"±%.0f°", v); sp.title_text = T(L"スピーカー角", L"Angle");
             } else if (kb.id == KNOB_SP_ROOM) {
-                std::swprintf(vb, 24, L"%.0f%%", v); sp.accent = theme::Emerald; sp.title_text = T(L"部屋の響き", L"Room"); sp.active = sp_on && !has_ext && v > 0.5;
+                std::swprintf(vb, 24, L"%.0f%%", v); sp.title_text = T(L"部屋の響き", L"Room"); sp.active = sp_on && !has_ext && v > 0.5;
             } else if (kb.id == KNOB_SP_PINNA) {
                 int iv = static_cast<int>(std::round(v));
-                std::swprintf(vb, 24, iv == 0 ? L"0" : L"%+d", iv); sp.bipolar = true; sp.accent = theme::IceBlue; sp.title_text = T(L"耳介フィット", L"Pinna");
+                std::swprintf(vb, 24, iv == 0 ? L"0" : L"%+d", iv); sp.bipolar = true; sp.title_text = T(L"耳介フィット", L"Pinna");
             } else if (kb.id == KNOB_SP_AMB) {
-                std::swprintf(vb, 24, L"%.0f%%", v); sp.accent = theme::IceBlue; sp.title_text = T(L"360° 空間", L"360° Amb");
+                std::swprintf(vb, 24, L"%.0f%%", v); sp.title_text = T(L"360° 空間", L"360° Amb");
             } else if (kb.id == KNOB_SP_DEPTH) {
-                std::swprintf(vb, 24, L"%.0f%%", v); sp.accent = theme::Emerald; sp.title_text = T(L"奥行・距離", L"Depth");
+                std::swprintf(vb, 24, L"%.0f%%", v); sp.title_text = T(L"奥行・距離", L"Depth");
             } else {
-                std::swprintf(vb, 24, L"%.0f%%", v); sp.accent = theme::Gold; sp.title_text = T(L"空間ミックス", L"Mix");
+                std::swprintf(vb, 24, L"%.0f%%", v); sp.title_text = T(L"空間ミックス", L"Mix");
             }
             sp.value_text = vb;
             widgets::DrawMiniRotaryKnob(gpu_, ctx, sp);
@@ -2225,8 +2779,8 @@ private:
         D2D1_RECT_F pq_pw = loc(peq_power_rect_);
         widgets::DrawPillToggle(gpu_, ctx, pq_pw, dsp_.peq_enabled ? L"ON" : L"OFF",
                                 dsp_.peq_enabled, hover_id_ == 610, true, theme::Gold);
-        gpu_.DrawTextEllipsis(L"PARAMETRIC EQ", gpu_.Fonts().card_title.Get(),
-                              D2D1::RectF(pq_pw.right + 8.0f, pq_pw.top, 260.0f, pq_pw.bottom), theme::TextPrimary);
+        gpu_.DrawTextEllipsis(L"Parametric EQ", gpu_.Fonts().card_title.Get(),
+                              D2D1::RectF(pq_pw.right + 10.0f, pq_pw.top, 260.0f, pq_pw.bottom), theme::TextPrimary);
 
         for (const auto& t : combos_) {
             if (t.id == CMB_PEQ_SLOT) {
@@ -2242,18 +2796,22 @@ private:
         widgets::DrawButton(gpu_, ctx, loc(peq_export_rect_), T(L"保存", L"Export"), false, hover_id_ == 612, pressed_id_ == 612, true);
         widgets::DrawButton(gpu_, ctx, loc(peq_reset_rect_),  T(L"初期化", L"Reset"), false, hover_id_ == 613, pressed_id_ == 613, true);
 
-        // Interactive 12-band Frequency Response Graph OLED
         peqdsp::DrawPeqGraphOled(gpu_, ctx, loc(peq_graph_rect_), dsp_, selected_peq_band_, hover_peq_node_, dragging_peq_node_);
 
-        // Preamp column + Bank switch + GAIN/FREQ/Q row markers
         float mt = loc(peq_graph_rect_).bottom + 10.0f;
         gpu_.DrawTextEllipsis(L"PREAMP", gpu_.Fonts().mono_small.Get(),
-                              D2D1::RectF(12.0f, mt, 100.0f, mt + 18.0f), theme::Gold, DWRITE_TEXT_ALIGNMENT_CENTER);
+                              D2D1::RectF(12.0f, mt, 100.0f, mt + 18.0f), theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
         widgets::DrawButton(gpu_, ctx, loc(peq_auto_preamp_rect_), L"Auto", false, hover_id_ == 614, pressed_id_ == 614, true);
-        widgets::DrawPillToggle(gpu_, ctx, loc(peq_bank1_rect_), L"1-6", peq_bank_ == 0, hover_id_ == 615, true, theme::Gold, false);
-        widgets::DrawPillToggle(gpu_, ctx, loc(peq_bank2_rect_), L"7-12", peq_bank_ == 1, hover_id_ == 616, true, theme::Gold, false);
+        {
+            D2D1_RECT_F b1 = loc(peq_bank1_rect_);
+            D2D1_RECT_F b2 = loc(peq_bank2_rect_);
+            widgets::DrawSegmentedContainer(gpu_, ctx, D2D1::RectF(b1.left - 2.5f, b1.top - 2.5f, b2.right + 2.5f, b2.bottom + 2.5f), 9.0f);
+            widgets::DrawSegmentedItem(gpu_, ctx, b1, L"1-6",  peq_bank_ == 0, hover_id_ == 615, true, false);
+            widgets::DrawSegmentedItem(gpu_, ctx, b2, L"7-12", peq_bank_ == 1, hover_id_ == 616, true, false);
+            ctx->DrawLine(D2D1::Point2F(b2.right + 10.0f, mt + 2.0f), D2D1::Point2F(b2.right + 10.0f, h - 12.0f),
+                          gpu_.Solid(theme::BorderHairline), 1.0f);
+        }
 
-        // Subtle row labels (GAIN / FREQ / Q) aligned with band knob rows
         float rlbl_r = loc(peq_band_en_rect_[0]).left - 6.0f;
         for (const auto& kb : knobs_) {
             if (kb.id == KNOB_PEQ_GAIN_BASE || kb.id == KNOB_PEQ_FREQ_BASE || kb.id == KNOB_PEQ_Q_BASE) {
@@ -2265,19 +2823,21 @@ private:
             }
         }
 
-        // 6 Band Columns
         const auto& slot = dsp_.ActiveSlot();
         for (int c = 0; c < 6; ++c) {
             int bidx = peq_bank_ * 6 + c;
             const auto& bd = slot.bands[static_cast<size_t>(bidx)];
-            bool sel = (bidx == selected_peq_band_);
             widgets::DrawPillToggle(gpu_, ctx, loc(peq_band_en_rect_[c]), L"B" + std::to_wstring(bidx + 1),
-                                    bd.enabled, hover_id_ == 620 + c, true, sel ? theme::GoldBright : theme::Gold, true);
-            widgets::DrawPillToggle(gpu_, ctx, loc(peq_band_type_rect_[c]), theme::Utf8ToWide(bd.type) + L" ▾",
-                                    bd.enabled, hover_id_ == 630 + c, true, theme::IceBlue, false);
+                                    bd.enabled, hover_id_ == 620 + c, true, theme::Gold, true);
+            D2D1_RECT_F tr = loc(peq_band_type_rect_[c]);
+            bool t_hov = (hover_id_ == 630 + c);
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(tr, 6.0f, 6.0f),
+                                      gpu_.Solid(t_hov ? theme::BgControl : theme::BgSubCard));
+            gpu_.DrawTextEllipsis(theme::Utf8ToWide(bd.type) + L" ▾", gpu_.Fonts().ui_xs.Get(), tr,
+                                  bd.enabled ? theme::TextSecondary : theme::TextDisabled,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
 
-        // Draw Preamp & Band Knobs
         for (const auto& kb : knobs_) {
             if (kb.id != KNOB_PEQ_PREAMP && (kb.id < KNOB_PEQ_GAIN_BASE || kb.id >= KNOB_STAGE_XFEED)) continue;
             widgets::MiniKnobSpec sp;
@@ -2294,29 +2854,30 @@ private:
             }
 
             if (kb.id == KNOB_PEQ_PREAMP) {
-                sp.bipolar = true; sp.active = dsp_.peq_enabled; sp.accent = theme::Gold;
+                sp.bipolar = true; sp.active = dsp_.peq_enabled;
+                sp.highlight_accent = (std::fabs(v) > 0.05);
                 sp.value_text = FormatSignedDb(v) + L" dB";
             } else if (kb.id >= KNOB_PEQ_GAIN_BASE && kb.id < KNOB_PEQ_GAIN_BASE + 6) {
                 int bidx = peq_bank_ * 6 + (kb.id - KNOB_PEQ_GAIN_BASE);
+                bool band_on = slot.bands[static_cast<size_t>(bidx)].enabled;
                 sp.bipolar = true;
-                sp.active = dsp_.peq_enabled && slot.bands[static_cast<size_t>(bidx)].enabled && kb.enabled;
-                sp.accent = (bidx == selected_peq_band_) ? theme::GoldBright : theme::Gold;
+                sp.active = dsp_.peq_enabled && band_on && kb.enabled;
+                sp.highlight_accent = (sp.active && (std::fabs(v) > 0.05 || bidx == selected_peq_band_));
                 sp.value_text = kb.enabled ? FormatSignedDb(v) : L"--";
             } else if (kb.id >= KNOB_PEQ_FREQ_BASE && kb.id < KNOB_PEQ_FREQ_BASE + 6) {
                 int bidx = peq_bank_ * 6 + (kb.id - KNOB_PEQ_FREQ_BASE);
                 sp.active = dsp_.peq_enabled && slot.bands[static_cast<size_t>(bidx)].enabled;
-                sp.accent = theme::IceBlue;
+                sp.highlight_accent = false;
                 sp.value_text = FormatFreqShort(v);
             } else {
                 int bidx = peq_bank_ * 6 + (kb.id - KNOB_PEQ_Q_BASE);
                 sp.active = dsp_.peq_enabled && slot.bands[static_cast<size_t>(bidx)].enabled;
-                sp.accent = theme::Emerald;
+                sp.highlight_accent = false;
                 sp.value_text = L"Q" + FormatQShort(v);
             }
             if (hover_peq_val_id_ == kb.id && kb.enabled) {
                 D2D1_RECT_F vr = loc(PeqKnobValueRect(kb));
                 ctx->FillRoundedRectangle(D2D1::RoundedRect(vr, 4.0f, 4.0f), gpu_.Solid(theme::GoldDarkBg));
-                ctx->DrawRoundedRectangle(D2D1::RoundedRect(vr, 4.0f, 4.0f), gpu_.Solid(theme::Gold), 0.9f);
                 sp.hovered = true;
             }
             widgets::DrawMiniRotaryKnob(gpu_, ctx, sp);
@@ -2337,15 +2898,15 @@ private:
             sp.enabled = kb.enabled;
             sp.hovered = (hover_knob_id_ == kb.id);
             sp.dragging = (drag_knob_id_ == kb.id);
+            sp.highlight_accent = false;
             double v = GetKnobValue(kb.id);
             sp.norm = (v - kb.min_val) / (kb.max_val - kb.min_val);
             if (kb.id == KNOB_STAGE_XFEED) {
-                sp.accent = theme::Emerald;
                 sp.active = kb.enabled && dsp_.crossfeed_level > 0;
                 sp.value_text = dsp_.HasActiveSpatial() ? L"SP ON" : (dsp_.crossfeed_level == 0 ? L"OFF" : std::to_wstring(dsp_.crossfeed_level));
                 sp.title_text = T(L"クロスフィード", L"Crossfeed");
             } else {
-                sp.bipolar = true; sp.accent = theme::IceBlue;
+                sp.bipolar = true;
                 sp.active = std::fabs(v) > 0.05;
                 if (std::fabs(v) < 0.05) sp.value_text = L"Center";
                 else {
@@ -2359,13 +2920,13 @@ private:
 
         widgets::DrawPillToggle(gpu_, ctx, loc(stage_xfmode_rect_),
                                 dsp_.crossfeed_mode == 1 ? T(L"ITD付き高度", L"ITD Adv") : T(L"BS2B標準", L"BS2B Std"),
-                                dsp_.crossfeed_mode == 1, hover_id_ == 640, !dsp_.HasActiveSpatial(), theme::Emerald, false);
+                                dsp_.crossfeed_mode == 1, hover_id_ == 640, !dsp_.HasActiveSpatial(), theme::Gold, false);
         widgets::DrawPillToggle(gpu_, ctx, loc(stage_polarity_rect_),
                                 dsp_.invert_polarity ? T(L"極性反転 180°", L"Invert 180°") : T(L"正相 (Normal)", L"Normal Phase"),
-                                dsp_.invert_polarity, hover_id_ == 641, true, theme::Amber);
+                                dsp_.invert_polarity, hover_id_ == 641, true, theme::Gold);
         widgets::DrawPillToggle(gpu_, ctx, loc(stage_nos_rect_),
                                 T(L"NOS補償", L"NOS Sinc"),
-                                dsp_.nos_sinc_comp, hover_id_ == 642, true, theme::IceBlue);
+                                dsp_.nos_sinc_comp, hover_id_ == 642, true, theme::Gold);
     }
 
     void DrawDspLoudnessCard(ID2D1DeviceContext* ctx, float w, float h) {
@@ -2379,7 +2940,7 @@ private:
         D2D1_RECT_F pr = D2D1::RectF(loud_power_rect_.left - dsp_loud_reg_.rect.left, loud_power_rect_.top - dsp_loud_reg_.rect.top,
                                      loud_power_rect_.right - dsp_loud_reg_.rect.left, loud_power_rect_.bottom - dsp_loud_reg_.rect.top);
         gpu_.DrawTextEllipsis(sub, gpu_.Fonts().mono_small.Get(),
-                              D2D1::RectF(14.0f, 8.0f, pr.left - 10.0f, 34.0f),
+                              D2D1::RectF(14.0f, 10.0f, pr.left - 10.0f, 36.0f),
                               (dsp_.loudness_enabled && fac > 0.01) ? theme::GoldBright : theme::TextMuted,
                               DWRITE_TEXT_ALIGNMENT_TRAILING);
         widgets::DrawPillToggle(gpu_, ctx, pr, dsp_.loudness_enabled ? L"ON" : L"OFF", dsp_.loudness_enabled, hover_id_ == 643, true, theme::Gold);
@@ -2393,15 +2954,16 @@ private:
             sp.active = dsp_.loudness_enabled;
             sp.hovered = (hover_knob_id_ == kb.id);
             sp.dragging = (drag_knob_id_ == kb.id);
+            sp.highlight_accent = false;
             double v = GetKnobValue(kb.id);
             sp.norm = (v - kb.min_val) / (kb.max_val - kb.min_val);
             wchar_t vb[24];
             if (kb.id == KNOB_LOUD_BASS) {
-                std::swprintf(vb, 24, L"+%.1f", v); sp.accent = theme::Gold; sp.title_text = T(L"低域 (95Hz)", L"Bass");
+                std::swprintf(vb, 24, L"+%.1f", v); sp.title_text = T(L"低域 (95Hz)", L"Bass");
             } else if (kb.id == KNOB_LOUD_TREBLE) {
-                std::swprintf(vb, 24, L"+%.1f", v); sp.accent = theme::Gold; sp.title_text = T(L"高域 (9.5k)", L"Treble");
+                std::swprintf(vb, 24, L"+%.1f", v); sp.title_text = T(L"高域 (9.5k)", L"Treble");
             } else {
-                std::swprintf(vb, 24, L"%.0f dB", v); sp.accent = theme::IceBlue; sp.title_text = L"Vol-Ref";
+                std::swprintf(vb, 24, L"%.0f dB", v); sp.title_text = L"Vol-Ref";
             }
             sp.value_text = vb;
             widgets::DrawMiniRotaryKnob(gpu_, ctx, sp);
@@ -2424,10 +2986,9 @@ private:
         for (const auto& kb : knobs_) {
             if (kb.id == KNOB_CONV_GAIN) { conv_k_left = (kb.center.x - dsp_conv_reg_.rect.left) - kb.radius - 16.0f; break; }
         }
-        D2D1_RECT_F fb = D2D1::RectF(14.0f, 50.0f, std::max(120.0f, conv_k_left), 86.0f);
-        ctx->FillRoundedRectangle(D2D1::RoundedRect(fb, 6.0f, 6.0f), gpu_.Solid(theme::BgList));
-        ctx->DrawRoundedRectangle(D2D1::RoundedRect(fb, 6.0f, 6.0f), gpu_.Solid(theme::BorderList), 1.0f);
-        gpu_.DrawTextEllipsis(fname, gpu_.Fonts().ui_small.Get(), theme::PadRect(fb, 8.0f, 0, 8.0f, 0),
+        D2D1_RECT_F fb = D2D1::RectF(16.0f, 52.0f, std::max(120.0f, conv_k_left), 86.0f);
+        ctx->FillRoundedRectangle(D2D1::RoundedRect(fb, 8.0f, 8.0f), gpu_.Solid(theme::BgSubCard));
+        gpu_.DrawTextEllipsis(fname, gpu_.Fonts().ui_small.Get(), theme::PadRect(fb, 10.0f, 0, 10.0f, 0),
                               dsp_.conv_path.empty() ? theme::TextMuted : theme::TextPrimary);
 
         widgets::DrawButton(gpu_, ctx, loc(conv_browse_rect_), T(L"WAV選択…", L"Browse…"), false, hover_id_ == 645, pressed_id_ == 645, true);
@@ -2440,7 +3001,7 @@ private:
             sp.radius = kb.radius;
             sp.bipolar = true; sp.enabled = true; sp.active = dsp_.conv_enabled && !dsp_.conv_path.empty();
             sp.hovered = (hover_knob_id_ == kb.id); sp.dragging = (drag_knob_id_ == kb.id);
-            sp.accent = theme::Gold;
+            sp.highlight_accent = false;
             sp.norm = (dsp_.conv_gain_db - kb.min_val) / (kb.max_val - kb.min_val);
             sp.value_text = FormatSignedDb(dsp_.conv_gain_db) + L" dB";
             sp.title_text = T(L"ゲイン", L"Gain");
@@ -2709,38 +3270,44 @@ private:
     }
 
     void DrawPlayerListCard(ID2D1DeviceContext* ctx, float w, float h) {
-        std::wstring count_s = std::to_wstring(tracks_.size()) + T(L" 曲", L" tracks");
-        if (folder_hit_limit_) count_s += T(L"（上限・詳細設定で撤廃可）", L" (limit · unlock in Settings)");
-        std::wstring sub = scanning_folder_ ? T(L"フォルダをスキャン中…", L"Scanning folder…")
-                                            : (folder_label_.empty() ? count_s : (folder_label_ + L" · " + count_s));
-        bool show_toast = !player_toast_text_.empty();
-        widgets::DrawCardFrame(gpu_, ctx, w, h, T(L"ライブラリ", L"Library"), show_toast ? L"" : sub);
+        // In Light Mode, leave canvas transparent so Airy Sky-Mist AurallisBackdrop shines cleanly through!
+        if (!theme::IsLightMode()) {
+            ctx->FillRectangle(D2D1::RectF(0, 0, w, h), gpu_.Solid(theme::BgChassis));
+        }
 
         auto loc = [&](const D2D1_RECT_F& wr) {
             return D2D1::RectF(wr.left - player_list_reg_.rect.left, wr.top - player_list_reg_.rect.top,
                                wr.right - player_list_reg_.rect.left, wr.bottom - player_list_reg_.rect.top);
         };
 
-        if (show_toast) {
-            float tr_right = toast_undo_tracks_.empty() ? (w - 16.0f) : (loc(pl_undo_rect_).left - 10.0f);
-            gpu_.DrawTextEllipsis(player_toast_text_, gpu_.Fonts().ui_small.Get(),
-                                  D2D1::RectF(120.0f, 8.0f, std::max(160.0f, tr_right), 34.0f),
-                                  theme::GoldBright, DWRITE_TEXT_ALIGNMENT_TRAILING);
-            if (!toast_undo_tracks_.empty()) {
-                widgets::DrawButton(gpu_, ctx, loc(pl_undo_rect_), T(L"元に戻す", L"Undo"),
-                                    false, hover_id_ == 458, pressed_id_ == 458, true, true);
-            }
-        }
-
-        widgets::DrawButton(gpu_, ctx, loc(pl_view_albums_rect_),  T(L"アルバム", L"Albums"),  false, hover_id_ == 440, pressed_id_ == 440, true, lib_.view_mode == 0);
-        widgets::DrawButton(gpu_, ctx, loc(pl_view_tracks_rect_),  T(L"曲", L"Tracks"),        false, hover_id_ == 441, pressed_id_ == 441, true, lib_.view_mode == 1);
-        widgets::DrawButton(gpu_, ctx, loc(pl_view_artists_rect_), T(L"アーティスト", L"Artists"), false, hover_id_ == 442, pressed_id_ == 442, true, lib_.view_mode == 2);
-
+        std::wstring count_s = std::to_wstring(albums_.size()) + T(L" アルバム · ", L" albums · ") +
+                               std::to_wstring(tracks_.size()) + T(L" 曲", L" tracks");
+        if (folder_hit_limit_) count_s += T(L"（上限・詳細設定で撤廃可）", L" (limit · unlock in Settings)");
+        std::wstring sub = scanning_folder_ ? T(L"フォルダをスキャン中…", L"Scanning folder…")
+                                            : (folder_label_.empty() ? count_s : (folder_label_ + L" · " + count_s));
+        bool show_toast = !player_toast_text_.empty();
         bool in_detail = (lib_.view_mode == 0 && active_album_detail_ >= 0) || (lib_.view_mode == 2 && !active_artist_detail_.empty());
+
+        float hdr_r = (in_detail ? loc(pl_back_rect_).left : (show_toast && !toast_undo_tracks_.empty() ? loc(pl_undo_rect_).left : loc(pl_view_seg_bg_rect_).left)) - 14.0f;
+        gpu_.DrawTextEllipsis(T(L"ライブラリ", L"Library"), gpu_.Fonts().display_hero.Get(),
+                              D2D1::RectF(26.0f, 16.0f, std::max(160.0f, hdr_r), 50.0f), theme::TextPrimary);
+        gpu_.DrawTextEllipsis(show_toast ? player_toast_text_ : sub, gpu_.Fonts().ui_small.Get(),
+                              D2D1::RectF(26.0f, 52.0f, std::max(180.0f, hdr_r), 72.0f),
+                              show_toast ? theme::GoldBright : theme::TextSecondary);
+
+        if (show_toast && !toast_undo_tracks_.empty() && !in_detail) {
+            widgets::DrawButton(gpu_, ctx, loc(pl_undo_rect_), T(L"元に戻す", L"Undo"),
+                                false, hover_id_ == 458, pressed_id_ == 458, true, true);
+        }
         if (in_detail) {
             // Exact Rule 1 label: "戻る" / "Back" (no arrow!)
             widgets::DrawButton(gpu_, ctx, loc(pl_back_rect_), T(L"戻る", L"Back"), false, hover_id_ == 443, pressed_id_ == 443, true, true);
         }
+
+        widgets::DrawSegmentedContainer(gpu_, ctx, loc(pl_view_seg_bg_rect_), 9.0f);
+        widgets::DrawSegmentedItem(gpu_, ctx, loc(pl_view_albums_rect_),  T(L"アルバム", L"Albums"),      lib_.view_mode == 0, hover_id_ == 440, true, false);
+        widgets::DrawSegmentedItem(gpu_, ctx, loc(pl_view_tracks_rect_),  T(L"曲", L"Tracks"),            lib_.view_mode == 1, hover_id_ == 441, true, false);
+        widgets::DrawSegmentedItem(gpu_, ctx, loc(pl_view_artists_rect_), T(L"アーティスト", L"Artists"), lib_.view_mode == 2, hover_id_ == 442, true, false);
 
         if (viewing_playlist_idx_ >= 0 && viewing_playlist_idx_ < static_cast<int>(lib_.playlists.size())) {
             bool has_sel = (selected_track_idx_ >= 0 && selected_track_idx_ < static_cast<int>(tracks_.size()));
@@ -2751,77 +3318,84 @@ private:
             widgets::DrawButton(gpu_, ctx, loc(pl_trk_rm_rect_), T(L"曲削除", L"Remove"), false, hover_id_ == 457, pressed_id_ == 457, has_sel);
         }
         if (lib_.view_mode == 0 && active_album_detail_ < 0) {
-            widgets::DrawButton(gpu_, ctx, loc(pl_zoom_out_rect_), T(L"縮小", L"Smaller"),
+            widgets::DrawButton(gpu_, ctx, loc(pl_zoom_out_rect_), T(L"縮小", L"Small"),
                                 false, hover_id_ == 460, pressed_id_ == 460, lib_.album_tile_px > 104);
-            widgets::DrawButton(gpu_, ctx, loc(pl_zoom_in_rect_),  T(L"拡大", L"Larger"),
+            widgets::DrawButton(gpu_, ctx, loc(pl_zoom_in_rect_),  T(L"拡大", L"Large"),
                                 false, hover_id_ == 461, pressed_id_ == 461, lib_.album_tile_px < 260);
         }
         widgets::DrawButton(gpu_, ctx, loc(player_add_files_rect_), T(L"+ ファイル追加", L"+ Add Files"), false, hover_id_ == 421, pressed_id_ == 421, !scanning_folder_);
 
         D2D1_RECT_F lv = loc(player_list_view_rect_);
-        ctx->FillRoundedRectangle(D2D1::RoundedRect(lv, 7.0f, 7.0f), gpu_.Solid(theme::BgList));
-        ctx->DrawRoundedRectangle(D2D1::RoundedRect(lv, 7.0f, 7.0f), gpu_.Solid(theme::BorderList), 1.0f);
-
         if (tracks_.empty()) {
-            gpu_.DrawTextEllipsis(T(L"左の「+ フォルダ」から音楽フォルダを登録するか、音声ファイルをドロップしてください",
-                                    L"Add a music folder on the left or drag & drop audio files here"),
+            gpu_.DrawTextEllipsis(T(L"左のサイドバー「+ フォルダ」から音楽フォルダを登録するか、音声ファイルをドロップしてください",
+                                    L"Add a music folder from the left sidebar or drag & drop audio files here"),
                                   gpu_.Fonts().ui_med.Get(), lv, theme::TextMuted,
                                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             return;
         }
 
-        D2D1_RECT_F clip = theme::PadRect(lv, 6.0f);
+        D2D1_RECT_F clip = lv;
         ctx->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-        // Mode 0 (Albums Tile Grid) when not inside album detail
         if (lib_.view_mode == 0 && active_album_detail_ < 0) {
             DrawAlbumGrid(ctx, clip);
         } else if (lib_.view_mode == 0 && active_album_detail_ >= 0 && active_album_detail_ < static_cast<int>(albums_.size())) {
-            // Album Detail View: Left column (Album Jacket + Album Title + Artist + Hi-Res) | Right column (Track List)
             const auto& ag = albums_[static_cast<size_t>(active_album_detail_)];
-            float left_w = std::clamp(theme::RectW(clip) * 0.25f, 184.0f, 244.0f);
+            float left_w = std::clamp(theme::RectW(clip) * 0.25f, 200.0f, 270.0f);
             D2D1_RECT_F det_l = D2D1::RectF(clip.left, clip.top, clip.left + left_w, clip.bottom);
-            D2D1_RECT_F det_r = D2D1::RectF(det_l.right + 10.0f, clip.top, clip.right, clip.bottom);
+            D2D1_RECT_F det_r = D2D1::RectF(det_l.right + 20.0f, clip.top, clip.right, clip.bottom);
 
-            // Left Album Info Card
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(det_l, 8.0f, 8.0f), gpu_.Solid(theme::BgSubCard));
-            ctx->DrawRoundedRectangle(D2D1::RoundedRect(det_l, 8.0f, 8.0f), gpu_.Solid(theme::BorderSubtle), 1.0f);
-
-            float pad_l = 12.0f;
-            float max_art_h = std::max(84.0f, theme::RectH(det_l) - 118.0f);
-            float art_s = std::min(left_w - pad_l * 2.0f, max_art_h);
-            float art_x = det_l.left + (left_w - art_s) * 0.5f;
-            D2D1_RECT_F ar = D2D1::RectF(art_x, det_l.top + pad_l, art_x + art_s, det_l.top + pad_l + art_s);
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(ar, 7.0f, 7.0f), gpu_.Solid(theme::BgOled));
+            float art_s = std::min(left_w - 8.0f, std::max(100.0f, theme::RectH(det_l) - 124.0f));
+            D2D1_RECT_F ar = D2D1::RectF(det_l.left + 4.0f, det_l.top + 4.0f, det_l.left + 4.0f + art_s, det_l.top + 4.0f + art_s);
+            D2D1_RECT_F ash = D2D1::RectF(ar.left + 1.0f, ar.top + 8.0f, ar.right + 1.0f, ar.bottom + 12.0f);
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(ash, 12.0f, 12.0f),
+                                      gpu_.Solid(theme::IsLightMode() ? Rgba(0, 0, 0, 0.14f) : Rgba(0, 0, 0, 0.45f)));
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(ar, 12.0f, 12.0f), gpu_.Solid(theme::BgOled));
             auto* abmp = GetCachedAlbumThumb(ag);
             if (abmp) {
-                ctx->PushAxisAlignedClip(ar, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                ctx->DrawBitmap(abmp, ar, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                ctx->PopAxisAlignedClip();
+                ComPtr<ID2D1Factory> fac;
+                ctx->GetFactory(fac.GetAddressOf());
+                ComPtr<ID2D1RoundedRectangleGeometry> rgeo;
+                if (fac && SUCCEEDED(fac->CreateRoundedRectangleGeometry(D2D1::RoundedRect(ar, 12.0f, 12.0f), rgeo.GetAddressOf()))) {
+                    ctx->PushLayer(D2D1::LayerParameters(ar, rgeo.Get()), nullptr);
+                    ctx->DrawBitmap(abmp, ar, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    ctx->PopLayer();
+                } else {
+                    ctx->DrawBitmap(abmp, ar, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                }
             } else {
                 D2D1_POINT_2F ac{ (ar.left + ar.right) * 0.5f, (ar.top + ar.bottom) * 0.5f };
-                ctx->DrawEllipse(D2D1::Ellipse(ac, art_s * 0.28f, art_s * 0.28f), gpu_.Solid(theme::BorderControl), 1.3f);
+                ctx->DrawEllipse(D2D1::Ellipse(ac, art_s * 0.28f, art_s * 0.28f), gpu_.Solid(Rgba(255, 255, 255, 0.12f)), 1.3f);
                 ctx->FillEllipse(D2D1::Ellipse(ac, art_s * 0.08f, art_s * 0.08f), gpu_.Solid(theme::GoldOnOled));
             }
             if (ag.is_hires) {
-                widgets::DrawQualityBadge(gpu_, ctx, D2D1::RectF(ar.left + 6.0f, ar.bottom - 23.0f, ar.left + 52.0f, ar.bottom - 6.0f), ag.is_dsd);
+                widgets::DrawQualityBadge(gpu_, ctx, D2D1::RectF(ar.left + 8.0f, ar.bottom - 26.0f, ar.left + 54.0f, ar.bottom - 8.0f), ag.is_dsd);
             }
-            ctx->DrawRoundedRectangle(D2D1::RoundedRect(ar, 7.0f, 7.0f), gpu_.Solid(theme::BorderControl), 1.0f);
 
-            float ty0 = ar.bottom + 10.0f;
-            gpu_.DrawTextWrapped(ag.album_name, gpu_.Fonts().card_title.Get(),
-                                 D2D1::RectF(det_l.left + pad_l, ty0, det_l.right - pad_l, std::min(det_l.bottom - 38.0f, ty0 + 48.0f)),
-                                 theme::GoldBright);
-            float ay0 = std::min(det_l.bottom - 36.0f, ty0 + 50.0f);
+            float ty0 = ar.bottom + 14.0f;
+            float title_w = std::max(80.0f, (det_l.right - 4.0f) - (det_l.left + 4.0f));
+            float title_h = 22.0f;
+            ComPtr<IDWriteTextLayout> ttl;
+            if (SUCCEEDED(gpu_.DWrite()->CreateTextLayout(ag.album_name.c_str(), static_cast<UINT32>(ag.album_name.size()),
+                                                          gpu_.Fonts().card_title.Get(), title_w, 54.0f, ttl.GetAddressOf()))) {
+                DWRITE_TEXT_METRICS tm{};
+                ttl->GetMetrics(&tm);
+                title_h = std::clamp(tm.height, 20.0f, 52.0f);
+                ctx->DrawTextLayout(D2D1::Point2F(det_l.left + 4.0f, ty0), ttl.Get(), gpu_.Solid(theme::TextPrimary));
+            } else {
+                gpu_.DrawTextWrapped(ag.album_name, gpu_.Fonts().card_title.Get(),
+                                     D2D1::RectF(det_l.left + 4.0f, ty0, det_l.right - 4.0f, std::min(det_l.bottom - 38.0f, ty0 + 48.0f)),
+                                     theme::TextPrimary);
+            }
+            float ay0 = std::min(det_l.bottom - 38.0f, ty0 + title_h + 6.0f);
             gpu_.DrawTextEllipsis(ag.artist_name, gpu_.Fonts().ui_small.Get(),
-                                  D2D1::RectF(det_l.left + pad_l, ay0, det_l.right - pad_l, ay0 + 18.0f),
+                                  D2D1::RectF(det_l.left + 4.0f, ay0, det_l.right - 4.0f, ay0 + 18.0f),
                                   theme::TextSecondary);
             gpu_.DrawTextEllipsis(std::to_wstring(ag.track_indices.size()) + T(L" 曲", L" tracks"),
                                   gpu_.Fonts().mono_small.Get(),
-                                  D2D1::RectF(det_l.left + pad_l, ay0 + 18.0f, det_l.right - pad_l, ay0 + 36.0f),
+                                  D2D1::RectF(det_l.left + 4.0f, ay0 + 20.0f, det_l.right - 4.0f, ay0 + 38.0f),
                                   theme::TextMuted);
 
-            // Right Track List (with 2x tall per-track jackets when viewing "アルバムなし"!)
             ctx->PushAxisAlignedClip(det_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             std::vector<TrackListRow> rows = BuildCurrentTrackRows();
             DrawTrackRows(ctx, det_r, rows);
@@ -2829,7 +3403,6 @@ private:
         } else if (lib_.view_mode == 2 && active_artist_detail_.empty()) {
             DrawArtistList(ctx, clip);
         } else {
-            // Track rows (with per-album section subheaders in Tracks / Artist views!)
             std::vector<TrackListRow> rows = BuildCurrentTrackRows();
             DrawTrackRows(ctx, clip, rows);
         }
@@ -2837,78 +3410,101 @@ private:
         ctx->PopAxisAlignedClip();
     }
 
+    // Pure Borderless Apple Music Album Grid (DESIGN.md Section 5.2: Zero outer boxes, hover-only controls!)
     void DrawAlbumGrid(ID2D1DeviceContext* ctx, const D2D1_RECT_F& clip) {
         float cw = theme::RectW(clip) - 10.0f;
         float target_tile = static_cast<float>(std::clamp(lib_.album_tile_px, 104, 260));
         int cols = std::max(2, static_cast<int>(std::floor(cw / target_tile)));
-        float tile_w = cw / static_cast<float>(cols);
-        float tile_h = tile_w + 38.0f;
+        float gap_x = 20.0f;
+        float gap_y = 24.0f;
+        float tile_w = (cw - gap_x * static_cast<float>(cols - 1)) / static_cast<float>(cols);
+        float tile_h = tile_w + 46.0f;
+        float row_pitch = tile_h + gap_y;
         int rows = (static_cast<int>(albums_.size()) + cols - 1) / cols;
-        float max_s = std::max(0.0f, rows * tile_h - theme::RectH(clip));
+        float max_s = std::max(0.0f, rows * row_pitch - gap_y - theme::RectH(clip));
         album_scroll_y_ = std::clamp(album_scroll_y_, 0.0f, max_s);
 
-        int first_row = std::max(0, static_cast<int>(std::floor(album_scroll_y_ / tile_h)));
-        int last_row = std::min(rows - 1, static_cast<int>(std::ceil((album_scroll_y_ + theme::RectH(clip)) / tile_h)));
+        int first_row = std::max(0, static_cast<int>(std::floor(album_scroll_y_ / row_pitch)));
+        int last_row = std::min(rows - 1, static_cast<int>(std::ceil((album_scroll_y_ + theme::RectH(clip)) / row_pitch)));
+        bool lm = theme::IsLightMode();
+
+        ComPtr<ID2D1Factory> fac;
+        ctx->GetFactory(fac.GetAddressOf());
 
         for (int r = first_row; r <= last_row; ++r) {
             for (int c = 0; c < cols; ++c) {
                 int idx = r * cols + c;
                 if (idx >= static_cast<int>(albums_.size())) break;
                 const auto& ag = albums_[static_cast<size_t>(idx)];
-                float tx = clip.left + c * tile_w + 5.0f;
-                float ty = clip.top + r * tile_h - album_scroll_y_ + 5.0f;
-                D2D1_RECT_F card = D2D1::RectF(tx, ty, tx + tile_w - 10.0f, ty + tile_h - 10.0f);
+                float tx = clip.left + c * (tile_w + gap_x);
+                float ty = clip.top + r * row_pitch - album_scroll_y_;
                 bool hov = (idx == hover_album_idx_);
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(card, 7.0f, 7.0f), gpu_.Solid(hov ? theme::BgControlHov : theme::BgCard));
-                ctx->DrawRoundedRectangle(D2D1::RoundedRect(card, 7.0f, 7.0f), gpu_.Solid(hov ? theme::Gold : theme::BorderSubtle), 1.0f);
+                float lift = hov ? -3.0f : 0.0f;
 
-                float art_s = theme::RectW(card) - 12.0f;
-                D2D1_RECT_F ar = D2D1::RectF(card.left + 6.0f, card.top + 6.0f, card.left + 6.0f + art_s, card.top + 6.0f + art_s);
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(ar, 5.0f, 5.0f), gpu_.Solid(theme::BgOled));
+                D2D1_RECT_F ar = D2D1::RectF(tx, ty + lift, tx + tile_w, ty + lift + tile_w);
+                D2D1_RECT_F sh = D2D1::RectF(ar.left + 1.0f, ar.top + 8.0f, ar.right + 1.0f, ar.bottom + 11.0f);
+                ctx->FillRoundedRectangle(D2D1::RoundedRect(sh, 10.0f, 10.0f),
+                                          gpu_.Solid(lm ? Rgba(0, 0, 0, hov ? 0.16f : 0.11f) : Rgba(0, 0, 0, hov ? 0.44f : 0.32f)));
+                ctx->FillRoundedRectangle(D2D1::RoundedRect(ar, 10.0f, 10.0f), gpu_.Solid(theme::BgOled));
+
                 auto* bmp = GetCachedAlbumThumb(ag);
                 if (bmp) {
-                    ctx->DrawBitmap(bmp, ar, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    ComPtr<ID2D1RoundedRectangleGeometry> rgeo;
+                    if (fac && SUCCEEDED(fac->CreateRoundedRectangleGeometry(D2D1::RoundedRect(ar, 10.0f, 10.0f), rgeo.GetAddressOf()))) {
+                        ctx->PushLayer(D2D1::LayerParameters(ar, rgeo.Get()), nullptr);
+                        ctx->DrawBitmap(bmp, ar, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                        ctx->PopLayer();
+                    } else {
+                        ctx->DrawBitmap(bmp, ar, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    }
                 } else {
                     D2D1_POINT_2F ac{ (ar.left + ar.right) * 0.5f, (ar.top + ar.bottom) * 0.5f };
-                    ctx->DrawEllipse(D2D1::Ellipse(ac, art_s * 0.28f, art_s * 0.28f), gpu_.Solid(theme::BorderControl), 1.2f);
-                    ctx->FillEllipse(D2D1::Ellipse(ac, art_s * 0.08f, art_s * 0.08f), gpu_.Solid(theme::GoldDim));
-                }
-                // Top-left ⋮ button (add album to playlist)
-                bool hov_menu = (hov && hover_album_sub_ == 1);
-                widgets::DrawVerticalDotsIcon(gpu_, ctx, D2D1::Point2F(ar.left + 15.0f, ar.top + 15.0f), 11.0f, hov_menu, true);
-
-                // Bottom-left Hi-Res / DSD badge
-                if (ag.is_hires) {
-                    widgets::DrawQualityBadge(gpu_, ctx, D2D1::RectF(ar.left + 5.0f, ar.bottom - 22.0f, ar.left + 50.0f, ar.bottom - 5.0f), ag.is_dsd);
+                    ctx->DrawEllipse(D2D1::Ellipse(ac, tile_w * 0.28f, tile_w * 0.28f), gpu_.Solid(Rgba(255, 255, 255, 0.12f)), 1.2f);
+                    ctx->FillEllipse(D2D1::Ellipse(ac, tile_w * 0.08f, tile_w * 0.08f), gpu_.Solid(theme::GoldOnOled));
                 }
 
-                // Bottom-right ♡ favorite toggle button
                 bool alb_fav = IsAlbumFavorited(ag);
-                bool hov_fav = (hov && hover_album_sub_ == 2);
-                widgets::DrawHeartIcon(gpu_, ctx, D2D1::Point2F(ar.right - 15.0f, ar.bottom - 15.0f), 6.2f, alb_fav, hov_fav, true);
+                if (hov) {
+                    bool hov_menu = (hover_album_sub_ == 1);
+                    widgets::DrawVerticalDotsIcon(gpu_, ctx, D2D1::Point2F(ar.left + 16.0f, ar.top + 16.0f), 11.5f, hov_menu, true);
 
-                gpu_.DrawTextEllipsis(ag.album_name, gpu_.Fonts().ui_small.Get(),
-                                      D2D1::RectF(card.left + 6.0f, ar.bottom + 4.0f, card.right - 6.0f, ar.bottom + 20.0f),
+                    bool hov_fav = (hover_album_sub_ == 2);
+                    widgets::DrawHeartIcon(gpu_, ctx, D2D1::Point2F(ar.right - 16.0f, ar.top + 16.0f), 6.0f, alb_fav, hov_fav, true);
+
+                    D2D1_POINT_2F pc{ ar.right - 22.0f, ar.bottom - 22.0f };
+                    ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(pc.x, pc.y + 2.0f), 16.5f, 16.5f), gpu_.Solid(Rgba(0, 0, 0, 0.34f)));
+                    ctx->FillEllipse(D2D1::Ellipse(pc, 16.0f, 16.0f), gpu_.Solid(Rgba(245, 245, 247, 0.95f)));
+                    widgets::DrawTransportGlyph(gpu_, ctx, pc.x + 1.0f, pc.y, 6.2f, widgets::TransportIcon::Play, Rgba(13, 13, 15));
+                } else if (alb_fav) {
+                    widgets::DrawHeartIcon(gpu_, ctx, D2D1::Point2F(ar.right - 15.0f, ar.top + 15.0f), 5.5f, true, false, true);
+                }
+
+                float text_y = ty + tile_w + 8.0f;
+                gpu_.DrawTextEllipsis(ag.album_name, gpu_.Fonts().ui_bold.Get(),
+                                      D2D1::RectF(tx, text_y, tx + tile_w, text_y + 19.0f),
                                       hov ? theme::GoldBright : theme::TextPrimary);
-                gpu_.DrawTextEllipsis(ag.artist_name + L" · " + std::to_wstring(ag.track_indices.size()),
-                                      gpu_.Fonts().ui_xs.Get(),
-                                      D2D1::RectF(card.left + 6.0f, ar.bottom + 20.0f, card.right - 6.0f, card.bottom - 2.0f),
-                                      theme::TextMuted);
+                float tag_w = ag.is_hires ? 28.0f : 0.0f;
+                gpu_.DrawTextEllipsis(ag.artist_name, gpu_.Fonts().ui_small.Get(),
+                                      D2D1::RectF(tx, text_y + 20.0f, tx + tile_w - tag_w, text_y + 38.0f),
+                                      theme::TextSecondary);
+                if (ag.is_hires) {
+                    gpu_.DrawTextEllipsis(ag.is_dsd ? L"DSD" : L"HR", gpu_.Fonts().mono_small.Get(),
+                                          D2D1::RectF(tx + tile_w - tag_w, text_y + 20.0f, tx + tile_w, text_y + 38.0f),
+                                          ag.is_dsd ? theme::Emerald : theme::Gold,
+                                          DWRITE_TEXT_ALIGNMENT_TRAILING);
+                }
             }
         }
 
-        // Interactive draggable scrollbar for album grid
         if (max_s > 1.0f) {
             float view_h = theme::RectH(clip);
-            float total_h = rows * tile_h;
-            D2D1_RECT_F tr = D2D1::RectF(clip.right - 11.0f, clip.top + 2.0f, clip.right - 1.0f, clip.bottom - 2.0f);
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(tr, 4.0f, 4.0f),
-                                      gpu_.Solid(theme::IsLightMode() ? Rgba(190, 204, 224, 0.35f) : Rgba(14, 18, 28, 0.65f)));
+            float total_h = rows * row_pitch - gap_y;
+            D2D1_RECT_F tr = D2D1::RectF(clip.right - 9.0f, clip.top + 2.0f, clip.right - 1.0f, clip.bottom - 2.0f);
             float bar_h = std::max(30.0f, theme::RectH(tr) * (view_h / std::max(1.0f, total_h)));
             float bar_y = tr.top + (album_scroll_y_ / max_s) * (theme::RectH(tr) - bar_h);
             D2D1_COLOR_F tc = dragging_list_scrollbar_ ? theme::GoldBright
-                            : (hover_list_scrollbar_ ? theme::Gold : theme::BorderControl);
-            ctx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left + 1.5f, bar_y, tr.right - 1.5f, bar_y + bar_h), 3.5f, 3.5f),
+                            : (hover_list_scrollbar_ ? theme::Gold : Rgba(140, 140, 150, 0.28f));
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left + 1.5f, bar_y, tr.right - 1.5f, bar_y + bar_h), 3.0f, 3.0f),
                                       gpu_.Solid(tc));
         }
     }
@@ -2963,14 +3559,10 @@ private:
             D2D1_RECT_F row = D2D1::RectF(clip.left, y + 1.0f, right_e, y + item.height - 1.0f);
 
             if (item.is_header) {
-                // Spacious Album Section Subheader (76 DIP) WITH 64x64 (~2.5x larger!) album jacket on left!
                 D2D1_RECT_F hdr = D2D1::RectF(row.left, row.top + 3.0f, row.right, row.bottom - 2.0f);
-                ctx->FillRoundedRectangle(D2D1::RoundedRect(hdr, 7.0f, 7.0f),
-                                          gpu_.Solid(theme::IsLightMode() ? Rgba(244, 249, 255, 0.90f) : Rgba(22, 28, 40, 0.94f)));
-                ctx->FillRectangle(D2D1::RectF(hdr.left + 2.5f, hdr.top + 8.0f, hdr.left + 5.5f, hdr.bottom - 8.0f),
-                                   gpu_.Solid(theme::Gold));
-                ctx->DrawLine(D2D1::Point2F(hdr.left + 10.0f, hdr.bottom - 0.5f), D2D1::Point2F(hdr.right - 10.0f, hdr.bottom - 0.5f),
-                              gpu_.Solid(D2D1::ColorF(theme::Gold.r, theme::Gold.g, theme::Gold.b, 0.30f)), 1.0f);
+                ctx->FillRoundedRectangle(D2D1::RoundedRect(hdr, 10.0f, 10.0f), gpu_.Solid(theme::BgCard));
+                ctx->DrawLine(D2D1::Point2F(hdr.left + 12.0f, hdr.bottom - 0.5f), D2D1::Point2F(hdr.right - 12.0f, hdr.bottom - 0.5f),
+                              gpu_.Solid(theme::BorderHairline), 1.0f);
 
                 // Large 64x64 rounded album cover thumbnail on the left of the album subheader
                 float cy = (hdr.top + hdr.bottom) * 0.5f;
@@ -3057,7 +3649,7 @@ private:
                 gpu_.DrawTextEllipsis(fmt_txt, gpu_.Fonts().mono_small.Get(),
                                       D2D1::RectF(row.right - act_w - dur_w - hr_w - fmt_w - 6.0f, row.top,
                                                   row.right - act_w - dur_w - hr_w - 6.0f, row.bottom),
-                                      theme::IceBlue, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                                      theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
             }
             if (hr_w > 1.0f) {
                 float hx = row.right - act_w - dur_w - hr_w;
@@ -3090,7 +3682,7 @@ private:
     }
 
     // =========================================================================
-    // View 4: 詳細設定 (設定 | About・開発者支援)
+    // View 4: 詳細設定 (Fluent 2 + Apple HIG + Material 3 List-Detail)
     // =========================================================================
     void DrawSettingsSubBar(ID2D1DeviceContext* ctx, float w, float h) {
         (void)w; (void)h;
@@ -3098,76 +3690,188 @@ private:
             return D2D1::RectF(wr.left - settings_bar_reg_.rect.left, wr.top - settings_bar_reg_.rect.top,
                                wr.right - settings_bar_reg_.rect.left, wr.bottom - settings_bar_reg_.rect.top);
         };
-        widgets::DrawButton(gpu_, ctx, loc(set_sub0_rect_), T(L"設定", L"Settings"),
-                            false, hover_id_ == 510, pressed_id_ == 510, true, settings_subtab_ == 0);
-        widgets::DrawButton(gpu_, ctx, loc(set_sub1_rect_), T(L"About（アップデート・開発者支援）", L"About (Updates & Support)"),
-                            false, hover_id_ == 511, pressed_id_ == 511, true, settings_subtab_ == 1);
-        widgets::DrawButton(gpu_, ctx, loc(set_guide_rect_), T(L"使い方ガイド", L"Usage Guide"),
-                            false, hover_id_ == 820, pressed_id_ == 820, true, false);
+
+        // Left: Segmented Control (設定 | About | 使い方ガイド) — NO アイコン仕様 tab
+        widgets::DrawSegmentedContainer(gpu_, ctx, loc(set_sub_seg_rect_), 9.0f);
+        widgets::DrawSegmentedItem(gpu_, ctx, loc(set_sub0_rect_), T(L"設定", L"Settings"),
+                                   settings_subtab_ == 0, hover_id_ == 510, true, false);
+        widgets::DrawSegmentedItem(gpu_, ctx, loc(set_sub1_rect_), T(L"About", L"About"),
+                                   settings_subtab_ == 1, hover_id_ == 511, true, false);
+        widgets::DrawSegmentedItem(gpu_, ctx, loc(set_guide_rect_), T(L"使い方ガイド", L"Usage Guide"),
+                                   false, hover_id_ == 820, true, false);
         if (has_update_result_ && latest_update_.ok && latest_update_.update_available) {
             D2D1_RECT_F ab = loc(set_sub1_rect_);
-            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ab.right - 12.0f, ab.top + 10.0f), 4.0f, 4.0f), gpu_.Solid(theme::GoldBright));
+            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ab.right - 10.0f, ab.top + 8.0f), 3.5f, 3.5f), gpu_.Solid(theme::GoldBright));
         }
-        widgets::DrawButton(gpu_, ctx, loc(set_driver_rect_),
-                            registered_ ? T(L"仮想ドライバ登録済", L"Driver Registered") : T(L"仮想ドライバ登録", L"Register Driver"),
-                            !registered_, hover_id_ == 515, pressed_id_ == 515, !active_);
-        widgets::DrawButton(gpu_, ctx, loc(set_diag_rect_),
-                            diag_busy_ ? T(L"診断中…", L"Working…") : T(L"診断レポート", L"Diagnostics"),
-                            false, hover_id_ == 106, pressed_id_ == 106, !diag_busy_);
-        widgets::DrawButton(gpu_, ctx, loc(set_rescan_rect_), T(L"機器を再検出", L"Rescan Devices"),
-                            false, hover_id_ == 501, pressed_id_ == 501, !active_);
+
+        // Right: Driver Status Pill + Diagnostics + Rescan Devices (with Material Symbols)
+        {
+            D2D1_RECT_F dr = loc(set_driver_rect_);
+            if (registered_) {
+                bool hov = (hover_id_ == 515) && !active_;
+                D2D1_ROUNDED_RECT drr = D2D1::RoundedRect(dr, 8.0f, 8.0f);
+                ctx->FillRoundedRectangle(drr, gpu_.Solid(hov ? theme::EmeraldBg : theme::EmeraldBg));
+                ctx->DrawRoundedRectangle(drr, gpu_.Solid(theme::EmeraldBorder), 0.9f);
+                float cy = (dr.top + dr.bottom) * 0.5f;
+                widgets::DrawMsIcon(gpu_, ctx, dr.left + 16.0f, cy, 15.0f, widgets::MsIcon::CheckCircle, theme::Emerald, false);
+                gpu_.DrawTextEllipsis(T(L"仮想ドライバ登録済", L"Driver Registered"), gpu_.Fonts().ui_small.Get(),
+                                      D2D1::RectF(dr.left + 28.0f, dr.top, dr.right - 8.0f, dr.bottom),
+                                      theme::Emerald, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            } else {
+                widgets::DrawButton(gpu_, ctx, dr, T(L"仮想ドライバ登録", L"Register Driver"),
+                                    true, hover_id_ == 515, pressed_id_ == 515, !active_);
+            }
+        }
+        auto draw_icon_btn = [&](const D2D1_RECT_F& r, widgets::MsIcon ic, const std::wstring& lbl, int hid, bool en) {
+            bool hov = (hover_id_ == hid) && en;
+            bool prs = (pressed_id_ == hid) && en;
+            D2D1_COLOR_F bg = !en ? theme::BgControlDis : (prs ? theme::BgControlAct : (hov ? theme::BgControlHov : theme::BgControl));
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, 8.0f, 8.0f);
+            ctx->FillRoundedRectangle(rr, gpu_.Solid(bg));
+            ctx->DrawRoundedRectangle(rr, gpu_.Solid(hov ? theme::BorderFocus : theme::BorderControl), 0.9f);
+            D2D1_COLOR_F fg = !en ? theme::TextDisabled : theme::TextPrimary;
+            float cy = (r.top + r.bottom) * 0.5f;
+            widgets::DrawMsIcon(gpu_, ctx, r.left + 16.0f, cy, 15.0f, ic, !en ? theme::TextDisabled : theme::TextSecondary, false);
+            gpu_.DrawTextEllipsis(lbl, gpu_.Fonts().ui_small.Get(),
+                                  D2D1::RectF(r.left + 28.0f, r.top, r.right - 8.0f, r.bottom),
+                                  fg, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        };
+        draw_icon_btn(loc(set_diag_rect_), widgets::MsIcon::Description,
+                      diag_busy_ ? T(L"診断中…", L"Working…") : T(L"診断レポート", L"Diagnostics"), 106, !diag_busy_);
+        draw_icon_btn(loc(set_rescan_rect_), widgets::MsIcon::Refresh,
+                      T(L"機器を再検出", L"Rescan Devices"), 501, !active_);
     }
 
+    // Left Category Rail (settings_io_reg_)
     void DrawSettingsIoCard(ID2D1DeviceContext* ctx, float w, float h) {
-        widgets::DrawCardFrame(gpu_, ctx, w, h, T(L"入出力・クロック・互換設定", L"Audio I/O, Clock & Compatibility"),
-                               active_ ? T(L"変換中はロック中", L"Locked while active") : T(L"変更は自動保存", L"Auto-saved"));
+        (void)w; (void)h;
         auto loc = [&](const D2D1_RECT_F& wr) {
             return D2D1::RectF(wr.left - settings_io_reg_.rect.left, wr.top - settings_io_reg_.rect.top,
                                wr.right - settings_io_reg_.rect.left, wr.bottom - settings_io_reg_.rect.top);
         };
-        for (const auto& t : combos_) {
-            if (t.id >= CMB_INPUT && t.id <= CMB_ASIO_UNITS) {
-                widgets::DrawComboBox(gpu_, ctx, loc(t.rect), ComboCaption(t.id), ComboCurrentLabel(t.id),
-                                      hover_id_ == 200 + t.id, popup_.open && popup_.target_id == t.id, t.enabled);
-            }
-        }
-        if (prefs_.IsPcm()) {
-            widgets::DrawIosToggleRow(gpu_, ctx, loc(set_pcm_int_rect_),
-                                      T(L"PCM 整数倍アップサンプリング（44.1/48kHz 系統維持）", L"PCM Integer-Multiple Upsampling"),
-                                      prefs_.pcm_integer_multiple, hover_id_ == 508, !active_, theme::Gold);
+        const std::wstring labels[4] = {
+            T(L"オーディオ入出力", L"Audio I/O"),
+            T(L"DSP・エンジン", L"DSP & Engine"),
+            T(L"再生・ライブラリ", L"Playback & Library"),
+            T(L"外観・言語", L"Appearance & Language")
+        };
+        const widgets::MsIcon icons[4] = {
+            widgets::MsIcon::Cable,
+            widgets::MsIcon::Memory,
+            widgets::MsIcon::LibraryMusic,
+            widgets::MsIcon::Palette
+        };
+        for (int i = 0; i < 4; ++i) {
+            widgets::DrawSettingsCatItem(gpu_, ctx, loc(set_cat_rects_[i]), labels[i], icons[i],
+                                         settings_active_cat_ == i, hover_id_ == 540 + i);
         }
     }
 
+    // Right Scrollable Grouped Settings Pane (settings_engine_reg_)
     void DrawSettingsEngineCard(ID2D1DeviceContext* ctx, float w, float h) {
-        widgets::DrawCardFrame(gpu_, ctx, w, h, T(L"エンジン・動作・言語設定", L"Engine, Behavior & Language"),
-                               T(L"変更は自動保存", L"Auto-saved"));
-        auto loc = [&](const D2D1_RECT_F& wr) {
-            return D2D1::RectF(wr.left - settings_engine_reg_.rect.left, wr.top - settings_engine_reg_.rect.top,
-                               wr.right - settings_engine_reg_.rect.left, wr.bottom - settings_engine_reg_.rect.top);
-        };
-        for (const auto& t : combos_) {
-            if (t.id >= CMB_BUFFER && t.id <= CMB_UI_FPS) {
-                widgets::DrawComboBox(gpu_, ctx, loc(t.rect), ComboCaption(t.id), ComboCurrentLabel(t.id),
-                                      hover_id_ == 200 + t.id, popup_.open && popup_.target_id == t.id, t.enabled);
+        std::vector<SettingsSectionBox> secs;
+        std::vector<SettingsRowItem> rows;
+        BuildSettingsLayoutData(secs, rows, false);
+
+        D2D1_RECT_F clip = D2D1::RectF(0.0f, 0.0f, w, h);
+        ctx->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        // 1. Section headers + unified Fluent 2 grouped surface containers
+        for (const auto& s : secs) {
+            if (s.card_rect.bottom < -20.0f || s.header_y > h + 20.0f) continue;
+            gpu_.DrawTextEllipsis(s.title, gpu_.Fonts().ui_bold.Get(),
+                                  D2D1::RectF(4.0f, s.header_y, s.card_rect.right - 140.0f, s.header_y + 20.0f),
+                                  theme::TextSecondary);
+            if (s.show_autosave) {
+                std::wstring as = active_ ? T(L"変換中はロック中", L"Locked while active") : T(L"変更は自動保存", L"Auto-saved");
+                gpu_.DrawTextEllipsis(as, gpu_.Fonts().ui_xs.Get(),
+                                      D2D1::RectF(s.card_rect.right - 144.0f, s.header_y, s.card_rect.right - 4.0f, s.header_y + 20.0f),
+                                      theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            }
+
+            constexpr float kRad = 12.0f;
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+                D2D1::RectF(s.card_rect.left + 0.5f, s.card_rect.top + 0.5f, s.card_rect.right - 0.5f, s.card_rect.bottom - 0.5f),
+                kRad, kRad);
+            ctx->FillRoundedRectangle(rr, gpu_.Solid(theme::BgCard));
+            ctx->DrawRoundedRectangle(rr, gpu_.Solid(theme::BorderHairline), 0.9f);
+            ctx->DrawLine(D2D1::Point2F(s.card_rect.left + kRad, s.card_rect.top + 1.0f),
+                          D2D1::Point2F(s.card_rect.right - kRad, s.card_rect.top + 1.0f),
+                          gpu_.Solid(theme::BorderHairlineTop), 1.0f);
+        }
+
+        // 2. Horizontal Setting Rows inside each grouped container
+        for (const auto& item : rows) {
+            if (item.row_rect.bottom < -10.0f || item.row_rect.top > h + 10.0f) continue;
+
+            if (item.is_compat_child) {
+                ctx->FillRectangle(item.row_rect,
+                                   gpu_.Solid(theme::IsLightMode() ? Rgba(128, 156, 200, 0.06f) : Rgba(255, 255, 255, 0.022f)));
+            }
+
+            if (item.kind == SettingsRowItem::Combo) {
+                widgets::DrawSettingComboRow(gpu_, ctx, item.row_rect, item.ctrl_rect,
+                                             item.title, item.desc, ComboCurrentLabel(item.id),
+                                             hover_id_ == 200 + item.id, popup_.open && popup_.target_id == item.id,
+                                             item.enabled, item.draw_divider);
+            } else if (item.kind == SettingsRowItem::Toggle) {
+                widgets::DrawSettingToggleRow(gpu_, ctx, item.row_rect, item.title, item.desc,
+                                              item.toggle_val, hover_id_ == item.id, item.enabled,
+                                              item.draw_divider, theme::Gold);
+            } else if (item.kind == SettingsRowItem::Disclosure) {
+                bool hov = (hover_id_ == 530);
+                if (hov) {
+                    ctx->FillRectangle(item.row_rect,
+                                       gpu_.Solid(theme::IsLightMode() ? Rgba(52, 114, 206, 0.055f) : Rgba(255, 255, 255, 0.035f)));
+                }
+                float cy = (item.row_rect.top + item.row_rect.bottom) * 0.5f;
+                widgets::DrawMsIcon(gpu_, ctx, item.row_rect.left + 26.0f, cy, 15.5f, widgets::MsIcon::Tune,
+                                    hov ? theme::GoldBright : theme::TextSecondary, false);
+                gpu_.DrawTextEllipsis(item.title, gpu_.Fonts().ui_bold.Get(),
+                                      D2D1::RectF(item.row_rect.left + 42.0f, item.row_rect.top, item.row_rect.right - 40.0f, item.row_rect.bottom),
+                                      hov ? theme::TextPrimary : theme::TextSecondary,
+                                      DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                // Chevron down / up
+                float chx = item.row_rect.right - 24.0f;
+                float dir = settings_compat_open_ ? -1.0f : 1.0f;
+                auto* cb = gpu_.Solid(hov ? theme::GoldBright : theme::TextSecondary);
+                ctx->DrawLine(D2D1::Point2F(chx - 4.5f, cy - 2.0f * dir), D2D1::Point2F(chx, cy + 2.5f * dir), cb, 1.5f);
+                ctx->DrawLine(D2D1::Point2F(chx, cy + 2.5f * dir), D2D1::Point2F(chx + 4.5f, cy - 2.0f * dir), cb, 1.5f);
+                if (item.draw_divider) {
+                    ctx->DrawLine(D2D1::Point2F(item.row_rect.left, item.row_rect.bottom - 0.5f),
+                                  D2D1::Point2F(item.row_rect.right, item.row_rect.bottom - 0.5f),
+                                  gpu_.Solid(theme::BorderHairline), 0.9f);
+                }
+            } else if (item.kind == SettingsRowItem::ThemeSeg) {
+                float hw = (theme::RectW(item.ctrl_rect) - 8.0f) * 0.5f;
+                D2D1_RECT_F s0 = D2D1::RectF(item.ctrl_rect.left + 3.0f, item.ctrl_rect.top + 3.0f, item.ctrl_rect.left + 3.0f + hw, item.ctrl_rect.bottom - 3.0f);
+                D2D1_RECT_F s1 = D2D1::RectF(s0.right + 2.0f, item.ctrl_rect.top + 3.0f, item.ctrl_rect.right - 3.0f, item.ctrl_rect.bottom - 3.0f);
+                widgets::DrawSettingSegmentedRow(gpu_, ctx, item.row_rect, item.ctrl_rect, s0, s1,
+                                                 item.title, item.desc,
+                                                 T(L"ダーク", L"Dark"), T(L"エアリーライト", L"Airy Light"),
+                                                 theme::IsLightMode(), hover_id_ == 531, hover_id_ == 532, item.draw_divider);
+            } else if (item.kind == SettingsRowItem::LangSeg) {
+                float hw = (theme::RectW(item.ctrl_rect) - 8.0f) * 0.5f;
+                D2D1_RECT_F s0 = D2D1::RectF(item.ctrl_rect.left + 3.0f, item.ctrl_rect.top + 3.0f, item.ctrl_rect.left + 3.0f + hw, item.ctrl_rect.bottom - 3.0f);
+                D2D1_RECT_F s1 = D2D1::RectF(s0.right + 2.0f, item.ctrl_rect.top + 3.0f, item.ctrl_rect.right - 3.0f, item.ctrl_rect.bottom - 3.0f);
+                widgets::DrawSettingSegmentedRow(gpu_, ctx, item.row_rect, item.ctrl_rect, s0, s1,
+                                                 item.title, item.desc,
+                                                 L"日本語", L"English",
+                                                 !prefs_.japanese, hover_id_ == 533, hover_id_ == 534, item.draw_divider);
             }
         }
-        // All Settings toggle switches unified in champagne gold (theme::Gold)
-        widgets::DrawIosToggleRow(gpu_, ctx, loc(set_headroom_rect_), L"SafeHeadroom", prefs_.safe_headroom, hover_id_ == 502, !active_, theme::Gold);
-        widgets::DrawIosToggleRow(gpu_, ctx, loc(set_cuda_rect_), T(L"GPU FIR 高速化", L"GPU FIR Accel"), prefs_.cuda, hover_id_ == 503, !active_, theme::Gold);
-        widgets::DrawIosToggleRow(gpu_, ctx, loc(set_reconn_rect_), T(L"DAC 自動再接続", L"Auto Reconnect"), prefs_.auto_reconnect, hover_id_ == 505, !active_, theme::Gold);
-        widgets::DrawIosToggleRow(gpu_, ctx, loc(set_autostart_rect_), T(L"起動時に自動開始", L"Auto Start"), prefs_.auto_start, hover_id_ == 506, true, theme::Gold);
-        widgets::DrawIosToggleRow(gpu_, ctx, loc(set_gapless_rect_),
-                                  T(L"ギャップレス再生（シームレス連続再生）", L"Gapless Playback (Seamless)"),
-                                  prefs_.gapless_playback, hover_id_ == 516, true, theme::Gold);
-        widgets::DrawIosToggleRow(gpu_, ctx, loc(set_unlim_rect_),
-                                  T(L"プレーヤーのフォルダ別曲数上限（3000曲）を撤廃", L"Remove Player 3000-track folder limit"),
-                                  prefs_.player_unlimited_tracks, hover_id_ == 507, true, theme::Gold);
-        widgets::DrawIosToggleRow(gpu_, ctx, loc(set_light_rect_),
-                                  T(L"ライトモード", L"Light Mode"),
-                                  theme::IsLightMode(), hover_id_ == 509, true, theme::Gold);
-        widgets::DrawButton(gpu_, ctx, loc(set_lang_rect_),
-                            prefs_.japanese ? L"表示言語: 日本語 → English" : L"Language: English → 日本語",
-                            false, hover_id_ == 504, pressed_id_ == 504, true);
+
+        ctx->PopAxisAlignedClip();
+
+        // Subtle thin scrollbar when Settings pane overflows
+        if (settings_max_scroll_ > 1.0f) {
+            float total_h = h + settings_max_scroll_;
+            float bar_h = std::clamp(h * (h / std::max(1.0f, total_h)), 32.0f, h - 8.0f);
+            float bar_y = 2.0f + (settings_scroll_y_ / settings_max_scroll_) * (h - 4.0f - bar_h);
+            ctx->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(w - 6.0f, bar_y, w - 1.5f, bar_y + bar_h), 2.5f, 2.5f),
+                gpu_.Solid(theme::IsLightMode() ? Rgba(120, 145, 180, 0.36f) : Rgba(150, 155, 170, 0.28f)));
+        }
     }
 
     void DrawAboutView(ID2D1DeviceContext* ctx, float w, float h) {
@@ -3177,19 +3881,24 @@ private:
                                wr.right - about_reg_.rect.left, wr.bottom - about_reg_.rect.top);
         };
 
-        // Top luxury banner
+        // Top brand & version hero banner (theme-aware: luminous frosted porcelain in Light Mode, obsidian in Dark Mode)
+        const bool lm = theme::IsLightMode();
         D2D1_RECT_F ban = D2D1::RectF(20.0f, 18.0f, w - 20.0f, 112.0f);
-        ctx->FillRoundedRectangle(D2D1::RoundedRect(ban, 10.0f, 10.0f), gpu_.Solid(theme::BgOled));
-        ctx->DrawRoundedRectangle(D2D1::RoundedRect(ban, 10.0f, 10.0f), gpu_.Solid(theme::BorderOled), 1.1f);
+        ctx->FillRoundedRectangle(D2D1::RoundedRect(ban, 10.0f, 10.0f),
+                                  gpu_.Solid(lm ? Rgba(255, 255, 255, 0.88f) : theme::BgOled));
+        ctx->DrawRoundedRectangle(D2D1::RoundedRect(ban, 10.0f, 10.0f),
+                                  gpu_.Solid(lm ? theme::BorderSubtle : theme::BorderOled), 1.0f);
         ctx->DrawLine(D2D1::Point2F(ban.left + 28.0f, ban.top + 1.5f), D2D1::Point2F(ban.right - 28.0f, ban.top + 1.5f),
                       gpu_.Solid(theme::Gold), 1.6f);
 
-        gpu_.DrawTextEllipsis(L"Aurallis Core   v2.0.0", gpu_.Fonts().display_big.Get(),
-                              D2D1::RectF(ban.left + 24.0f, ban.top + 16.0f, ban.right - 24.0f, ban.top + 52.0f), theme::GoldOnOled);
+        gpu_.DrawTextEllipsis(L"Aurallis Core   v2.1.0", gpu_.Fonts().display_big.Get(),
+                              D2D1::RectF(ban.left + 24.0f, ban.top + 16.0f, ban.right - 24.0f, ban.top + 52.0f),
+                              lm ? theme::GoldBright : theme::GoldOnOled);
         gpu_.DrawTextEllipsis(T(L"64-bit FP64 / 106-bit Double-Double リアルタイム DSD512 / 768kHz PCM アップサンプラー ＆ 空間・アナログ出力段エンジン",
                                 L"64-bit FP64 / 106-bit Double-Double Real-Time DSD512 / 768 kHz PCM Upsampler, Spatial & Organic Analog Engine"),
                               gpu_.Fonts().ui_med.Get(),
-                              D2D1::RectF(ban.left + 24.0f, ban.top + 56.0f, ban.right - 24.0f, ban.top + 86.0f), theme::TextOnOledSecondary);
+                              D2D1::RectF(ban.left + 24.0f, ban.top + 56.0f, ban.right - 24.0f, ban.top + 86.0f),
+                              lm ? theme::TextSecondary : theme::TextOnOledSecondary);
 
         // Software Update Card (in-app GitHub Releases updater)
         D2D1_RECT_F upd = D2D1::RectF(20.0f, 126.0f, w - 20.0f, 292.0f);
@@ -3208,17 +3917,17 @@ private:
             upd_status = T(L"最新リリースを確認しています…", L"Checking GitHub Releases…");
             upd_col = theme::IceBlue;
         } else if (!has_update_result_) {
-            upd_status = T(L"現在のバージョン: v2.0.0（「アップデートを確認」で最新リリースを確認できます）",
-                           L"Current version: v2.0.0 (Click 'Check for Updates' to query GitHub Releases)");
+            upd_status = T(L"現在のバージョン: v2.1.0（「アップデートを確認」で最新リリースを確認できます）",
+                           L"Current version: v2.1.0 (Click 'Check for Updates' to query GitHub Releases)");
         } else if (!latest_update_.ok) {
             upd_status = T(L"確認に失敗しました: ", L"Update check failed: ") + latest_update_.error;
             upd_col = theme::Amber;
         } else if (latest_update_.update_available) {
             upd_status = T(L"新しいバージョン v", L"New version v") + theme::Utf8ToWide(latest_update_.latest_version) +
-                         T(L" が利用可能です！（現在: v2.0.0）", L" is available! (Current: v2.0.0)");
+                         T(L" が利用可能です！（現在: v2.1.0）", L" is available! (Current: v2.1.0)");
             upd_col = theme::GoldBright;
         } else {
-            upd_status = T(L"最新バージョン（v2.0.0）をお使いです。（公開中最新: ", L"You are up to date (v2.0.0). Latest public: ") +
+            upd_status = T(L"最新バージョン（v2.1.0）をお使いです。（公開中最新: ", L"You are up to date (v2.1.0). Latest public: ") +
                          theme::Utf8ToWide(latest_update_.tag_name.empty() ? latest_update_.latest_version : latest_update_.tag_name) + L")";
             upd_col = theme::Emerald;
         }
@@ -3721,10 +4430,9 @@ private:
     // Hit Testing & Mouse / Keyboard / Drag Interaction
     // =========================================================================
     bool IsOverActiveVolumeDial(float mx, float my) const {
-        D2D1_POINT_2F c{}; float r = 0.0f;
-        if (active_tab_ == MainTab::Home) { c = home_dial_center_; r = home_dial_radius_ + 14.0f; }
-        else if (active_tab_ == MainTab::Player) { c = player_dial_center_; r = player_dial_radius_ + 12.0f; }
-        else return false;
+        if (active_tab_ != MainTab::Home) return false;
+        D2D1_POINT_2F c = home_dial_center_;
+        float r = home_dial_radius_ + 14.0f;
         return (mx - c.x) * (mx - c.x) + (my - c.y) * (my - c.y) <= r * r;
     }
 
@@ -3871,7 +4579,7 @@ private:
             float total_h = nowplaying::ComputeLyricsTotalHeight(current_lyrics_, has_current_lyrics_, view_h);
             return nowplaying::ComputeListScrollbar(np_layout_.list_clip, np_lyrics_scroll_y_, total_h);
         }
-        const auto& q = !play_queue_.empty() ? play_queue_ : tracks_;
+        const auto& q = play_queue_;
         float total_h = static_cast<float>(q.size()) * nowplaying::kQueueRowH;
         return nowplaying::ComputeListScrollbar(np_layout_.list_clip, np_queue_scroll_y_, total_h);
     }
@@ -3882,9 +4590,11 @@ private:
         float range = std::max(1.0f, theme::RectH(sb.track) - theme::RectH(sb.thumb));
         float frac = std::clamp((thumb_top - sb.track.top) / range, 0.0f, 1.0f);
         if (np_right_tab_ == 0) {
+            np_lyrics_scroller_.Stop();
             np_lyrics_scroll_y_ = frac * sb.max_scroll;
             np_lyrics_manual_until_ = NowSec() + 5.0;
         } else {
+            np_queue_scroller_.Stop();
             np_queue_scroll_y_ = frac * sb.max_scroll;
         }
     }
@@ -3905,7 +4615,7 @@ private:
     int HitTestNowPlayingQueue(float mx, float my, int* out_sub = nullptr) const {
         if (out_sub) *out_sub = 0;
         if (!now_playing_open_ || np_right_tab_ != 1) return -1;
-        const auto& q = !play_queue_.empty() ? play_queue_ : tracks_;
+        const auto& q = play_queue_;
         if (q.empty() || !theme::PtInRectF(mx, my, np_layout_.list_clip)) return -1;
         auto sb = GetActiveNpScrollbar();
         if (sb.visible && mx >= sb.track.left - 3.0f) return -1;
@@ -3927,14 +4637,42 @@ private:
     }
 
     int HitTestId(float mx, float my) const {
+        // 1. Always hit-test Persistent Left Sidebar & Dedicated Bottom Transport Bar FIRST (available on EVERY view!)
+        if (theme::PtInRectF(mx, my, header_theme_rect_))      return 107;
+        if (theme::PtInRectF(mx, my, src_player_rect_))        return 108;
+        if (theme::PtInRectF(mx, my, src_asio_rect_))          return 109;
+        if (theme::PtInRectF(mx, my, nav_nowplaying_rect_))    return 111;
+        if (theme::PtInRectF(mx, my, nav_player_rect_))        return 103;
+        if (theme::PtInRectF(mx, my, nav_home_rect_))          return 102;
+        if (theme::PtInRectF(mx, my, nav_peq_rect_))           return 101;
+        if (theme::PtInRectF(mx, my, nav_settings_rect_))      return 100;
+        if (theme::PtInRectF(mx, my, start_btn_rect_))         return 104;
+        if (theme::PtInRectF(mx, my, stop_btn_rect_))          return 105;
+        if (theme::PtInRectF(mx, my, pl_tab_folders_rect_))    return 430;
+        if (theme::PtInRectF(mx, my, pl_tab_playlists_rect_))  return 431;
+        if (theme::PtInRectF(mx, my, pl_side_add_rect_))       return 432;
+        if (theme::PtInRectF(mx, my, pl_side_del_rect_))       return 433;
+        if (lib_.left_tab == 1) {
+            if (theme::PtInRectF(mx, my, pl_pl_new_rect_)) return 450;
+            if (theme::PtInRectF(mx, my, pl_pl_ren_rect_)) return 451;
+            if (theme::PtInRectF(mx, my, pl_pl_del_rect_)) return 452;
+            if (theme::PtInRectF(mx, my, pl_pl_up_rect_))  return 453;
+            if (theme::PtInRectF(mx, my, pl_pl_dn_rect_))  return 454;
+        }
+        // Bottom Transport Bar
+        if (theme::PtInRectF(mx, my, transport_track_rect_))   return 700;
+        if (theme::PtInRectF(mx, my, player_shuffle_rect_))    return 405;
+        if (theme::PtInRectF(mx, my, player_prev_rect_))       return 401;
+        if (theme::PtInRectF(mx, my, player_play_rect_))       return 402;
+        if (theme::PtInRectF(mx, my, player_next_rect_))       return 404;
+        if (theme::PtInRectF(mx, my, player_repeat_rect_))     return 406;
+        if (theme::PtInRectF(mx, my, player_deck_fav_rect_))   return 407;
+        if (theme::PtInRectF(mx, my, player_seek_rect_))       return 410;
+        if (theme::PtInRectF(mx, my, transport_mute_rect_))    return 301;
+        if (theme::PtInRectF(mx, my, transport_vol_rect_))     return 302;
+
+        // 2. Main Canvas: Now Playing View
         if (now_playing_open_) {
-            if (theme::PtInRectF(mx, my, np_layout_.close_btn))    return 710;
-            if (theme::PtInRectF(mx, my, np_layout_.seek_rect))    return 711;
-            if (theme::PtInRectF(mx, my, np_layout_.shuffle_btn))  return 712;
-            if (theme::PtInRectF(mx, my, np_layout_.prev_btn))     return 713;
-            if (theme::PtInRectF(mx, my, np_layout_.play_btn))     return 714;
-            if (theme::PtInRectF(mx, my, np_layout_.next_btn))     return 715;
-            if (theme::PtInRectF(mx, my, np_layout_.repeat_btn))   return 716;
             if (theme::PtInRectF(mx, my, np_layout_.fav_btn))      return 717;
             if (theme::PtInRectF(mx, my, np_layout_.waveform_btn)) return 718;
             if (theme::PtInRectF(mx, my, np_show_detail_ ? np_layout_.detail_rect : np_layout_.art_rect)) return 719;
@@ -3942,20 +4680,6 @@ private:
             if (theme::PtInRectF(mx, my, np_layout_.tab_queue))    return 721;
             if (np_right_tab_ == 0 && theme::PtInRectF(mx, my, np_layout_.refresh_btn)) return 722;
             return 0;
-        }
-        if (theme::PtInRectF(mx, my, header_theme_rect_)) return 107;
-        if (theme::PtInRectF(mx, my, nav_settings_rect_)) return 100;
-        if (theme::PtInRectF(mx, my, nav_peq_rect_))      return 101;
-        if (theme::PtInRectF(mx, my, nav_home_rect_))     return 102;
-        if (theme::PtInRectF(mx, my, nav_player_rect_))   return 103;
-        if (theme::PtInRectF(mx, my, start_btn_rect_))    return 104;
-        if (theme::PtInRectF(mx, my, stop_btn_rect_))     return 105;
-        if (mini_player_layout_.visible && theme::PtInRectF(mx, my, mini_player_layout_.card)) {
-            if (theme::PtInRectF(mx, my, mini_player_layout_.prev_btn))   return 701;
-            if (theme::PtInRectF(mx, my, mini_player_layout_.play_btn))   return 702;
-            if (theme::PtInRectF(mx, my, mini_player_layout_.next_btn))   return 703;
-            if (theme::PtInRectF(mx, my, mini_player_layout_.expand_btn)) return 704;
-            return 700;
         }
 
         // Check HOME info (ⓘ) buttons BEFORE combos_ so caption-row ⓘ icons are never swallowed by combo hit-rects!
@@ -4065,14 +4789,20 @@ private:
             if (theme::PtInRectF(mx, my, set_diag_rect_))   return 106;
             if (theme::PtInRectF(mx, my, set_rescan_rect_)) return 501;
             if (settings_subtab_ == 0) {
-                if (theme::PtInRectF(mx, my, set_headroom_rect_))  return 502;
-                if (theme::PtInRectF(mx, my, set_cuda_rect_))      return 503;
-                if (theme::PtInRectF(mx, my, set_lang_rect_))      return 504;
-                if (theme::PtInRectF(mx, my, set_reconn_rect_))    return 505;
-                if (theme::PtInRectF(mx, my, set_autostart_rect_)) return 506;
-                if (theme::PtInRectF(mx, my, set_gapless_rect_))   return 516;
-                if (theme::PtInRectF(mx, my, set_unlim_rect_))     return 507;
-                if (theme::PtInRectF(mx, my, set_light_rect_))     return 509;
+                for (int i = 0; i < 4; ++i) {
+                    if (theme::PtInRectF(mx, my, set_cat_rects_[i])) return 540 + i;
+                }
+                if (theme::PtInRectF(mx, my, set_compat_rect_))      return 530;
+                if (theme::PtInRectF(mx, my, set_theme_dark_rect_))  return 531;
+                if (theme::PtInRectF(mx, my, set_theme_light_rect_)) return 532;
+                if (theme::PtInRectF(mx, my, set_lang_ja_rect_))     return 533;
+                if (theme::PtInRectF(mx, my, set_lang_en_rect_))     return 534;
+                if (theme::PtInRectF(mx, my, set_headroom_rect_))    return 502;
+                if (theme::PtInRectF(mx, my, set_cuda_rect_))        return 503;
+                if (theme::PtInRectF(mx, my, set_reconn_rect_))      return 505;
+                if (theme::PtInRectF(mx, my, set_autostart_rect_))   return 506;
+                if (theme::PtInRectF(mx, my, set_gapless_rect_))     return 516;
+                if (theme::PtInRectF(mx, my, set_unlim_rect_))       return 507;
                 if (prefs_.IsPcm() && theme::PtInRectF(mx, my, set_pcm_int_rect_)) return 508;
             } else {
                 if (theme::PtInRectF(mx, my, about_booth_rect_))       return 520;
@@ -4088,8 +4818,9 @@ private:
     void MarkRegionForRedrawByActiveTab() {
         if (active_tab_ == MainTab::Home) { home_controls_reg_.MarkDirty(); home_volume_reg_.MarkDirty(); }
         else if (active_tab_ == MainTab::PeqDsp) { dsp_spatial_reg_.MarkDirty(); dsp_peq_reg_.MarkDirty(); dsp_stage_reg_.MarkDirty(); dsp_loud_reg_.MarkDirty(); dsp_conv_reg_.MarkDirty(); }
-        else if (active_tab_ == MainTab::Player) { player_side_reg_.MarkDirty(); player_deck_reg_.MarkDirty(); player_list_reg_.MarkDirty(); }
-        else { settings_bar_reg_.MarkDirty(); settings_io_reg_.MarkDirty(); settings_engine_reg_.MarkDirty(); about_reg_.MarkDirty(); }
+        else if (active_tab_ == MainTab::Player) { player_list_reg_.MarkDirty(); }
+        else if (active_tab_ == MainTab::Settings) { settings_bar_reg_.MarkDirty(); settings_io_reg_.MarkDirty(); settings_engine_reg_.MarkDirty(); about_reg_.MarkDirty(); }
+        header_reg_.MarkDirty();
         footer_reg_.MarkDirty();
         dirty_.MarkFull();
         RenderFrame(true);
@@ -4099,6 +4830,11 @@ private:
         if (dragging_volume_) {
             double step = (GetKeyState(VK_SHIFT) & 0x8000) ? 0.1 : 0.25;
             SetVolumeDb(drag_start_vol_ + (drag_start_y_ - my) * step);
+            return;
+        }
+        if (dragging_transport_vol_) {
+            double frac = std::clamp(static_cast<double>((mx - transport_vol_rect_.left) / std::max(1.0f, theme::RectW(transport_vol_rect_))), 0.0, 1.0);
+            SetVolumeDb(std::round((-60.0 + frac * 60.0) * 2.0) / 2.0);
             return;
         }
         if (drag_knob_id_ != 0) {
@@ -4138,7 +4874,7 @@ private:
             return;
         }
         if (dragging_np_queue_idx_ >= 0) {
-            const auto& q = !play_queue_.empty() ? play_queue_ : tracks_;
+            const auto& q = play_queue_;
             auto sb = GetActiveNpScrollbar();
             if (my < np_layout_.list_clip.top + 24.0f) np_queue_scroll_y_ = std::max(0.0f, np_queue_scroll_y_ - 10.0f);
             else if (my > np_layout_.list_clip.bottom - 24.0f) np_queue_scroll_y_ = std::min(sb.max_scroll, np_queue_scroll_y_ + 10.0f);
@@ -4179,6 +4915,14 @@ private:
             return;
         }
 
+        // Always track Sidebar Folders/Playlists hover on ANY tab!
+        int ns = HitTestSideRow(mx, my);
+        if (ns != hover_side_idx_) {
+            hover_side_idx_ = ns;
+            header_reg_.MarkDirty();
+            SchedulePartialRedraw(header_reg_.rect);
+        }
+
         if (now_playing_open_) {
             auto sb = GetActiveNpScrollbar();
             bool hsb = sb.visible && theme::PtInRectF(mx, my, D2D1::RectF(sb.track.left - 3.0f, sb.track.top, sb.track.right + 3.0f, sb.track.bottom));
@@ -4192,6 +4936,8 @@ private:
                 hover_np_lyric_idx_ = nl;
                 hover_np_queue_idx_ = nq;
                 hover_np_queue_sub_ = nqs;
+                header_reg_.MarkDirty();
+                footer_reg_.MarkDirty();
                 dirty_.MarkFull();
                 RenderFrame(true);
             }
@@ -4220,7 +4966,6 @@ private:
                 player_list_reg_.MarkDirty();
                 SchedulePartialRedraw(player_list_reg_.rect);
             }
-            int ns = HitTestSideRow(mx, my);
             int na = -1, nasub = 0;
             int nt = -1, ntsub = 0;
             if (!hsb) {
@@ -4230,7 +4975,6 @@ private:
                     nt = HitTestTrackRow(mx, my, (lib_.view_mode == 2 && active_artist_detail_.empty()) ? nullptr : &ntsub);
                 }
             }
-            if (ns != hover_side_idx_) { hover_side_idx_ = ns; player_side_reg_.MarkDirty(); SchedulePartialRedraw(player_side_reg_.rect); }
             if (na != hover_album_idx_ || nasub != hover_album_sub_ || nt != hover_track_idx_ || ntsub != hover_track_sub_) {
                 hover_album_idx_ = na; hover_album_sub_ = nasub;
                 hover_track_idx_ = nt; hover_track_sub_ = ntsub;
@@ -4290,9 +5034,41 @@ private:
             return;
         }
 
-        // Handle Fullscreen Now Playing overlay first
+        // Sidebar folder/playlist clicks work globally from ANY view!
+        if (int srow = HitTestSideRow(mx, my); srow >= 0) {
+            OnSideRowClicked(srow, mx, dbl);
+            return;
+        }
+
+        // Dedicated Bottom Transport Bar seekbar & volume slider work globally from ANY view!
+        if (theme::PtInRectF(mx, my, player_seek_rect_)) {
+            if (active_player_session_ && player_dur_sec_ > 0.1) {
+                dragging_seek_ = true; SetCapture(hwnd_); UpdateSeekFromMouse(mx, false);
+            }
+            return;
+        }
+        if (theme::PtInRectF(mx, my, transport_vol_rect_)) {
+            if (dbl) { SetVolumeDb(-3.0); SaveAllNow(); return; }
+            if (!stopping_) {
+                dragging_transport_vol_ = true;
+                SetCapture(hwnd_);
+                double frac = std::clamp(static_cast<double>((mx - transport_vol_rect_.left) / std::max(1.0f, theme::RectW(transport_vol_rect_))), 0.0, 1.0);
+                SetVolumeDb(std::round((-60.0 + frac * 60.0) * 2.0) / 2.0);
+            }
+            return;
+        }
+
+        // Handle Embedded Now Playing Canvas
         if (now_playing_open_) {
-            // Check draggable right-side scrollbar (Lyrics & Queue)
+            int npid = HitTestId(mx, my);
+            if (npid != 0) {
+                pressed_id_ = npid;
+                header_reg_.MarkDirty();
+                footer_reg_.MarkDirty();
+                dirty_.MarkFull();
+                RenderFrame(true);
+                return;
+            }
             auto sb = GetActiveNpScrollbar();
             if (sb.visible && theme::PtInRectF(mx, my, D2D1::RectF(sb.track.left - 3.0f, sb.track.top, sb.track.right + 3.0f, sb.track.bottom))) {
                 if (theme::PtInRectF(mx, my, sb.thumb)) {
@@ -4303,19 +5079,6 @@ private:
                 }
                 dragging_np_scrollbar_ = true;
                 SetCapture(hwnd_);
-                dirty_.MarkFull();
-                RenderFrame(true);
-                return;
-            }
-            int npid = HitTestId(mx, my);
-            if (npid == 711 && active_player_session_ && player_dur_sec_ > 0.1) {
-                dragging_np_seek_ = true;
-                SetCapture(hwnd_);
-                UpdateNpSeekFromMouse(mx, false);
-                return;
-            }
-            if (npid != 0) {
-                pressed_id_ = npid;
                 dirty_.MarkFull();
                 RenderFrame(true);
                 return;
@@ -4337,7 +5100,6 @@ private:
                 int qidx = HitTestNowPlayingQueue(mx, my, &qsub);
                 if (qidx >= 0) {
                     if (qsub == 1) {
-                        // Grab '=' handle to drag-reorder queue track
                         dragging_np_queue_idx_ = qidx;
                         np_queue_drag_target_ = qidx;
                         SetCapture(hwnd_);
@@ -4449,8 +5211,6 @@ private:
                 SchedulePartialRedraw(player_list_reg_.rect);
                 return;
             }
-            int srow = HitTestSideRow(mx, my);
-            if (srow >= 0) { OnSideRowClicked(srow, mx, dbl); return; }
             if (lib_.view_mode == 0 && active_album_detail_ < 0) {
                 int asub = 0;
                 D2D1_RECT_F anchor{};
@@ -4460,6 +5220,8 @@ private:
                         OpenAlbumPlaylistMenu(ai, anchor);
                     } else if (asub == 2) {
                         ToggleAlbumFavorite(ai);
+                    } else if (asub == 3 && !albums_[static_cast<size_t>(ai)].track_indices.empty()) {
+                        PlayTrackAt(albums_[static_cast<size_t>(ai)].track_indices[0]);
                     } else {
                         active_album_detail_ = ai; track_scroll_y_ = 0.0f;
                         RebuildInteractiveRects();
@@ -4517,6 +5279,7 @@ private:
             return;
         }
         if (dragging_volume_) { dragging_volume_ = false; ReleaseCapture(); SaveAllNow(); MarkRegionForRedrawByActiveTab(); return; }
+        if (dragging_transport_vol_) { dragging_transport_vol_ = false; ReleaseCapture(); SaveAllNow(); footer_reg_.MarkDirty(); MarkRegionForRedrawByActiveTab(); return; }
         if (drag_knob_id_ != 0) { drag_knob_id_ = 0; ReleaseCapture(); SaveAllNow(); MarkRegionForRedrawByActiveTab(); return; }
         if (dragging_peq_node_ >= 0) { dragging_peq_node_ = -1; ReleaseCapture(); SaveAllNow(); dsp_peq_reg_.MarkDirty(); SchedulePartialRedraw(dsp_peq_reg_.rect); return; }
         if (dragging_norm_lufs_) { UpdateNormLufsFromMouse(mx, true); dragging_norm_lufs_ = false; ReleaseCapture(); return; }
@@ -4549,28 +5312,39 @@ private:
 
     void OnMouseWheel(float mx, float my, int delta, bool shift) {
         if (info_modal_open_ || guide_modal_open_) {
-            modal_scroll_y_ = std::clamp(modal_scroll_y_ - (delta / 120.0f) * 76.0f, 0.0f, modal_max_scroll_);
-            dirty_.MarkFull();
-            RenderFrame(true);
+            modal_scroller_.AddWheelImpulse(delta, 780.0f);
+            UpdateAnimTimer();
             return;
         }
         if (popup_.open && theme::PtInRectF(mx, my, popup_.popup_rect)) {
-            popup_.scroll_y = std::clamp(popup_.scroll_y - (delta / 120.0f) * popup_.row_h * 2.5f, 0.0f, popup_.MaxScroll());
-            RenderFrame(true);
+            popup_scroller_.AddWheelImpulse(delta, 720.0f);
+            UpdateAnimTimer();
+            return;
+        }
+        if (theme::PtInRectF(mx, my, pl_side_list_rect_)) {
+            if (lib_.left_tab == 0) {
+                folder_scroller_.AddWheelImpulse(delta, 740.0f);
+            } else {
+                playlist_scroller_.AddWheelImpulse(delta, 680.0f);
+            }
+            UpdateAnimTimer();
+            return;
+        }
+        if ((theme::PtInRectF(mx, my, transport_vol_rect_) || theme::PtInRectF(mx, my, transport_mute_rect_)) && !stopping_) {
+            double step = shift ? 0.1 : 0.5;
+            SetVolumeDb(std::round((prefs_.volume_db + (delta > 0 ? step : -step)) * 10.0) / 10.0);
+            SaveAllNow();
             return;
         }
         if (now_playing_open_) {
             if (theme::PtInRectF(mx, my, np_layout_.list_clip)) {
-                auto sb = GetActiveNpScrollbar();
                 if (np_right_tab_ == 0 && has_current_lyrics_) {
-                    np_lyrics_scroll_y_ = std::clamp(np_lyrics_scroll_y_ - (delta / 120.0f) * 92.0f, 0.0f, sb.max_scroll);
+                    np_lyrics_scroller_.AddWheelImpulse(delta, 840.0f);
                     np_lyrics_manual_until_ = NowSec() + 4.5;
-                    dirty_.MarkFull();
-                    RenderFrame(true);
+                    UpdateAnimTimer();
                 } else if (np_right_tab_ == 1) {
-                    np_queue_scroll_y_ = std::clamp(np_queue_scroll_y_ - (delta / 120.0f) * 96.0f, 0.0f, sb.max_scroll);
-                    dirty_.MarkFull();
-                    RenderFrame(true);
+                    np_queue_scroller_.AddWheelImpulse(delta, 880.0f);
+                    UpdateAnimTimer();
                 }
             }
             return;
@@ -4606,25 +5380,21 @@ private:
             dsp_peq_reg_.MarkDirty(); SchedulePartialRedraw(dsp_peq_reg_.rect);
             return;
         }
-        if (active_tab_ == MainTab::Player && theme::PtInRectF(mx, my, pl_side_list_rect_)) {
-            float view_h = std::max(1.0f, theme::RectH(pl_side_list_rect_) - 10.0f);
-            if (lib_.left_tab == 0) {
-                float max_s = std::max(0.0f, static_cast<float>(folder_tree_.size()) * 28.0f - view_h);
-                folder_tree_scroll_y_ = std::clamp(folder_tree_scroll_y_ - (delta / 120.0f) * 84.0f, 0.0f, max_s);
-            } else {
-                float max_s = std::max(0.0f, static_cast<float>(lib_.playlists.size()) * 34.0f - view_h);
-                playlist_scroll_y_ = std::clamp(playlist_scroll_y_ - (delta / 120.0f) * 68.0f, 0.0f, max_s);
+        if (active_tab_ == MainTab::Settings && settings_subtab_ == 0 && theme::PtInRectF(mx, my, settings_engine_reg_.rect)) {
+            if (settings_max_scroll_ > 1.0f) {
+                settings_cat_manual_ = false;
+                settings_scroller_.AddWheelImpulse(delta, 780.0f);
+                UpdateAnimTimer();
             }
-            player_side_reg_.MarkDirty(); SchedulePartialRedraw(player_side_reg_.rect);
             return;
         }
         if (active_tab_ == MainTab::Player && theme::PtInRectF(mx, my, player_list_view_rect_)) {
             if (lib_.view_mode == 0 && active_album_detail_ < 0) {
-                album_scroll_y_ = std::max(0.0f, album_scroll_y_ - (delta / 120.0f) * 90.0f);
+                album_scroller_.AddWheelImpulse(delta, 940.0f);
             } else {
-                track_scroll_y_ = std::max(0.0f, track_scroll_y_ - (delta / 120.0f) * 102.0f);
+                track_scroller_.AddWheelImpulse(delta, 920.0f);
             }
-            player_list_reg_.MarkDirty(); SchedulePartialRedraw(player_list_reg_.rect);
+            UpdateAnimTimer();
         }
     }
 
@@ -4657,7 +5427,11 @@ private:
         if (items.empty()) return;
         popup_.open = true;
         popup_.target_id = cid;
-        popup_.anchor_rect = D2D1::RectF(field_rect.left, field_rect.top + 22.0f, field_rect.right, field_rect.bottom);
+        // Horizontal settings rows pass the exact dropdown box rect directly; stacked fields offset past 22px caption
+        const bool is_settings_row = (active_tab_ == MainTab::Settings && cid >= CMB_INPUT && cid <= CMB_UI_FPS);
+        popup_.anchor_rect = is_settings_row
+            ? field_rect
+            : D2D1::RectF(field_rect.left, field_rect.top + 22.0f, field_rect.right, field_rect.bottom);
         popup_.items = std::move(items);
         std::string cur = ComboCurrentValue(cid);
         popup_.selected_index = -1;
@@ -4672,10 +5446,14 @@ private:
         if (popup_.open) popup_.Close();
         prev_tab_ = active_tab_;
         active_tab_ = next;
-        tab_anim_t_ = 0.0f;
-        // Pause high-FPS spectrum redraw briefly during tab switch so 240fps never stalls transitions!
-        spec_pause_until_ = NowSec() + 0.24;
+        now_playing_open_ = (active_tab_ == MainTab::NowPlaying);
+        if (now_playing_open_ && has_now_playing_ && lyrics_track_id_ != now_playing_track_.TrackId()) {
+            RequestLyricsForCurrentTrack(false);
+        }
+        tab_anim_t_ = now_playing_open_ ? 1.0f : 0.0f;
+        spec_pause_until_ = NowSec() + 0.20;
         ComputeLayout(false);
+        header_reg_.MarkDirty();
         footer_reg_.MarkDirty();
         dirty_.MarkFull();
         UpdateAnimTimer();
@@ -4687,18 +5465,36 @@ private:
             case 100: SwitchTab(MainTab::Settings); return;
             case 101: SwitchTab(MainTab::PeqDsp); return;
             case 102: SwitchTab(MainTab::Home); return;
-            case 103: SwitchTab(MainTab::Player); return;
-            case 104: StartSession(false, ""); return;
+            case 103:
+                if (active_tab_ == MainTab::Player) {
+                    NavigatePlayerBack();
+                    return;
+                }
+                SwitchTab(MainTab::Player);
+                return;
+            case 111: SwitchTab(MainTab::NowPlaying); return;
+            case 104: external_source_mode_ = true; StartSession(false, ""); return;
             case 105: StopSession(); return;
             case 106: ExportDiagnosticReportAsync(); return;
             case 107: ToggleLightMode(); return;
+            case 108:
+                external_source_mode_ = false;
+                if (active_ && !active_player_session_) StopSession();
+                RebuildInteractiveRects();
+                header_reg_.MarkDirty(); dirty_.MarkFull(); RenderFrame(true);
+                return;
+            case 109:
+                external_source_mode_ = true;
+                if (active_ && active_player_session_) StopSession();
+                if (active_tab_ == MainTab::NowPlaying) SwitchTab(MainTab::Home);
+                else { RebuildInteractiveRects(); header_reg_.MarkDirty(); dirty_.MarkFull(); RenderFrame(true); }
+                return;
             case 110: StopSession(); return;
 
-            // Mini-player & Fullscreen Now Playing actions
             case 700:
             case 704:
-                if (now_playing_open_) CloseNowPlayingOverlay();
-                else OpenNowPlayingOverlay();
+                if (active_tab_ == MainTab::NowPlaying) SwitchTab(MainTab::Player);
+                else SwitchTab(MainTab::NowPlaying);
                 return;
             case 701:
             case 713:
@@ -4724,14 +5520,14 @@ private:
                 shuffle_ = !shuffle_;
                 pending_shuffle_next_idx_ = -1;
                 SyncGaplessNextToEngine();
-                player_deck_reg_.MarkDirty();
+                footer_reg_.MarkDirty();
                 dirty_.MarkFull(); RenderFrame(true);
                 return;
             case 716:
                 repeat_mode_ = (repeat_mode_ + 1) % 3;
                 pending_shuffle_next_idx_ = -1;
                 SyncGaplessNextToEngine();
-                player_deck_reg_.MarkDirty();
+                footer_reg_.MarkDirty();
                 dirty_.MarkFull(); RenderFrame(true);
                 return;
             case 717:
@@ -4742,7 +5538,7 @@ private:
                 return;
             case 718:
                 np_show_spectrum_ = !np_show_spectrum_;
-                np_layout_ = nowplaying::ComputeFullscreenLayout(gpu_.WidthDip(), gpu_.HeightDip(), ui_sc_, np_show_spectrum_);
+                np_layout_ = nowplaying::ComputeFullscreenLayout(canvas_rect_, ui_sc_, np_show_spectrum_, true);
                 UpdateAnimTimer();
                 dirty_.MarkFull(); RenderFrame(true);
                 return;
@@ -4890,12 +5686,12 @@ private:
             case 402: TogglePlayPause(); return;
             case 403: if (active_player_session_) StopSession(); return;
             case 404: PlayPrevNext(+1); return;
-            case 405: shuffle_ = !shuffle_; pending_shuffle_next_idx_ = -1; SyncGaplessNextToEngine(); player_deck_reg_.MarkDirty(); SchedulePartialRedraw(player_deck_reg_.rect); return;
-            case 406: repeat_mode_ = (repeat_mode_ + 1) % 3; pending_shuffle_next_idx_ = -1; SyncGaplessNextToEngine(); player_deck_reg_.MarkDirty(); SchedulePartialRedraw(player_deck_reg_.rect); return;
-            case 407: if (has_now_playing_) TogglePathFavorite(now_playing_track_.TrackId(), now_playing_track_.title); return;
+            case 405: shuffle_ = !shuffle_; pending_shuffle_next_idx_ = -1; SyncGaplessNextToEngine(); footer_reg_.MarkDirty(); SchedulePartialRedraw(footer_reg_.rect); return;
+            case 406: repeat_mode_ = (repeat_mode_ + 1) % 3; pending_shuffle_next_idx_ = -1; SyncGaplessNextToEngine(); footer_reg_.MarkDirty(); SchedulePartialRedraw(footer_reg_.rect); return;
+            case 407: if (has_now_playing_) { TogglePathFavorite(now_playing_track_.TrackId(), now_playing_track_.title); footer_reg_.MarkDirty(); dirty_.MarkFull(); RenderFrame(true); } return;
             case 421: BrowseFiles(); return;
-            case 430: lib_.left_tab = 0; lib_.Save(player_lib_path_); RebuildInteractiveRects(); player_side_reg_.MarkDirty(); SchedulePartialRedraw(player_side_reg_.rect); return;
-            case 431: lib_.left_tab = 1; lib_.Save(player_lib_path_); RebuildInteractiveRects(); player_side_reg_.MarkDirty(); SchedulePartialRedraw(player_side_reg_.rect); return;
+            case 430: lib_.left_tab = 0; lib_.Save(player_lib_path_); RebuildInteractiveRects(); header_reg_.MarkDirty(); SchedulePartialRedraw(header_reg_.rect); return;
+            case 431: lib_.left_tab = 1; lib_.Save(player_lib_path_); RebuildInteractiveRects(); header_reg_.MarkDirty(); SchedulePartialRedraw(header_reg_.rect); return;
             case 432: if (lib_.left_tab == 0) BrowseFolder(); else ImportPlaylistM3u(); return;
             case 433: if (lib_.left_tab == 0) RemoveSelectedFolder(); else ExportPlaylistM3u(); return;
             case 440: lib_.view_mode = 0; active_album_detail_ = -1; lib_.Save(player_lib_path_); RebuildInteractiveRects(); player_list_reg_.MarkDirty(); SchedulePartialRedraw(player_list_reg_.rect); return;
@@ -4932,8 +5728,33 @@ private:
             case 506: prefs_.auto_start = !prefs_.auto_start; SaveAllNow(); settings_engine_reg_.MarkDirty(); SchedulePartialRedraw(settings_engine_reg_.rect); return;
             case 516: prefs_.gapless_playback = !prefs_.gapless_playback; SaveAllNow(); SyncGaplessNextToEngine(); settings_engine_reg_.MarkDirty(); SchedulePartialRedraw(settings_engine_reg_.rect); return;
             case 507: prefs_.player_unlimited_tracks = !prefs_.player_unlimited_tracks; SaveAllNow(); settings_engine_reg_.MarkDirty(); SchedulePartialRedraw(settings_engine_reg_.rect); return;
-            case 508: if (!active_) { prefs_.pcm_integer_multiple = !prefs_.pcm_integer_multiple; SaveAllNow(); settings_io_reg_.MarkDirty(); SchedulePartialRedraw(settings_io_reg_.rect); } return;
+            case 508: if (!active_) { prefs_.pcm_integer_multiple = !prefs_.pcm_integer_multiple; SaveAllNow(); settings_engine_reg_.MarkDirty(); SchedulePartialRedraw(settings_engine_reg_.rect); } return;
             case 509: ToggleLightMode(); return;
+            case 530:
+                settings_compat_open_ = !settings_compat_open_;
+                RebuildInteractiveRects();
+                settings_io_reg_.MarkDirty();
+                settings_engine_reg_.MarkDirty();
+                dirty_.MarkFull();
+                RenderFrame(true);
+                return;
+            case 531: SetLightMode(false); return;
+            case 532: SetLightMode(true); return;
+            case 533: if (!prefs_.japanese) { prefs_.japanese = true; SaveAllNow(); UpdateEnvironmentStatus(); RebuildInteractiveRects(); InvalidateAllRegions(); RenderFrame(true); } return;
+            case 534: if (prefs_.japanese) { prefs_.japanese = false; SaveAllNow(); UpdateEnvironmentStatus(); RebuildInteractiveRects(); InvalidateAllRegions(); RenderFrame(true); } return;
+            case 540: case 541: case 542: case 543: {
+                int cidx = id - 540;
+                settings_active_cat_ = cidx;
+                settings_cat_manual_ = true;
+                settings_scroller_.Stop();
+                settings_scroll_y_ = std::clamp(settings_sec_offsets_[cidx], 0.0f, settings_max_scroll_);
+                RebuildInteractiveRects();
+                settings_io_reg_.MarkDirty();
+                settings_engine_reg_.MarkDirty();
+                dirty_.MarkFull();
+                RenderFrame(true);
+                return;
+            }
             case 510: settings_subtab_ = 0; ComputeLayout(false); InvalidateAllRegions(); RenderFrame(true); return;
             case 511: settings_subtab_ = 1; ComputeLayout(false); InvalidateAllRegions(); RenderFrame(true); return;
             case 520: ShellExecuteW(hwnd_, L"open", L"https://hamu-aurallis.booth.pm/", nullptr, nullptr, SW_SHOWNORMAL); return;
@@ -5012,12 +5833,14 @@ private:
         if (active_tab_ != MainTab::Player) return false;
         if (lib_.view_mode == 0 && active_album_detail_ >= 0) {
             active_album_detail_ = -1;
+            track_scroller_.Stop();
             RebuildInteractiveRects();
             player_list_reg_.MarkDirty(); SchedulePartialRedraw(player_list_reg_.rect);
             return true;
         }
         if (lib_.view_mode == 2 && !active_artist_detail_.empty()) {
             active_artist_detail_.clear();
+            track_scroller_.Stop();
             RebuildInteractiveRects();
             player_list_reg_.MarkDirty(); SchedulePartialRedraw(player_list_reg_.rect);
             return true;
@@ -5235,7 +6058,7 @@ private:
             folder_tree_.push_back(std::move(nd));
         }
         folder_tree_scroll_y_ = 0.0f;
-        player_side_reg_.MarkDirty();
+        header_reg_.MarkDirty();
     }
 
     // Expand parent folder nodes cleanly down to `target_path` without ever adding child folders as root!
@@ -5262,10 +6085,10 @@ private:
     }
 
     D2D1_RECT_F EffectiveTrackListClip() const {
-        D2D1_RECT_F clip = theme::PadRect(player_list_view_rect_, 6.0f);
+        D2D1_RECT_F clip = player_list_view_rect_;
         if (lib_.view_mode == 0 && active_album_detail_ >= 0 && active_album_detail_ < static_cast<int>(albums_.size())) {
-            float left_w = std::clamp(theme::RectW(clip) * 0.25f, 184.0f, 244.0f);
-            return D2D1::RectF(clip.left + left_w + 10.0f, clip.top, clip.right, clip.bottom);
+            float left_w = std::clamp(theme::RectW(clip) * 0.25f, 200.0f, 270.0f);
+            return D2D1::RectF(clip.left + left_w + 20.0f, clip.top, clip.right, clip.bottom);
         }
         return clip;
     }
@@ -5279,10 +6102,11 @@ private:
             float cw = theme::RectW(clip) - 10.0f;
             float target_tile = static_cast<float>(std::clamp(lib_.album_tile_px, 104, 260));
             int cols = std::max(2, static_cast<int>(std::floor(cw / target_tile)));
-            float tile_w = cw / static_cast<float>(cols);
-            float tile_h = tile_w + 38.0f;
+            float gap_x = 20.0f, gap_y = 24.0f;
+            float tile_w = (cw - gap_x * static_cast<float>(cols - 1)) / static_cast<float>(cols);
+            float row_pitch = (tile_w + 46.0f) + gap_y;
             int rows = (static_cast<int>(albums_.size()) + cols - 1) / cols;
-            total_h = rows * tile_h;
+            total_h = std::max(0.0f, rows * row_pitch - gap_y);
             max_s = std::max(0.0f, total_h - view_h);
             scroll_y = std::clamp(album_scroll_y_, 0.0f, max_s);
         } else if (lib_.view_mode == 2 && active_artist_detail_.empty()) {
@@ -5320,8 +6144,13 @@ private:
         float bar_h = std::max(30.0f, tr_h * (vh / std::max(1.0f, th)));
         float avail = std::max(1.0f, tr_h - bar_h);
         float ratio = std::clamp((thumb_top_y - tr.top) / avail, 0.0f, 1.0f);
-        if (lib_.view_mode == 0 && active_album_detail_ < 0) album_scroll_y_ = ratio * ms;
-        else track_scroll_y_ = ratio * ms;
+        if (lib_.view_mode == 0 && active_album_detail_ < 0) {
+            album_scroller_.Stop();
+            album_scroll_y_ = ratio * ms;
+        } else {
+            track_scroller_.Stop();
+            track_scroll_y_ = ratio * ms;
+        }
         player_list_reg_.MarkDirty();
         SchedulePartialRedraw(player_list_reg_.rect);
     }
@@ -5369,44 +6198,45 @@ private:
                                     std::make_move_iterator(children.end()));
             }
         }
-        player_side_reg_.MarkDirty();
-        SchedulePartialRedraw(player_side_reg_.rect);
+        header_reg_.MarkDirty();
+        SchedulePartialRedraw(header_reg_.rect);
     }
 
     int HitTestSideRow(float mx, float my) const {
         if (!theme::PtInRectF(mx, my, pl_side_list_rect_)) return -1;
         if (lib_.left_tab == 0) {
-            int idx = static_cast<int>(std::floor((my - (pl_side_list_rect_.top + 5.0f) + folder_tree_scroll_y_) / 28.0f));
+            int idx = static_cast<int>(std::floor((my - (pl_side_list_rect_.top + 2.0f) + folder_tree_scroll_y_) / 28.0f));
             return (idx >= 0 && idx < static_cast<int>(folder_tree_.size())) ? idx : -1;
         }
-        int idx = static_cast<int>(std::floor((my - (pl_side_list_rect_.top + 6.0f) + playlist_scroll_y_) / 34.0f));
+        int idx = static_cast<int>(std::floor((my - (pl_side_list_rect_.top + 2.0f) + playlist_scroll_y_) / 32.0f));
         return (idx >= 0 && idx < static_cast<int>(lib_.playlists.size())) ? idx : -1;
     }
 
-    // sub_out: 0=tile body, 1=top-left ⋮ menu, 2=bottom-right ♡ favorite
+    // sub_out: 0=tile body, 1=top-left ⋮ menu, 2=top-right ♡ favorite, 3=bottom-right Play FAB
     int HitTestAlbumTile(float mx, float my, int* sub_out = nullptr, D2D1_RECT_F* anchor_out = nullptr) const {
         if (sub_out) *sub_out = 0;
-        D2D1_RECT_F clip = theme::PadRect(player_list_view_rect_, 6.0f);
+        D2D1_RECT_F clip = player_list_view_rect_;
         if (!theme::PtInRectF(mx, my, clip)) return -1;
         float cw = theme::RectW(clip) - 10.0f;
         float target_tile = static_cast<float>(std::clamp(lib_.album_tile_px, 104, 260));
         int cols = std::max(2, static_cast<int>(std::floor(cw / target_tile)));
-        float tile_w = cw / static_cast<float>(cols);
-        float tile_h = tile_w + 38.0f;
-        int c = static_cast<int>(std::floor((mx - clip.left) / tile_w));
-        int r = static_cast<int>(std::floor((my - clip.top + album_scroll_y_) / tile_h));
+        float gap_x = 20.0f, gap_y = 24.0f;
+        float tile_w = (cw - gap_x * static_cast<float>(cols - 1)) / static_cast<float>(cols);
+        float tile_h = tile_w + 46.0f;
+        float row_pitch = tile_h + gap_y;
+        int c = static_cast<int>(std::floor((mx - clip.left) / (tile_w + gap_x)));
+        int r = static_cast<int>(std::floor((my - clip.top + album_scroll_y_) / row_pitch));
         if (c < 0 || c >= cols || r < 0) return -1;
+        float tx = clip.left + c * (tile_w + gap_x);
+        float ty = clip.top + r * row_pitch - album_scroll_y_;
+        if (mx > tx + tile_w || my > ty + tile_h) return -1;
         int idx = r * cols + c;
         if (idx < 0 || idx >= static_cast<int>(albums_.size())) return -1;
 
-        float tx = clip.left + c * tile_w + 5.0f;
-        float ty = clip.top + r * tile_h - album_scroll_y_ + 5.0f;
-        D2D1_RECT_F card = D2D1::RectF(tx, ty, tx + tile_w - 10.0f, ty + tile_h - 10.0f);
-        float art_s = theme::RectW(card) - 12.0f;
-        D2D1_RECT_F ar = D2D1::RectF(card.left + 6.0f, card.top + 6.0f, card.left + 6.0f + art_s, card.top + 6.0f + art_s);
-
-        D2D1_RECT_F menu_r = D2D1::RectF(ar.left + 1.0f, ar.top + 1.0f, ar.left + 30.0f, ar.top + 30.0f);
-        D2D1_RECT_F fav_r  = D2D1::RectF(ar.right - 30.0f, ar.bottom - 30.0f, ar.right - 1.0f, ar.bottom - 1.0f);
+        D2D1_RECT_F ar = D2D1::RectF(tx, ty, tx + tile_w, ty + tile_w);
+        D2D1_RECT_F menu_r = D2D1::RectF(ar.left + 2.0f, ar.top + 2.0f, ar.left + 32.0f, ar.top + 32.0f);
+        D2D1_RECT_F fav_r  = D2D1::RectF(ar.right - 32.0f, ar.top + 2.0f, ar.right - 2.0f, ar.top + 32.0f);
+        D2D1_RECT_F play_r = D2D1::RectF(ar.right - 40.0f, ar.bottom - 40.0f, ar.right - 4.0f, ar.bottom - 4.0f);
         if (sub_out) {
             if (theme::PtInRectF(mx, my, menu_r)) {
                 *sub_out = 1;
@@ -5414,6 +6244,9 @@ private:
             } else if (theme::PtInRectF(mx, my, fav_r)) {
                 *sub_out = 2;
                 if (anchor_out) *anchor_out = fav_r;
+            } else if (theme::PtInRectF(mx, my, play_r)) {
+                *sub_out = 3;
+                if (anchor_out) *anchor_out = play_r;
             }
         }
         return idx;
@@ -5461,9 +6294,9 @@ private:
     void OnSideRowClicked(int idx, float mx = -1.0f, bool dbl = false) {
         if (lib_.left_tab == 0 && idx >= 0 && idx < static_cast<int>(folder_tree_.size())) {
             const auto& nd = folder_tree_[static_cast<size_t>(idx)];
-            float indent = 8.0f + std::min(nd.depth, 6) * 14.0f;
-            float chev_left = pl_side_list_rect_.left + 5.0f + indent - 4.0f;
-            float chev_right = chev_left + 18.0f;
+            float indent = 6.0f + std::min(nd.depth, 5) * 12.0f;
+            float chev_left = pl_side_list_rect_.left + indent - 4.0f;
+            float chev_right = chev_left + 16.0f;
             if (nd.has_children && (dbl || (mx >= chev_left && mx <= chev_right))) {
                 ToggleFolderTreeNode(idx);
                 if (!dbl) return;
@@ -5475,16 +6308,17 @@ private:
             viewing_playlist_idx_ = -1;
             prefs_.last_player_folder = theme::WideToUtf8(path);
             SaveAllNow();
-            RebuildInteractiveRects();
-            player_side_reg_.MarkDirty();
+            if (active_tab_ != MainTab::Player) SwitchTab(MainTab::Player);
+            else { RebuildInteractiveRects(); header_reg_.MarkDirty(); }
             ScanFolderAsync(path);
         } else if (lib_.left_tab == 1 && idx >= 0 && idx < static_cast<int>(lib_.playlists.size())) {
             selected_playlist_idx_ = idx;
             viewing_playlist_idx_ = idx;
             LoadPlaylistIntoTracks(idx);
-            lib_.view_mode = 1; // Show ordered track list immediately for playlists
+            lib_.view_mode = 1;
+            if (active_tab_ != MainTab::Player) SwitchTab(MainTab::Player);
             RebuildInteractiveRects();
-            player_list_reg_.MarkDirty(); player_side_reg_.MarkDirty();
+            player_list_reg_.MarkDirty(); header_reg_.MarkDirty();
             dirty_.MarkFull(); RenderFrame(true);
         }
     }
@@ -5561,8 +6395,8 @@ private:
         } else {
             ShowPlayerToast(T(L"お気に入りから解除: ", L"Removed from Favorites: ") + title, { path });
         }
-        player_side_reg_.MarkDirty();
-        player_deck_reg_.MarkDirty();
+        header_reg_.MarkDirty();
+        footer_reg_.MarkDirty();
         player_list_reg_.MarkDirty();
         dirty_.MarkFull(); RenderFrame(true);
     }
@@ -5600,8 +6434,8 @@ private:
             lib_.Save(player_lib_path_);
             ShowPlayerToast(T(L"アルバムをお気に入りに追加: ", L"Added album to Favorites: ") + ag.album_name);
         }
-        player_side_reg_.MarkDirty();
-        player_deck_reg_.MarkDirty();
+        header_reg_.MarkDirty();
+        footer_reg_.MarkDirty();
         player_list_reg_.MarkDirty();
         dirty_.MarkFull(); RenderFrame(true);
     }
@@ -5615,8 +6449,8 @@ private:
         player_toast_text_.clear();
         KillTimer(hwnd_, kToastTimerId);
         if (viewing_playlist_idx_ == 0) LoadPlaylistIntoTracks(0);
-        player_side_reg_.MarkDirty();
-        player_deck_reg_.MarkDirty();
+        header_reg_.MarkDirty();
+        footer_reg_.MarkDirty();
         player_list_reg_.MarkDirty();
         dirty_.MarkFull(); RenderFrame(true);
     }
@@ -5668,7 +6502,7 @@ private:
                 int added = lib_.AddTracksToPlaylist(idx, pending_pl_paths_, false);
                 lib_.Save(player_lib_path_);
                 ShowPlayerToast(name + T(L" を作成して ", L" created (+") + std::to_wstring(added) + T(L" 曲追加しました", L" tracks)"));
-                player_side_reg_.MarkDirty();
+                header_reg_.MarkDirty();
                 dirty_.MarkFull(); RenderFrame(true);
             }
             return;
@@ -5682,8 +6516,8 @@ private:
                 if (viewing_playlist_idx_ == static_cast<int>(pl_idx)) LoadPlaylistIntoTracks(viewing_playlist_idx_);
                 std::wstring nm = (pl_idx == 0) ? T(L"お気に入り", L"Favorites") : lib_.playlists[pl_idx].name;
                 ShowPlayerToast(nm + T(L" に ", L": +") + std::to_wstring(added) + T(L" 曲追加しました", L" tracks added"));
-                player_side_reg_.MarkDirty();
-                player_deck_reg_.MarkDirty();
+                header_reg_.MarkDirty();
+                footer_reg_.MarkDirty();
                 player_list_reg_.MarkDirty();
                 dirty_.MarkFull(); RenderFrame(true);
             }
@@ -5710,7 +6544,7 @@ private:
         pl.name = name;
         if (viewing_playlist_idx_ == selected_playlist_idx_) folder_label_ = name;
         lib_.Save(player_lib_path_);
-        player_side_reg_.MarkDirty();
+        header_reg_.MarkDirty();
         player_list_reg_.MarkDirty();
         dirty_.MarkFull(); RenderFrame(true);
     }
@@ -5730,7 +6564,7 @@ private:
             LoadPlaylistIntoTracks(viewing_playlist_idx_);
         }
         RebuildInteractiveRects();
-        player_side_reg_.MarkDirty();
+        header_reg_.MarkDirty();
         player_list_reg_.MarkDirty();
         dirty_.MarkFull(); RenderFrame(true);
     }
@@ -5744,8 +6578,8 @@ private:
         else if (viewing_playlist_idx_ == next) viewing_playlist_idx_ = selected_playlist_idx_;
         selected_playlist_idx_ = next;
         lib_.Save(player_lib_path_);
-        player_side_reg_.MarkDirty();
-        SchedulePartialRedraw(player_side_reg_.rect);
+        header_reg_.MarkDirty();
+        SchedulePartialRedraw(header_reg_.rect);
     }
 
     void MoveSelectedTrackInPlaylist(int delta) {
@@ -5786,7 +6620,7 @@ private:
         }
         lib_.Save(player_lib_path_);
         RebuildAlbumGroups();
-        player_side_reg_.MarkDirty();
+        header_reg_.MarkDirty();
         player_list_reg_.MarkDirty();
         dirty_.MarkFull(); RenderFrame(true);
     }
@@ -5847,7 +6681,7 @@ private:
             selected_folder_idx_ = -1;
             lib_.Save(player_lib_path_);
             RebuildFolderTree();
-            SchedulePartialRedraw(player_side_reg_.rect);
+            SchedulePartialRedraw(header_reg_.rect);
         }
     }
 
@@ -5965,7 +6799,7 @@ private:
                     RebuildFolderTree();
                     prefs_.last_player_folder = theme::WideToUtf8(folder);
                     SaveAllNow();
-                    player_side_reg_.MarkDirty();
+                    header_reg_.MarkDirty();
                     ScanFolderAsync(folder);
                 }
             }
@@ -6003,7 +6837,7 @@ private:
                 }
                 if (folder_label_.empty()) folder_label_ = T(L"追加ファイル", L"Added Files");
                 RebuildAlbumGroups();
-                player_list_reg_.MarkDirty(); player_deck_reg_.MarkDirty();
+                player_list_reg_.MarkDirty(); footer_reg_.MarkDirty();
                 dirty_.MarkFull(); RenderFrame(true);
             }
         }
@@ -6147,9 +6981,58 @@ private:
         std::string sum = dsp_.Summary();
         std::string amp = prefs_.AmpArguments();
         std::vector<std::string> recent_logs(recent_engine_logs_.begin(), recent_engine_logs_.end());
+        std::vector<std::string> render_logs(recent_render_logs_.begin(), recent_render_logs_.end());
+
+        // Snapshot UI / Rendering / FramePacer diagnostics on the UI thread
+        FramePacerStats fp = frame_pacer_.SnapshotStats();
+        double mon_hz = (fp.monitor_hz > 1.0) ? fp.monitor_hz : FramePacer::QueryDwmRefreshHz();
+        std::ostringstream render_ss;
+        render_ss << "Renderer Backend   : D3D11 + D2D1.1 + "
+                  << (gpu_.IsDirectComposition() ? "DirectComposition (Flip-Sequential)" : "HWND SwapChain (Flip-Sequential)")
+                  << (gpu_.IsWarpSoftware() ? " [WARP SOFTWARE]" : " [Hardware]") << "\n"
+                  << "GPU Adapter        : " << theme::WideToUtf8(adapter) << "\n"
+                  << "Display / Window   : " << gpu_.WidthPx() << "x" << gpu_.HeightPx() << " px"
+                  << " (" << static_cast<int>(std::round(gpu_.WidthDip())) << "x" << static_cast<int>(std::round(gpu_.HeightDip()))
+                  << " DIP @ " << static_cast<int>(std::round(gpu_.Dpi())) << " DPI, "
+                  << static_cast<int>(std::round(gpu_.Scale() * 100.0f)) << "%)\n"
+                  << "Monitor DWM Hz     : " << (mon_hz > 1.0 ? std::to_string(mon_hz) : "unavailable")
+                  << " | ui_fps_limit=" << prefs_.ui_fps_limit
+                  << " | theme=" << (theme::IsLightMode() ? "AiryLight" : "Dark") << "\n"
+                  << "FramePacer State   : active=" << (fp.active ? "1" : "0")
+                  << " dwm_paced=" << (fp.dwm_paced ? "1" : "0")
+                  << " dwm_divisor=" << fp.dwm_divisor
+                  << " mode=" << fp.fallback_reason << "\n"
+                  << "FramePacer Ticks   : posted=" << fp.ticks_posted
+                  << " acked=" << fp.ticks_acked
+                  << " timeout=" << fp.ticks_timeout
+                  << " input_deferred=" << render_input_deferred_count_
+                  << " dwm_fast_ret=" << fp.dwm_fast_returns
+                  << " dwm_fail=" << fp.dwm_failures << "\n";
+        {
+            char fb[512];
+            double avg_f = frame_counter_ > 0 ? (frame_ms_sum_ / static_cast<double>(frame_counter_)) : 0.0;
+            std::snprintf(fb, sizeof(fb),
+                          "Frame Timings      : frames=%llu last=%.2fms avg=%.2fms max=%.2fms stalls(>=35ms)=%llu\n"
+                          "Present1 Timings   : total=%llu vsync=%llu nosync=%llu avg=%.2fms max=%.2fms stalls=%llu\n"
+                          "Device / Capture   : recreates=%llu capture_cancels=%llu last_EndDraw=0x%08lX last_Present1=0x%08lX\n",
+                          static_cast<unsigned long long>(frame_counter_), last_frame_ms_, avg_f, max_frame_ms_,
+                          static_cast<unsigned long long>(render_stall_count_),
+                          static_cast<unsigned long long>(gpu_.PresentCount()),
+                          static_cast<unsigned long long>(gpu_.PresentVsyncCount()),
+                          static_cast<unsigned long long>(gpu_.PresentNoSyncCount()),
+                          gpu_.AvgPresentMs(), gpu_.MaxPresentMs(),
+                          static_cast<unsigned long long>(gpu_.PresentStallCount()),
+                          static_cast<unsigned long long>(gpu_.RecreateCount()),
+                          static_cast<unsigned long long>(render_capture_cancel_count_),
+                          static_cast<unsigned long>(gpu_.LastEndDrawHr()),
+                          static_cast<unsigned long>(gpu_.LastPresentHr()));
+            render_ss << fb;
+        }
+        std::string render_diag = render_ss.str();
+
         HWND target = hwnd_;
         EngineBridge* eng = engine_.get();
-        std::thread([drv, log_dir, adapter, sum, amp, recent_logs, target, eng]() {
+        std::thread([drv, log_dir, adapter, sum, amp, render_diag, render_logs, recent_logs, target, eng]() {
             std::string diag = eng->RunDiagnoseSync(drv);
             std::error_code ec;
             std::filesystem::create_directories(log_dir, ec);
@@ -6162,12 +7045,17 @@ private:
             std::ofstream f(out_p, std::ios::binary | std::ios::trunc);
             if (f) {
                 f << "=====================================================================\n"
-                  << "Aurallis Core v2.0.0 Diagnostic Report\n"
+                  << "Aurallis Core v2.1.0 Diagnostic Report\n"
                   << "=====================================================================\n"
                   << "GPU Adapter : " << theme::WideToUtf8(adapter) << "\n"
                   << "Organic Amp : " << amp << "\n"
                   << "Pre-DSP     : " << (sum.empty() ? "Bypass" : sum) << "\n\n"
-                  << "=== Engine Probe (--diagnose) ===\n" << diag << "\n";
+                  << "=== UI / Rendering / FramePacer Diagnostics ===\n" << render_diag;
+                if (!render_logs.empty()) {
+                    f << "\n--- Recent UI / Render Events ---\n";
+                    for (const auto& l : render_logs) f << l << "\n";
+                }
+                f << "\n=== Engine Probe (--diagnose) ===\n" << diag << "\n";
                 if (!recent_logs.empty()) {
                     f << "\n=== Recent Engine Runtime Log (Current Session) ===\n";
                     for (const auto& l : recent_logs) f << l << "\n";
@@ -6196,20 +7084,20 @@ private:
             engine_->SendCommand(b);
         }
         home_volume_reg_.MarkDirty();
-        player_deck_reg_.MarkDirty();
+        footer_reg_.MarkDirty();
         dsp_loud_reg_.MarkDirty();
         if (active_tab_ == MainTab::Home) SchedulePartialRedraw(home_volume_reg_.rect);
-        else if (active_tab_ == MainTab::Player) SchedulePartialRedraw(player_deck_reg_.rect);
         else if (active_tab_ == MainTab::PeqDsp) SchedulePartialRedraw(dsp_loud_reg_.rect);
+        SchedulePartialRedraw(footer_reg_.rect);
     }
 
     void ToggleMute() {
         if (stopping_) return;
         muted_ = !muted_;
         if (active_) engine_->SendCommand(muted_ ? "mute 1" : "mute 0");
-        home_volume_reg_.MarkDirty(); player_deck_reg_.MarkDirty();
+        home_volume_reg_.MarkDirty(); footer_reg_.MarkDirty();
         if (active_tab_ == MainTab::Home) SchedulePartialRedraw(home_volume_reg_.rect);
-        else if (active_tab_ == MainTab::Player) SchedulePartialRedraw(player_deck_reg_.rect);
+        SchedulePartialRedraw(footer_reg_.rect);
     }
 
     void UpdateNormLufsFromMouse(float mx, bool commit) {
@@ -6357,7 +7245,7 @@ private:
             char b[48]; std::snprintf(b, sizeof(b), "seek %.2f", player_pos_sec_);
             engine_->SendCommand(b);
         }
-        player_deck_reg_.MarkDirty();
+        footer_reg_.MarkDirty();
         footer_reg_.MarkDirty();
     }
 
@@ -6368,8 +7256,8 @@ private:
             char b[48]; std::snprintf(b, sizeof(b), "seek %.2f", player_pos_sec_);
             engine_->SendCommand(b);
         }
-        player_deck_reg_.MarkDirty(); footer_reg_.MarkDirty();
-        SchedulePartialRedraw(player_deck_reg_.rect);
+        footer_reg_.MarkDirty(); footer_reg_.MarkDirty();
+        SchedulePartialRedraw(footer_reg_.rect);
         SchedulePartialRedraw(footer_reg_.rect);
     }
 
@@ -6384,43 +7272,24 @@ private:
             char b[48]; std::snprintf(b, sizeof(b), "seek %.2f", player_pos_sec_);
             engine_->SendCommand(b);
         }
-        player_deck_reg_.MarkDirty();
+        footer_reg_.MarkDirty();
         footer_reg_.MarkDirty();
         dirty_.MarkFull();
         RenderFrame(true);
     }
 
     void OpenNowPlayingOverlay() {
-        if (popup_.open) popup_.Close();
-        now_playing_open_ = true;
-        hover_id_ = 0; pressed_id_ = 0;
-        hover_np_lyric_idx_ = -1; hover_np_queue_idx_ = -1; hover_np_queue_sub_ = 0;
-        hover_np_scrollbar_ = false; dragging_np_scrollbar_ = false;
-        dragging_np_queue_idx_ = -1; np_queue_drag_target_ = -1;
-        np_layout_ = nowplaying::ComputeFullscreenLayout(gpu_.WidthDip(), gpu_.HeightDip(), ui_sc_, np_show_spectrum_);
-        if (has_now_playing_ && lyrics_track_id_ != now_playing_track_.TrackId()) {
-            RequestLyricsForCurrentTrack(false);
-        }
-        UpdateAnimTimer();
-        dirty_.MarkFull();
-        RenderFrame(true);
+        SwitchTab(MainTab::NowPlaying);
     }
 
     void CloseNowPlayingOverlay() {
-        if (!now_playing_open_) return;
-        now_playing_open_ = false;
+        if (active_tab_ != MainTab::NowPlaying) return;
         np_show_detail_ = false;
         dragging_np_seek_ = false;
         dragging_np_scrollbar_ = false;
         dragging_np_queue_idx_ = -1;
         np_queue_drag_target_ = -1;
-        hover_id_ = 0; pressed_id_ = 0;
-        hover_np_scrollbar_ = false;
-        hover_np_lyric_idx_ = -1; hover_np_queue_idx_ = -1; hover_np_queue_sub_ = 0;
-        footer_reg_.MarkDirty();
-        UpdateAnimTimer();
-        dirty_.MarkFull();
-        RenderFrame(true);
+        SwitchTab(MainTab::Player);
     }
 
     void RequestLyricsForCurrentTrack(bool force_refresh) {
@@ -6433,6 +7302,8 @@ private:
         }
         lyrics_track_id_ = now_playing_track_.TrackId();
         lyrics_loading_ = true;
+        np_lyrics_focus_idx_ = -1.0f;
+        np_lyrics_scroller_.Stop();
         if (force_refresh) {
             has_current_lyrics_ = false;
             current_lyrics_ = {};
@@ -6442,20 +7313,12 @@ private:
     }
 
     void PlayQueueItemAt(int idx) {
-        if (play_queue_.empty() && !tracks_.empty()) {
-            play_queue_ = tracks_;
-            play_queue_idx_ = playing_track_idx_;
-        }
         if (idx < 0 || idx >= static_cast<int>(play_queue_.size())) return;
         play_queue_idx_ = idx;
         PlayTrackInfo(play_queue_[static_cast<size_t>(idx)]);
     }
 
     void ReorderQueueItem(int from, int insert_slot) {
-        if (play_queue_.empty() && !tracks_.empty()) {
-            play_queue_ = tracks_;
-            play_queue_idx_ = playing_track_idx_;
-        }
         int n = static_cast<int>(play_queue_.size());
         if (from < 0 || from >= n) return;
         int to = std::clamp(insert_slot, 0, n);
@@ -6477,10 +7340,6 @@ private:
     }
 
     void MoveQueueItem(int idx, int delta) {
-        if (play_queue_.empty() && !tracks_.empty()) {
-            play_queue_ = tracks_;
-            play_queue_idx_ = playing_track_idx_;
-        }
         int dst = idx + delta;
         if (idx < 0 || dst < 0 || idx >= static_cast<int>(play_queue_.size()) || dst >= static_cast<int>(play_queue_.size())) return;
         std::swap(play_queue_[static_cast<size_t>(idx)], play_queue_[static_cast<size_t>(dst)]);
@@ -6491,10 +7350,6 @@ private:
     }
 
     void RemoveQueueItem(int idx) {
-        if (play_queue_.empty() && !tracks_.empty()) {
-            play_queue_ = tracks_;
-            play_queue_idx_ = playing_track_idx_;
-        }
         if (idx < 0 || idx >= static_cast<int>(play_queue_.size())) return;
         play_queue_.erase(play_queue_.begin() + idx);
         if (play_queue_.empty()) {
@@ -6534,7 +7389,7 @@ private:
             if (player_is_playing_) { engine_->SendCommand("pause"); player_is_playing_ = false; }
             else if (has_now_playing_) { engine_->SendCommand("resume_play"); player_is_playing_ = true; }
             else if (!tracks_.empty()) PlayTrackAt(selected_track_idx_ >= 0 ? selected_track_idx_ : 0);
-            player_deck_reg_.MarkDirty(); SchedulePartialRedraw(player_deck_reg_.rect);
+            footer_reg_.MarkDirty(); SchedulePartialRedraw(footer_reg_.rect);
             return;
         }
         if (!tracks_.empty()) PlayTrackAt(selected_track_idx_ >= 0 ? selected_track_idx_ : 0);
@@ -6581,10 +7436,10 @@ private:
     }
 
     int PickNextQueueIndex(bool auto_advance) {
-        const auto& q = !play_queue_.empty() ? play_queue_ : tracks_;
+        const auto& q = play_queue_;
         int n = static_cast<int>(q.size());
         if (n <= 0) return -1;
-        int cur = !play_queue_.empty() ? play_queue_idx_ : playing_track_idx_;
+        int cur = play_queue_idx_;
         if (cur < 0 || cur >= n) cur = 0;
         if (auto_advance && repeat_mode_ == 2) return cur;
         if (shuffle_ && n > 1) {
@@ -6615,9 +7470,11 @@ private:
             engine_->SendCommand("clear_next");
             return;
         }
-        if (play_queue_.empty() && !tracks_.empty()) {
-            play_queue_ = tracks_;
-            play_queue_idx_ = playing_track_idx_;
+        if (play_queue_.empty()) {
+            queued_next_token_ = 0;
+            queued_next_idx_ = -1;
+            engine_->SendCommand("clear_next");
+            return;
         }
         int next_idx = PickNextQueueIndex(true);
         if (next_idx < 0 || next_idx >= static_cast<int>(play_queue_.size())) {
@@ -6652,17 +7509,64 @@ private:
         } else {
             StartSession(true, play_cmd);
         }
-        player_deck_reg_.MarkDirty(); player_list_reg_.MarkDirty(); footer_reg_.MarkDirty();
+        footer_reg_.MarkDirty(); player_list_reg_.MarkDirty(); footer_reg_.MarkDirty();
         dirty_.MarkFull(); RenderFrame(true);
+    }
+
+    // Build playback queue scoped to the selected album (or current playlist when viewing a playlist)
+    void BuildQueueForTrack(int idx) {
+        play_queue_.clear();
+        play_queue_idx_ = -1;
+        if (idx < 0 || idx >= static_cast<int>(tracks_.size())) return;
+
+        // When playing inside an explicit Playlist, enqueue that playlist's tracks
+        if (viewing_playlist_idx_ >= 0) {
+            play_queue_ = tracks_;
+            play_queue_idx_ = idx;
+            return;
+        }
+
+        // Otherwise, enqueue ONLY the tracks belonging to the selected/matching album
+        int album_idx = -1;
+        if (active_album_detail_ >= 0 && active_album_detail_ < static_cast<int>(albums_.size())) {
+            const auto& ag = albums_[static_cast<size_t>(active_album_detail_)];
+            if (std::find(ag.track_indices.begin(), ag.track_indices.end(), idx) != ag.track_indices.end()) {
+                album_idx = active_album_detail_;
+            }
+        }
+        if (album_idx < 0) {
+            for (size_t ai = 0; ai < albums_.size(); ++ai) {
+                const auto& ti = albums_[ai].track_indices;
+                if (std::find(ti.begin(), ti.end(), idx) != ti.end()) {
+                    album_idx = static_cast<int>(ai);
+                    break;
+                }
+            }
+        }
+
+        if (album_idx >= 0) {
+            const auto& ag = albums_[static_cast<size_t>(album_idx)];
+            play_queue_.reserve(ag.track_indices.size());
+            for (int ti : ag.track_indices) {
+                if (ti >= 0 && ti < static_cast<int>(tracks_.size())) {
+                    if (ti == idx) play_queue_idx_ = static_cast<int>(play_queue_.size());
+                    play_queue_.push_back(tracks_[static_cast<size_t>(ti)]);
+                }
+            }
+        }
+        if (play_queue_.empty()) {
+            play_queue_.push_back(tracks_[static_cast<size_t>(idx)]);
+            play_queue_idx_ = 0;
+        } else if (play_queue_idx_ < 0) {
+            play_queue_idx_ = 0;
+        }
     }
 
     void PlayTrackAt(int idx) {
         if (idx < 0 || idx >= static_cast<int>(tracks_.size())) return;
         if (active_ && !active_player_session_) return;
         selected_track_idx_ = idx;
-        // Snapshot playing queue so Prev/Next/Auto-Advance keeps working even if user browses another folder!
-        play_queue_ = tracks_;
-        play_queue_idx_ = idx;
+        BuildQueueForTrack(idx);
         PlayTrackInfo(tracks_[static_cast<size_t>(idx)]);
     }
 
@@ -6723,6 +7627,7 @@ private:
         ComputeLayout(false);
         InvalidateAllRegions();
         UpdateAnimTimer();
+        UpdateEnvPollTimer();
         RenderFrame(true);
     }
 
@@ -6806,7 +7711,9 @@ private:
                 if (s > 0.0) {
                     live_speed_x_ = s;
                     home_signal_reg_.MarkDirty();
-                    if (active_tab_ == MainTab::Home) SchedulePartialRedraw(home_signal_reg_.rect);
+                    header_reg_.MarkDirty();
+                    // Avoid blocking synchronous Present1 inside WM_ENGINE_EVENT while FramePacer is running
+                    if (!anim_timer_on_ && active_tab_ == MainTab::Home) SchedulePartialRedraw(home_signal_reg_.rect);
                 }
             } catch (...) {}
             return false;
@@ -6821,12 +7728,10 @@ private:
                 }
                 if (d > 0.0) player_dur_sec_ = d;
                 player_is_playing_ = (pl != 0);
-                player_deck_reg_.MarkDirty();
                 footer_reg_.MarkDirty();
-                if (now_playing_open_) {
+                if (now_playing_open_ || anim_timer_on_) {
                     UpdateAnimTimer();
                 } else {
-                    if (active_tab_ == MainTab::Player) SchedulePartialRedraw(player_deck_reg_.rect);
                     SchedulePartialRedraw(footer_reg_.rect);
                 }
             }
@@ -6840,7 +7745,7 @@ private:
                 live_norm_active_ = (act != 0);
                 if (changed) {
                     home_volume_reg_.MarkDirty();
-                    if (active_tab_ == MainTab::Home) SchedulePartialRedraw(home_volume_reg_.rect);
+                    if (!anim_timer_on_ && active_tab_ == MainTab::Home) SchedulePartialRedraw(home_volume_reg_.rect);
                 }
             }
             return false;
@@ -6881,7 +7786,7 @@ private:
                 RequestLyricsForCurrentTrack(false);
                 player_is_playing_ = true;
                 SyncGaplessNextToEngine();
-                player_deck_reg_.MarkDirty();
+                footer_reg_.MarkDirty();
                 player_list_reg_.MarkDirty();
                 footer_reg_.MarkDirty();
                 return true;
@@ -6909,7 +7814,7 @@ private:
                     if (dur > 0.0) tr.duration_sec = dur;
                     if (matched >= 6 && kbps > 0) tr.bitrate_kbps = static_cast<int>(kbps);
                 }
-                player_deck_reg_.MarkDirty(); return true;
+                footer_reg_.MarkDirty(); return true;
             }
             return false;
         }
@@ -6918,7 +7823,7 @@ private:
                 int qn = static_cast<int>(play_queue_.size());
                 if (repeat_mode_ == 2 && has_now_playing_) PlayTrackInfo(now_playing_track_);
                 else if (repeat_mode_ == 1 || shuffle_ || (qn > 0 && play_queue_idx_ + 1 < qn) || (qn == 0 && playing_track_idx_ + 1 < static_cast<int>(tracks_.size()))) PlayPrevNext(+1);
-                else { player_is_playing_ = false; player_deck_reg_.MarkDirty(); return true; }
+                else { player_is_playing_ = false; footer_reg_.MarkDirty(); return true; }
             }
             return false;
         }
@@ -6986,6 +7891,14 @@ private:
         spectrum_.PushFrame(NowSec(), l, r, b, delay_ms, dbl, dbr, ovr);
     }
 
+    bool AnyScrollerActive() const {
+        return album_scroller_.active || track_scroller_.active ||
+               folder_scroller_.active || playlist_scroller_.active ||
+               np_lyrics_scroller_.active || np_queue_scroller_.active ||
+               popup_scroller_.active || modal_scroller_.active ||
+               settings_scroller_.active;
+    }
+
     void UpdateAnimTimer() {
         // Pause pacer completely during live window resize/move so 240fps never competes with WM_SIZE!
         if (minimized_ || in_size_move_) {
@@ -6994,17 +7907,18 @@ private:
             return;
         }
         bool transitioning = (tab_anim_t_ < 1.0f);
+        bool scrolling = AnyScrollerActive();
         bool need_spec = active_ || spectrum_.HasEnergy();
         bool need_np = now_playing_open_ && (player_is_playing_ || np_lyrics_animating_ || (np_show_spectrum_ && need_spec));
-        bool need = transitioning || need_spec || need_np;
+        bool need = transitioning || scrolling || need_spec || need_np;
         if (need && !anim_timer_on_) {
             anim_timer_on_ = true;
             last_frame_sec_ = NowSec();
         } else if (!need && anim_timer_on_) {
             anim_timer_on_ = false;
         }
-        // Cap tab transitions to smooth 60fps; run full configured FPS (60..240) during steady playback & smooth lyrics!
-        int eff_fps = transitioning ? std::min(60, prefs_.ui_fps_limit) : prefs_.ui_fps_limit;
+        // Cap tab transitions to smooth 60fps; run full configured FPS (60..240) during playback, lyrics & smooth inertial scroll!
+        int eff_fps = (transitioning && !scrolling) ? std::min(60, prefs_.ui_fps_limit) : prefs_.ui_fps_limit;
         frame_pacer_.Configure(need, eff_fps);
     }
 
@@ -7023,31 +7937,129 @@ private:
             }
             dirty_.MarkFull(); changed = true;
         }
-        // Smooth 60-240fps synced lyrics auto-scroll & Now Playing live spectrum / seek animation
+
+        // Smooth inertial wheel scrolling (frame-rate independent exponential friction)
+        if (modal_scroller_.active) {
+            if (!info_modal_open_ && !guide_modal_open_) modal_scroller_.Stop();
+            else if (modal_scroller_.Step(dt, modal_scroll_y_, modal_max_scroll_)) { dirty_.MarkFull(); changed = true; }
+        }
+        if (settings_scroller_.active) {
+            if (active_tab_ != MainTab::Settings || settings_subtab_ != 0) settings_scroller_.Stop();
+            else if (settings_scroller_.Step(dt, settings_scroll_y_, settings_max_scroll_)) {
+                RebuildInteractiveRects();
+                settings_io_reg_.MarkDirty();
+                settings_engine_reg_.MarkDirty();
+                dirty_.MarkFull();
+                changed = true;
+            }
+        }
+        if (popup_scroller_.active) {
+            if (!popup_.open) popup_scroller_.Stop();
+            else if (popup_scroller_.Step(dt, popup_.scroll_y, popup_.MaxScroll())) { dirty_.MarkFull(); changed = true; }
+        }
+        if (folder_scroller_.active) {
+            float view_h = std::max(1.0f, theme::RectH(pl_side_list_rect_) - 4.0f);
+            float max_s = std::max(0.0f, static_cast<float>(folder_tree_.size()) * 28.0f - view_h);
+            if (folder_scroller_.Step(dt, folder_tree_scroll_y_, max_s)) {
+                header_reg_.MarkDirty();
+                dirty_.AddRectDip(header_reg_.rect, gpu_.Scale(), gpu_.WidthPx(), gpu_.HeightPx());
+                changed = true;
+            }
+        }
+        if (playlist_scroller_.active) {
+            float view_h = std::max(1.0f, theme::RectH(pl_side_list_rect_) - 4.0f);
+            float max_s = std::max(0.0f, static_cast<float>(lib_.playlists.size()) * 32.0f - view_h);
+            if (playlist_scroller_.Step(dt, playlist_scroll_y_, max_s)) {
+                header_reg_.MarkDirty();
+                dirty_.AddRectDip(header_reg_.rect, gpu_.Scale(), gpu_.WidthPx(), gpu_.HeightPx());
+                changed = true;
+            }
+        }
+        if (album_scroller_.active) {
+            if (active_tab_ != MainTab::Player || lib_.view_mode != 0 || active_album_detail_ >= 0) {
+                album_scroller_.Stop();
+            } else {
+                D2D1_RECT_F tr{}; float vh = 0, th = 0, sy = 0, ms = 0;
+                GetListScrollbarMetrics(tr, vh, th, sy, ms);
+                if (album_scroller_.Step(dt, album_scroll_y_, ms)) {
+                    player_list_reg_.MarkDirty();
+                    dirty_.AddRectDip(player_list_reg_.rect, gpu_.Scale(), gpu_.WidthPx(), gpu_.HeightPx());
+                    changed = true;
+                }
+            }
+        }
+        if (track_scroller_.active) {
+            if (active_tab_ != MainTab::Player || (lib_.view_mode == 0 && active_album_detail_ < 0)) {
+                track_scroller_.Stop();
+            } else {
+                D2D1_RECT_F tr{}; float vh = 0, th = 0, sy = 0, ms = 0;
+                GetListScrollbarMetrics(tr, vh, th, sy, ms);
+                if (track_scroller_.Step(dt, track_scroll_y_, ms)) {
+                    player_list_reg_.MarkDirty();
+                    dirty_.AddRectDip(player_list_reg_.rect, gpu_.Scale(), gpu_.WidthPx(), gpu_.HeightPx());
+                    changed = true;
+                }
+            }
+        }
+
+        // Smooth 60-240fps synced lyrics auto-scroll, continuous focus-index easing & Now Playing live spectrum
         if (now_playing_open_) {
             bool np_dirty = false;
             np_lyrics_animating_ = false;
-            if (np_right_tab_ == 0 && has_current_lyrics_ && current_lyrics_.is_synced &&
-                !dragging_np_scrollbar_ && now >= np_lyrics_manual_until_) {
+            if (np_lyrics_scroller_.active) {
+                auto sb = GetActiveNpScrollbar();
+                if (np_right_tab_ != 0 || !has_current_lyrics_) np_lyrics_scroller_.Stop();
+                else if (np_lyrics_scroller_.Step(dt, np_lyrics_scroll_y_, sb.max_scroll)) {
+                    np_lyrics_manual_until_ = std::max(np_lyrics_manual_until_, now + 2.5);
+                    np_dirty = true;
+                }
+            }
+            if (np_queue_scroller_.active) {
+                auto sb = GetActiveNpScrollbar();
+                if (np_right_tab_ != 1) np_queue_scroller_.Stop();
+                else if (np_queue_scroller_.Step(dt, np_queue_scroll_y_, sb.max_scroll)) {
+                    np_dirty = true;
+                }
+            }
+            if (np_right_tab_ == 0 && has_current_lyrics_ && current_lyrics_.is_synced) {
                 double eff_pos = EffectivePlayerPosSec();
                 int act = nowplaying::FindActiveLyricIndex(current_lyrics_, eff_pos);
                 if (act >= 0) {
-                    auto sb = GetActiveNpScrollbar();
-                    float target_y = std::clamp(act * nowplaying::kLyricRowH, 0.0f, sb.max_scroll);
-                    float diff = target_y - np_lyrics_scroll_y_;
-                    if (std::fabs(diff) > 0.12f) {
-                        float ease = 1.0f - std::exp(-dt * 9.5f);
-                        np_lyrics_scroll_y_ += diff * ease;
-                        np_lyrics_animating_ = true;
+                    // Continuously ease floating-point active lyric index so font scale & alpha never snap/glitch!
+                    float target_focus = static_cast<float>(act);
+                    if (np_lyrics_focus_idx_ < 0.0f || std::fabs(target_focus - np_lyrics_focus_idx_) > 4.0f) {
+                        np_lyrics_focus_idx_ = target_focus;
                         np_dirty = true;
-                    } else if (diff != 0.0f) {
-                        np_lyrics_scroll_y_ = target_y;
-                        np_dirty = true;
+                    } else {
+                        float fdiff = target_focus - np_lyrics_focus_idx_;
+                        if (std::fabs(fdiff) > 0.004f) {
+                            np_lyrics_focus_idx_ += fdiff * (1.0f - std::exp(-dt * 11.0f));
+                            np_lyrics_animating_ = true;
+                            np_dirty = true;
+                        } else if (fdiff != 0.0f) {
+                            np_lyrics_focus_idx_ = target_focus;
+                            np_dirty = true;
+                        }
+                    }
+
+                    if (!dragging_np_scrollbar_ && !np_lyrics_scroller_.active && now >= np_lyrics_manual_until_) {
+                        auto sb = GetActiveNpScrollbar();
+                        float target_y = std::clamp(act * nowplaying::kLyricRowH, 0.0f, sb.max_scroll);
+                        float diff = target_y - np_lyrics_scroll_y_;
+                        if (std::fabs(diff) > 0.12f) {
+                            float ease = 1.0f - std::exp(-dt * 9.5f);
+                            np_lyrics_scroll_y_ += diff * ease;
+                            np_lyrics_animating_ = true;
+                            np_dirty = true;
+                        } else if (diff != 0.0f) {
+                            np_lyrics_scroll_y_ = target_y;
+                            np_dirty = true;
+                        }
                     }
                 }
             }
             bool spec_step = spectrum_.Step(now, dt);
-            if ((np_show_spectrum_ && (spec_step || active_)) || player_is_playing_) {
+            if ((np_show_spectrum_ && (spec_step || active_)) || player_is_playing_ || active_) {
                 np_dirty = true;
             }
             if (np_dirty) {
@@ -7059,14 +8071,24 @@ private:
         bool pause_spec = transitioning || (now < spec_pause_until_) || now_playing_open_;
         if (!pause_spec) {
             bool spec_step = spectrum_.Step(now, dt);
-            bool steady_oled = active_ && (active_tab_ == MainTab::Home || active_tab_ == MainTab::Player);
-            if (spec_step || steady_oled) {
-                if (active_tab_ == MainTab::Home) { dirty_.AddRectDip(home_spec_rect_, gpu_.Scale(), gpu_.WidthPx(), gpu_.HeightPx()); changed = true; }
-                else if (active_tab_ == MainTab::Player) { dirty_.AddRectDip(player_spec_rect_, gpu_.Scale(), gpu_.WidthPx(), gpu_.HeightPx()); changed = true; }
+            if (active_tab_ == MainTab::Home && (spec_step || active_)) {
+                dirty_.AddRectDip(home_spec_rect_, gpu_.Scale(), gpu_.WidthPx(), gpu_.HeightPx());
+                changed = true;
+            } else if (active_ && !changed) {
+                // Steady-cadence 2x2px OLED VRR keepalive present across Library / PEQ / Settings during playback
+                // prevents DXGI submission rate from dropping to 4Hz (POS ticks) and triggering OLED VRR flicker!
+                dirty_.AddRectDip(D2D1::RectF(0.0f, 0.0f, 2.0f, 2.0f), gpu_.Scale(), gpu_.WidthPx(), gpu_.HeightPx());
+                changed = true;
             }
         }
-        // Always use VSync-paced Present1(1, 0) so the DXGI flip queue NEVER stalls/freezes during rapid tab switches or resizes!
-        if (changed) RenderFrame(true);
+        // Coalesce telemetry-driven dirty regions (footer seekbar, sidebar speed, HOME cards) into the paced frame
+        if (footer_reg_.visual_dirty || header_reg_.visual_dirty ||
+            (active_tab_ == MainTab::Home && (home_signal_reg_.visual_dirty || home_volume_reg_.visual_dirty))) {
+            changed = true;
+        }
+        // When DwmFlush() paces VSync in FramePacer, present immediately (syncInterval=0) right after VSync edge
+        // so we never double-wait VSync (eliminating 120Hz <-> 60Hz missed flips & keeping Win32 input 100% responsive).
+        if (changed) RenderFrame(!frame_pacer_.IsDwmPaced());
         else if (!pause_spec && !now_playing_open_) UpdateAnimTimer();
     }
 
@@ -7084,12 +8106,38 @@ private:
         if (prefs_.output != "native" && prefs_.output_endpoint.empty() && !catalog_.endpoints.empty()) prefs_.output_endpoint = catalog_.endpoints[0].value;
     }
 
+    void UpdateEnvPollTimer() {
+        if (!hwnd_) return;
+        bool want = !active_ && !minimized_ && (prefs_.input == "asio" || busy_asio_);
+        if (want && !env_poll_timer_on_) {
+            SetTimer(hwnd_, kEnvPollTimerId, 600, nullptr);
+            env_poll_timer_on_ = true;
+        } else if (!want && env_poll_timer_on_) {
+            KillTimer(hwnd_, kEnvPollTimerId);
+            env_poll_timer_on_ = false;
+        }
+    }
+
+    void RefreshAsioBusyIfChanged() {
+        if (active_) return;
+        bool now_busy = (prefs_.input == "asio") && EngineBridge::IsAsioInUse();
+        if (now_busy != busy_asio_) {
+            UpdateEnvironmentStatus();
+            RebuildInteractiveRects();
+            dirty_.MarkFull();
+            RenderFrame(true);
+        } else {
+            UpdateEnvPollTimer();
+        }
+    }
+
     void UpdateEnvironmentStatus() {
         if (active_) return;
         registered_ = EngineBridge::IsAsioDriverRegistered();
         busy_asio_ = (prefs_.input == "asio") && EngineBridge::IsAsioInUse();
         if (busy_asio_) SetStatus(T(L"ドライバ使用中", L"Driver Busy"), T(L"既存プレーヤーを停止してから開始してください。", L"Stop existing player first."), "error");
-        else SetStatus(T(L"停止中", L"Stopped"), T(L"設定を確認し、右下の「開始」を押してください。変更は自動で保存されます。", L"Review settings and click Start. Auto-saved."), "idle");
+        else SetStatus(T(L"停止中", L"Stopped"), T(L"設定は自動保存 · ライブラリまたは左下のボタンから再生開始", L"Auto-saved · Start from Library or bottom-left button"), "idle");
+        UpdateEnvPollTimer();
     }
 
     void SetStatus(const std::wstring& l, const std::wstring& d, const std::string& k) {
@@ -7148,7 +8196,11 @@ private:
     CachedRegion settings_bar_reg_, settings_io_reg_, settings_engine_reg_, about_reg_;
 
     // Dynamic & Interactive Rects
+    D2D1_RECT_F canvas_rect_{};
     D2D1_RECT_F header_theme_rect_{};
+    D2D1_RECT_F src_seg_bg_rect_{}, src_player_rect_{}, src_asio_rect_{};
+    D2D1_RECT_F nav_nowplaying_rect_{}, sidebar_status_rect_{}, pl_side_seg_bg_rect_{}, pl_view_seg_bg_rect_{};
+    D2D1_RECT_F transport_track_rect_{}, transport_mute_rect_{}, transport_vol_rect_{};
     D2D1_RECT_F home_spec_rect_{}, player_spec_rect_{};
     D2D1_RECT_F home_banner_rect_{}, home_banner_stop_rect_{};
     D2D1_RECT_F player_banner_rect_{}, player_banner_stop_rect_{};
@@ -7174,7 +8226,15 @@ private:
     D2D1_RECT_F pl_view_albums_rect_{}, pl_view_tracks_rect_{}, pl_view_artists_rect_{}, pl_back_rect_{}, player_add_files_rect_{}, pl_fav_add_rect_{}, player_list_view_rect_{};
     D2D1_RECT_F pl_trk_up_rect_{}, pl_trk_dn_rect_{}, pl_trk_rm_rect_{}, pl_undo_rect_{};
     D2D1_RECT_F pl_zoom_out_rect_{}, pl_zoom_in_rect_{};
-    D2D1_RECT_F set_sub0_rect_{}, set_sub1_rect_{}, set_guide_rect_{}, set_driver_rect_{}, set_diag_rect_{}, set_rescan_rect_{};
+    D2D1_RECT_F set_sub_seg_rect_{}, set_sub0_rect_{}, set_sub1_rect_{}, set_guide_rect_{}, set_driver_rect_{}, set_diag_rect_{}, set_rescan_rect_{};
+    std::array<D2D1_RECT_F, 4> set_cat_rects_{};
+    D2D1_RECT_F set_compat_rect_{}, set_theme_seg_rect_{}, set_theme_dark_rect_{}, set_theme_light_rect_{};
+    D2D1_RECT_F set_lang_seg_rect_{}, set_lang_ja_rect_{}, set_lang_en_rect_{};
+    bool settings_compat_open_ = false;
+    bool settings_cat_manual_ = false;
+    int settings_active_cat_ = 0;
+    float settings_scroll_y_ = 0.0f, settings_max_scroll_ = 0.0f;
+    std::array<float, 4> settings_sec_offsets_{};
     D2D1_RECT_F sc_mode_easy_rect_{}, sc_mode_adv_rect_{}, easy_summary_rect_{}, easy_reset_rect_{};
     std::array<D2D1_RECT_F, 3> easy_load_rects_{};
     std::array<D2D1_RECT_F, 4> easy_style_rects_{};
@@ -7202,7 +8262,9 @@ private:
     float ui_sc_ = 1.0f;
     float tab_anim_t_ = 1.0f;
     bool anim_timer_on_ = false, minimized_ = false, in_size_move_ = false, auto_start_done_ = false;
-    double last_frame_sec_ = 0.0, last_frame_ms_ = 0.0, spec_pause_until_ = 0.0;
+    double last_frame_sec_ = 0.0, last_frame_ms_ = 0.0, max_frame_ms_ = 0.0, frame_ms_sum_ = 0.0, spec_pause_until_ = 0.0;
+    uint64_t render_stall_count_ = 0, render_input_deferred_count_ = 0, render_capture_cancel_count_ = 0;
+    std::deque<std::string> recent_render_logs_;
     int last_regions_rendered_ = 0, last_regions_total_ = 0;
     uint64_t frame_counter_ = 0;
 
@@ -7210,7 +8272,8 @@ private:
     int hover_id_ = 0, pressed_id_ = 0, hover_knob_id_ = 0, drag_knob_id_ = 0, hover_peq_val_id_ = 0;
     int hover_peq_node_ = -1, dragging_peq_node_ = -1;
     int hover_track_idx_ = -1, hover_track_sub_ = 0, hover_album_idx_ = -1, hover_album_sub_ = 0, hover_side_idx_ = -1;
-    bool dragging_volume_ = false, dragging_seek_ = false, dragging_np_seek_ = false, dragging_norm_lufs_ = false, drag_knob_log_ = false;
+    bool dragging_volume_ = false, dragging_transport_vol_ = false, external_source_mode_ = false;
+    bool dragging_seek_ = false, dragging_np_seek_ = false, dragging_norm_lufs_ = false, drag_knob_log_ = false;
     bool dragging_list_scrollbar_ = false, hover_list_scrollbar_ = false;
     float drag_start_y_ = 0.0f, list_sb_drag_offset_y_ = 0.0f;
     double drag_start_vol_ = -3.0, drag_knob_start_norm_ = 0.0, drag_knob_min_ = 0.0, drag_knob_max_ = 100.0;
@@ -7227,7 +8290,51 @@ private:
     int dragging_np_queue_idx_ = -1, np_queue_drag_target_ = -1;
     int np_right_tab_ = 0; // 0 = Lyrics, 1 = Queue
     int hover_np_lyric_idx_ = -1, hover_np_queue_idx_ = -1, hover_np_queue_sub_ = 0;
+    // Smooth frame-rate independent inertial wheel scroller
+    struct SmoothScroller {
+        float velocity = 0.0f;
+        bool active = false;
+
+        void AddWheelImpulse(int delta, float impulse_per_notch = 860.0f, float max_vel = 4400.0f) {
+            float notches = static_cast<float>(delta) / 120.0f;
+            float imp = -notches * impulse_per_notch;
+            if ((imp > 0.0f && velocity < 0.0f) || (imp < 0.0f && velocity > 0.0f)) {
+                velocity = imp;
+            } else {
+                velocity = std::clamp(velocity * 0.65f + imp, -max_vel, max_vel);
+            }
+            active = true;
+        }
+
+        void Stop() { velocity = 0.0f; active = false; }
+
+        bool Step(float dt, float& pos, float max_scroll) {
+            if (!active) return false;
+            if (max_scroll <= 0.5f) {
+                pos = 0.0f;
+                Stop();
+                return false;
+            }
+            constexpr float kFriction = 7.8f;
+            float decay = std::exp(-kFriction * dt);
+            float disp = velocity * (1.0f - decay) / kFriction;
+            velocity *= decay;
+
+            float prev = pos;
+            pos = std::clamp(pos + disp, 0.0f, max_scroll);
+            if (std::fabs(velocity) < 6.0f || (pos <= 0.0f && velocity < 0.0f) || (pos >= max_scroll && velocity > 0.0f)) {
+                Stop();
+            }
+            return std::fabs(pos - prev) > 0.01f;
+        }
+    };
+
+    HINSTANCE hinst_ = nullptr;
+
     float np_lyrics_scroll_y_ = 0.0f, np_queue_scroll_y_ = 0.0f;
+    float np_lyrics_focus_idx_ = -1.0f;
+    SmoothScroller album_scroller_, track_scroller_, folder_scroller_, playlist_scroller_;
+    SmoothScroller np_lyrics_scroller_, np_queue_scroller_, popup_scroller_, modal_scroller_, settings_scroller_;
     double np_lyrics_manual_until_ = 0.0;
     double last_pos_recv_sec_ = 0.0, last_pos_base_sec_ = 0.0;
     AsyncLyricsLoader lyrics_loader_;
@@ -7240,7 +8347,7 @@ private:
 
     // Engine & Telemetry
     bool active_ = false, active_player_session_ = false, stopping_ = false, close_pending_ = false;
-    bool muted_ = false, registered_ = false, busy_asio_ = false, diag_busy_ = false;
+    bool muted_ = false, registered_ = false, busy_asio_ = false, diag_busy_ = false, env_poll_timer_on_ = false;
     bool update_checking_ = false, update_downloading_ = false, has_update_result_ = false;
     int update_progress_pct_ = 0;
     UpdateInfo latest_update_;

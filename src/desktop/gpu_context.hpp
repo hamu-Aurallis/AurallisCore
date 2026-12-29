@@ -9,6 +9,7 @@
 #include <dcomp.h>
 #include <wincodec.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -69,6 +70,9 @@ struct FontSet {
     ComPtr<IDWriteTextFormat> display_hero;
     ComPtr<IDWriteTextFormat> display_big;
     ComPtr<IDWriteTextFormat> display_med;
+    ComPtr<IDWriteTextFormat> lyric_active;
+    ComPtr<IDWriteTextFormat> lyric_near;
+    ComPtr<IDWriteTextFormat> lyric_far;
     ComPtr<IDWriteTextFormat> mono_reg;
     ComPtr<IDWriteTextFormat> mono_small;
     ComPtr<IDWriteTextFormat> mono_big;
@@ -154,7 +158,9 @@ public:
     bool EndDrawAndPresent(const std::vector<RECT>& dirty_rects_px, bool vsync = true) {
         if (!d2d_ctx_ || !swap_chain_) return false;
         HRESULT hr = d2d_ctx_->EndDraw();
+        last_end_draw_hr_ = hr;
         if (hr == D2DERR_RECREATE_TARGET) {
+            ++recreate_count_;
             RecreateDevice();
             return false;
         }
@@ -177,8 +183,20 @@ public:
             }
         }
 
+        auto tp0 = std::chrono::steady_clock::now();
         hr = swap_chain_->Present1(vsync ? 1 : 0, 0, &params);
+        double pres_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        last_present_hr_ = hr;
+        last_present_ms_ = pres_ms;
+        if (pres_ms > max_present_ms_) max_present_ms_ = pres_ms;
+        present_ms_sum_ += pres_ms;
+        ++present_count_;
+        if (vsync) ++present_vsync_count_;
+        else ++present_nosync_count_;
+        if (pres_ms >= 35.0) ++present_stall_count_;
+
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            ++recreate_count_;
             RecreateDevice();
             return false;
         }
@@ -284,6 +302,29 @@ public:
         return DecodeFrameToBitmap(decoder.Get(), max_dim);
     }
 
+    // Load embedded Win32 ICON resource (e.g. aurallis.ico) as a crisp GPU ID2D1Bitmap via WIC
+    ComPtr<ID2D1Bitmap> LoadAppIconBitmap(HINSTANCE hInst, int resource_id = 1, int px_size = 64) {
+        if (!wic_ || !d2d_ctx_) return nullptr;
+        HICON hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(resource_id),
+                                                    IMAGE_ICON, px_size, px_size, LR_DEFAULTCOLOR));
+        if (!hIcon) return nullptr;
+        ComPtr<IWICBitmap> wic_bmp;
+        HRESULT hr = wic_->CreateBitmapFromHICON(hIcon, wic_bmp.GetAddressOf());
+        DestroyIcon(hIcon);
+        if (FAILED(hr) || !wic_bmp) return nullptr;
+
+        ComPtr<IWICFormatConverter> conv;
+        if (FAILED(wic_->CreateFormatConverter(conv.GetAddressOf()))) return nullptr;
+        if (FAILED(conv->Initialize(wic_bmp.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                                    nullptr, 0.0f, WICBitmapPaletteTypeCustom)))
+            return nullptr;
+
+        ComPtr<ID2D1Bitmap> bmp;
+        if (FAILED(d2d_ctx_->CreateBitmapFromWicBitmap(conv.Get(), nullptr, bmp.GetAddressOf())))
+            return nullptr;
+        return bmp;
+    }
+
     // Fast 3-pass separable box blur (= smooth Gaussian blur, <0.4 ms once per track) for blurred Now Playing backdrop
     ComPtr<ID2D1Bitmap> DecodeBlurredImageFromMemory(const uint8_t* data, size_t size, uint32_t max_dim = 96, int radius = 7) {
         if (!wic_ || !d2d_ctx_ || !data || size == 0) return nullptr;
@@ -342,6 +383,17 @@ public:
                     px[dst + 3] = static_cast<uint8_t>(sa / cnt);
                 }
             }
+        }
+        // Subtle 1.25x ambient saturation lift (matching DESIGN.md Apple Music ambient backdrop)
+        const float sat = 1.25f;
+        for (size_t i = 0; i + 3 < px.size(); i += 4) {
+            float b = static_cast<float>(px[i + 0]);
+            float g = static_cast<float>(px[i + 1]);
+            float r_c = static_cast<float>(px[i + 2]);
+            float luma = 0.2126f * r_c + 0.7152f * g + 0.0722f * b;
+            px[i + 0] = static_cast<uint8_t>(std::clamp(luma + (b - luma) * sat, 0.0f, 255.0f));
+            px[i + 1] = static_cast<uint8_t>(std::clamp(luma + (g - luma) * sat, 0.0f, 255.0f));
+            px[i + 2] = static_cast<uint8_t>(std::clamp(luma + (r_c - luma) * sat, 0.0f, 255.0f));
         }
     }
 
@@ -412,6 +464,17 @@ public:
     uint64_t DeviceEpoch() const { return device_epoch_; }
     const std::wstring& AdapterName() const { return adapter_name_; }
     bool IsDirectComposition() const { return dcomp_device_.Get() != nullptr; }
+    bool IsWarpSoftware() const { return is_warp_; }
+    uint64_t PresentCount() const { return present_count_; }
+    uint64_t PresentVsyncCount() const { return present_vsync_count_; }
+    uint64_t PresentNoSyncCount() const { return present_nosync_count_; }
+    uint64_t PresentStallCount() const { return present_stall_count_; }
+    uint64_t RecreateCount() const { return recreate_count_; }
+    double LastPresentMs() const { return last_present_ms_; }
+    double MaxPresentMs() const { return max_present_ms_; }
+    double AvgPresentMs() const { return present_count_ > 0 ? (present_ms_sum_ / static_cast<double>(present_count_)) : 0.0; }
+    HRESULT LastEndDrawHr() const { return last_end_draw_hr_; }
+    HRESULT LastPresentHr() const { return last_present_hr_; }
     void MarkNeedFullPresent() { need_full_present_ = true; }
 
 private:
@@ -458,22 +521,25 @@ private:
 
     bool CreateFonts() {
         const wchar_t* ui = L"Yu Gothic UI";
-        const wchar_t* disp = L"Bahnschrift";
+        const wchar_t* disp = L"Segoe UI Variable Display";
         const wchar_t* mono = L"Cascadia Mono";
         bool ok = true;
         ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_REGULAR,   13.0f, fonts_.ui_reg);
-        ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_MEDIUM,    13.5f, fonts_.ui_med);
-        ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5f, fonts_.ui_bold);
+        ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_MEDIUM,    13.0f, fonts_.ui_med);
+        ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f, fonts_.ui_bold);
         ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_REGULAR,   11.5f, fonts_.ui_small);
         ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5f, fonts_.ui_xs);
-        ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5f, fonts_.card_title);
-        ok &= CreateTextFmt(disp, DWRITE_FONT_WEIGHT_SEMI_LIGHT, 11.0f, fonts_.card_sub);
-        ok &= CreateTextFmt(disp, DWRITE_FONT_WEIGHT_SEMI_BOLD, 28.0f, fonts_.display_hero);
-        ok &= CreateTextFmt(disp, DWRITE_FONT_WEIGHT_SEMI_BOLD, 20.0f, fonts_.display_big);
-        ok &= CreateTextFmt(disp, DWRITE_FONT_WEIGHT_MEDIUM,    15.0f, fonts_.display_med);
-        ok &= CreateTextFmt(mono, DWRITE_FONT_WEIGHT_REGULAR,   12.5f, fonts_.mono_reg);
+        ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0f, fonts_.card_title);
+        ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_MEDIUM,    11.5f, fonts_.card_sub);
+        ok &= CreateTextFmt(disp, DWRITE_FONT_WEIGHT_BOLD,      27.0f, fonts_.display_hero);
+        ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_BOLD,      21.0f, fonts_.display_big);
+        ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_SEMI_BOLD, 16.0f, fonts_.display_med);
+        ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_BOLD,      22.5f, fonts_.lyric_active);
+        ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_MEDIUM,    16.5f, fonts_.lyric_near);
+        ok &= CreateTextFmt(ui,   DWRITE_FONT_WEIGHT_REGULAR,   15.0f, fonts_.lyric_far);
+        ok &= CreateTextFmt(mono, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f, fonts_.mono_reg);
         ok &= CreateTextFmt(mono, DWRITE_FONT_WEIGHT_REGULAR,   10.5f, fonts_.mono_small);
-        ok &= CreateTextFmt(mono, DWRITE_FONT_WEIGHT_SEMI_BOLD, 19.0f, fonts_.mono_big);
+        ok &= CreateTextFmt(mono, DWRITE_FONT_WEIGHT_BOLD,      20.0f, fonts_.mono_big);
         return ok;
     }
 
@@ -492,6 +558,9 @@ private:
                                    levels, 4, D3D11_SDK_VERSION,
                                    d3d_device_.GetAddressOf(), &obtained, d3d_ctx_.GetAddressOf());
             if (FAILED(hr)) return false;
+            is_warp_ = true;
+        } else {
+            is_warp_ = false;
         }
 
         ComPtr<IDXGIDevice1> dxgi_dev;
@@ -606,6 +675,17 @@ private:
     uint64_t device_epoch_ = 1;
     bool need_full_present_ = true;
     bool dcomp_committed_ = false;
+    bool is_warp_ = false;
+    uint64_t present_count_ = 0;
+    uint64_t present_vsync_count_ = 0;
+    uint64_t present_nosync_count_ = 0;
+    uint64_t present_stall_count_ = 0;
+    uint64_t recreate_count_ = 0;
+    double last_present_ms_ = 0.0;
+    double max_present_ms_ = 0.0;
+    double present_ms_sum_ = 0.0;
+    HRESULT last_end_draw_hr_ = S_OK;
+    HRESULT last_present_hr_ = S_OK;
     std::wstring adapter_name_;
 
     ComPtr<ID2D1Factory1> d2d_factory_;

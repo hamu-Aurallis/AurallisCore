@@ -40,8 +40,8 @@ struct UpdateDownloadResult {
 
 namespace updater {
 
-constexpr const wchar_t* kCurrentVersionW = L"2.0.0";
-constexpr const char* kCurrentVersion = "2.0.0";
+constexpr const wchar_t* kCurrentVersionW = L"2.1.0";
+constexpr const char* kCurrentVersion = "2.1.0";
 constexpr const char* kRepoReleasesUrl = "https://github.com/hamu-Aurallis/AurallisCore/releases";
 
 inline std::array<int, 4> ParseVersion(const std::string& text) {
