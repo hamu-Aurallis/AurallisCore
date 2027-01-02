@@ -2,6 +2,44 @@
 
 All notable changes to **Aurallis Core** are documented here.
 
+## [2.1.1] — 2027-01-02 — Twin Analog VU Meter, Library Search, 50 kHz Extended Spectrum, Persistent Metadata Cache & Critical Bug Fixes (#1, #2)
+
+### 日本語（重要度順）
+
+#### 1. 不具合修正（GitHub Issues #1・#2 および追加報告）
+- **内蔵プレーヤー再生時に無音のまま超高速早送りされる不具合を修正（#1）**：`Realtek ASIO` 等の未接続／初期化失敗ドライバ使用時に再接続待機ループへ吸い込まれて曲が高速スキップされる問題を修正。内蔵プレーヤーの初回 DAC オープン失敗時は即座にエラー通知・停止し、再生中の途中切断時のみ再生位置とデコードを凍結したまま安全に再接続待機するよう改善しました。また `AsioWindow` を非表示トップレベルウィンドウへ改め、専用 DAC ASIO ドライバを優先自動選択するよう改善しています。
+- **大規模ライブラリの起動時・フォルダ切替時フル再スキャン＆ダブルクリック二重待機を解消（#2）**：永続バイナリキャッシュ `library_cache.bin`（原子的置換書込）と `FindFirstFileExW` 高速差分スキャンを実装。起動直後・フォルダ／プレイリスト切替時にキャッシュから即座に表示し、裏側で差分のみを検証します。フォルダのダブルクリック展開時に不要な再スキャンが走る問題も解消しました。
+- **ライブラリ登録フォルダ削除後に残り続け再起動で復活する不具合を修正**：フォルダ削除時にキャッシュスナップショット・表示中一覧・`last_player_folder` を即時クリア＆永続化し、再起動後に削除済みフォルダが復活しないよう修正しました。
+- **曲一覧で Hi-Res バッジ有無によりアーティスト名の位置がずれる不具合を修正**：Hi-Res バッジ欄およびフォーマット表記欄を固定タブラー列幅へ統一し、Hi-Res 曲と通常曲が混在してもアーティスト列の縦揃えが 1 px もずれないようにしました。
+- **タスクマネージャ表示名の文字化け修正**：リソース定義（`FileDescription`）を `"Aurallis Core"` のみへ整理し、タスクマネージャで正しく「Aurallis Core」と表示されるようにしました。
+
+#### 2. 新機能 ＆ UX 大幅強化
+- **Now Playing デュアル・アナログ VU メーター搭載**：曲情報右のアクション行に VU メーター切替ボタンを追加し、曲情報直下のインラインドックで 32 バンド OLED スペアナと排他切替表示できるようになりました。IEC 60268-17（300 ms）準拠の線形整流積分＋角度空間 2 次ばね減衰バリスティクス（-20 VU 以下の微小音量域や一時停止時も段差ゼロで滑らかに動作）を備え、`詳細設定 → 外観・言語 → VU メーターの文字盤` から **`テーマに連動（標準）`** / **`オブシディアン黒`** / **`温白色クラシック`** を選択できます。
+- **ライブラリ展開式検索バー（日本語 IME・全フォルダ横断対応）**：ライブラリ上部にコンパクトな検索バー（`Ctrl+F` 対応）を新設。クリックで下方へ展開し、検索対象フィルタ（`すべて` / `曲名` / `アーティスト` / `アルバム` / `フォルダ`）、登録済み全フォルダ横断検索（未キャッシュフォルダのバックグラウンド自動インデックス付き）、`検索` ボタンを表示します。`Enter` で確定して元の高さへ自動収納します。
+- **スペクトラムアナライザ 50 kHz 広帯域表示設定**：`詳細設定 → 外観・言語 → スペアナ表示帯域` に **`広帯域（〜50 kHz · Hi-Res）`**（再生中ライブ切替対応）を追加。50 kHz 設定時は左 2/3（21 バンド）を `24 Hz〜20 kHz`、右 1/3（11 バンド）を `20 kHz〜50 kHz` に割り当てる 2 区間対数スケール＋4096 点 FFT（192 kHz 上限）＋ナイキスト保護で超高帯域を広々と正確に可視化します。
+- **Player / 外部入力（ASIO 入力）のサイドバー統合＆視認性向上**：サイドバー最上部に `[Player | ASIO 入力]` 切替・テーマ切替・動作ステータス・アクションボタンを統合（旧左下の重複欄を廃止）。Player モード時は「外部入力を開始」を廃止して再生中のみ「停止」を表示、ASIO 入力時は「外部入力を開始」へ表記統一し、稼働中はモード切替をグレーアウトロック。外部入力モード選択時は `Now Playing`・`ライブラリ`・フォルダ一覧・下部再生バーをグレーアウト無効化します。
+- **Now Playing 同期歌詞のジャケット中央完全整列 ＆ 文字サイズ設定**：再生中の歌詞行が 1 行目から曲終わりの最終行まで常に「スペアナ／VU 非表示時のジャケット中央高さ」に完全整列するよう修正（ドック開閉でも上下にずれません）。さらに `詳細設定 → 外観・言語` に **`歌詞の文字サイズ`**（`小` / `標準` / `大` / `特大`）を追加しました。
+
+---
+
+### English (Ordered by Impact)
+
+#### 1. Bug Fixes (GitHub Issues #1, #2 & User Reports)
+- **Fixed Silent Fast-Forward on Built-In Player Startup Failure (#1)**: Prevented `auto_reconnect` from swallowing initial DAC open failures (such as unconnected `Realtek ASIO`), which previously caused the player reader to spin silently through tracks at ~46× speed. Initial open failures now surface a clear error immediately, while mid-playback disconnects freeze playback position and decoding safely until reconnected. Upgraded `AsioWindow` to a hidden top-level window and prioritized dedicated DAC ASIO drivers over generic wrappers.
+- **Eliminated Full Rescans on Startup & Folder Double-Click Stalls (#2)**: Added a persistent binary metadata cache (`library_cache.bin`, atomic writes) with fast `FindFirstFileExW` incremental delta scanning for instant startup, instant folder/playlist switching, and zero redundant rescans when double-clicking folders in the tree.
+- **Fixed Deleted Library Folders Persisting & Reappearing on Restart**: Deleting a root folder now removes its cache snapshot, cancels in-flight scans, clears displayed tracks/albums/artists, and clears `last_player_folder` so deleted folders stay gone after restart.
+- **Fixed Track List Artist Column Misalignment**: Reserved fixed tabular widths for the `Hi-Res` badge and format string in the Tracks view so artist names align identically across Hi-Res and standard-resolution tracks.
+- **Fixed Task Manager Display Name**: Cleaned `FileDescription` in `app.rc` to `"Aurallis Core"` so Task Manager no longer displays a mojibake UTF-8 em-dash.
+
+#### 2. New Features & UX Improvements
+- **Now Playing Twin Analog VU Meter**: Added an inline Twin Analog VU Meter toggle alongside the 32-band OLED spectrum below track info in Now Playing, featuring continuous angle-space IEC 60268-17 (300 ms) damped needle ballistics (silky smooth below `-20 VU` and smooth return on pause), peak-hold dot, and peak LED. Configurable under `Settings → Appearance & Language → VU Meter Dial Face` with **`Follow App Theme (Default)`**, **`Obsidian Dark`**, and **`Warm Ivory Classic`**.
+- **Expandable Library Search Bar (Japanese IME & Cross-Folder Auto-Indexing)**: Added a compact top search bar (`Ctrl+F`) that expands downward on click to reveal scope pills (`All / Title / Artist / Album / Folder`), cross-folder toggle (with automatic background indexing of uncached root folders), and a `Search` button, collapsing back on `Enter`.
+- **Extended 50 kHz FFT Spectrum Range**: Added `Spectrum Range` (`Standard 20 kHz` / `Extended 50 kHz · Hi-Res`, live-switchable) under `Settings → Appearance & Language`, backed by a desktop 4096-point FFT (192 kHz analysis ceiling), Nyquist protection for 44.1/48 kHz sources, and a 2-zone logarithmic axis placing `20 kHz` at 2/3 width for a wide `20–50 kHz` ultrasonic display.
+- **Unified Top-Sidebar Source & Engine Card**: Consolidated `[Player | ASIO Input]`, theme toggle, live status, and action button at the top of the sidebar (removing the old bottom card). Player mode hides the external-input start button and shows `Stop` only while playing; ASIO mode displays `Start External Input`; switching modes is locked while active; and External Input mode greys out and disables `Now Playing`, `Library`, the sidebar browser, and the bottom playback bar.
+- **Now Playing Lyrics Centering & Font Size Setting**: Fixed synced lyrics vertical anchoring to the non-dock artwork center all the way through the final line (never shifting when toggling Spectrum or VU), and added **`Lyrics Font Size`** (`Small / Standard / Large / Extra Large`) under `Settings → Appearance & Language`.
+
+---
+
 ## [2.1.0] — 2026-12-29 — UI Craft Redesign (Sidebar Layout, Material Symbols, List-Detail Settings, Airy Sky Light Mode) & 60/120Hz Playback Freeze Fix
 
 ### 日本語（重要度順）

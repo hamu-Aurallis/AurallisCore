@@ -93,7 +93,7 @@ try {
         -D_WIN32_WINNT=0x0A00 `
         'main.cpp' $resObj -o $gui `
         -ld3d11 -ldxgi -ld2d1 -ldwrite -ldcomp -ldwmapi -lwindowscodecs `
-        -lole32 -luuid -lshell32 -lcomdlg32 -luser32 -lgdi32 -ladvapi32 -lwinhttp -lbcrypt -lwinmm
+        -lole32 -luuid -lshell32 -lcomdlg32 -luser32 -lgdi32 -ladvapi32 -lwinhttp -lbcrypt -lwinmm -limm32
     if ($LASTEXITCODE) { throw 'Desktop GPU UI build failed' }
 } finally {
     Pop-Location

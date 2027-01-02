@@ -82,8 +82,11 @@ using AsioPtr=std::unique_ptr<IASIO,ReleaseAsio>;
 struct AsioWindow {
     HWND hwnd=nullptr;
     AsioWindow() {
-        hwnd=CreateWindowExW(0,L"STATIC",L"AurallisCoreAsioHost",0,0,0,0,0,
-                             HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);
+        // Use a hidden top-level WS_POPUP tool window instead of HWND_MESSAGE:
+        // some ASIO drivers (e.g. Realtek ASIO / DirectSound-backed drivers) call
+        // SetCooperativeLevel or GetAncestor(GA_ROOT) and fail init() on message-only windows.
+        hwnd=CreateWindowExW(WS_EX_TOOLWINDOW,L"STATIC",L"AurallisCoreAsioHost",WS_POPUP,
+                             0,0,0,0,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
     }
     ~AsioWindow() { if (hwnd) DestroyWindow(hwnd); }
     AsioWindow(const AsioWindow&)=delete;
@@ -128,7 +131,8 @@ AsioDriver driver_from_registry(const std::wstring& name) {
     if (!driver->init(window)) {
         char error[128]{};
         driver->getErrorMessage(error);
-        throw std::runtime_error(std::string("ASIO init failed: ")+error);
+        if (error[0]) throw std::runtime_error(std::string("ASIO init failed: ")+error);
+        throw std::runtime_error("ASIO init failed (driver rejected initialization; verify device is active or switch output in Settings)");
     }
     return driver;
 }

@@ -2,7 +2,7 @@
 
 **English** | **[日本語 (Japanese)](README.ja.md)**
 
-[![Version](https://img.shields.io/badge/release-v2.1.0-d4b06c?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v2.1.1-d4b06c?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1b2434?style=flat-square)](#system-requirements)
 [![UI](https://img.shields.io/badge/UI-Native%20C%2B%2B20%20GPU-60a5fa?style=flat-square)](#why-aurallis-core)
 [![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64%20%2F%20106--bit%20DD-7ab2f5?style=flat-square)](#why-aurallis-core)
@@ -45,7 +45,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 
 - **Zero-Dependency Native C++20 GPU-Accelerated UI (`Direct3D 11` + `Direct2D 1.1` + `DirectWrite` + `DirectComposition`)**:
   - Completely rewritten in native C++20 — **no .NET runtime required**. Per-region GPU offscreen bitmap caching and partial dirty-rect presentation (`Present1`) keep steady-state redraws at **0.3–0.5 ms** even at 4K 150% DPI.
-  - Supports **Dark Mode & Luminous Pastel Light Mode** (live toggle in the header), selectable **60 / 75 / 90 / 120 / 144 fps** VSync-paced rendering, English & Japanese instant switching, hardware-clock-synchronized **32-band FFT spectrum analyzer** (latency-matched up to 23.8 s for 16M-tap filters), and serverless GitHub Releases auto-update with CNG SHA-256 verification.
+  - Supports **Dark Mode & Airy Sky Light Mode** (live toggle in the sidebar), selectable **60 / 75 / 90 / 120 / 144 fps** VSync-paced rendering, English & Japanese instant switching, hardware-clock-synchronized **32-band FFT spectrum analyzer** with selectable **`20 kHz` / `50 kHz` extended Hi-Res range** (2-zone log scale placing 20 kHz at 2/3 width for generous 20–50 kHz ultrasonic monitoring, latency-matched up to 23.8 s for 16M-tap filters), a **unified top-sidebar Player / External Input switcher & status card** (mode-locked while playing, disabling Player controls when External Input is selected), and serverless GitHub Releases auto-update with CNG SHA-256 verification.
 - **End-to-End 106-Bit Double-Double (`DD106`) & 64-Bit `FP64` Pipeline**:
   - Choose between **`64-bit FP64`** and **`106-bit Double-Double`** Pre-DSP live with 12 ms crossfade. Paired with **`aura-wta-4m-106bit` / `aura-wta-8m-106bit` / `aura-wta-16m-106bit`** (up to **16.77 million taps**, `-260 dB` image rejection, CUDA PTX & OpenCL 106-bit FDL GPU offload, and 106-bit `DoubleRate::run_dd` up to the modulator input), audio flows through an unbroken **106-bit FULL** precision path (`~32` decimal digits, zero 53-bit rounding).
   - Also includes **8M / 16M-tap NUPOLS Sinc** (`aura-sinc-8m-nupols`, `aura-sinc-16m-nupols`), **`-220 dB`** Remez apodizing & DPSS filters (`aura-apod-minimax-*`, `aura-dpss-gauss-*`, `aura-hires-clean-*`), and **`aura-analog-adaptive-transient`** with zero-phase HPSS tonal protection (`0.00157 dB` attack stability, `5.47%` non-ringing overshoot).
@@ -54,7 +54,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
   - **`Advanced` Mode** unlocks independent 1x/Nx filters, full modulator/shaper selection, and detailed Organic Engine controls. Every section and active filter/modulator features an inline **`ⓘ` info popup**, right-side one-line dropdown hints, and a 4-tab **Usage Guide** inside `Settings`.
 - **Built-In Direct Music Player (`Aurallis Core Player`, `PLAYER` Tab)**:
   - Plays **FLAC** (bit-exact native `dr_flac` → FP64 decoding), **DSF & DFF (DSDIFF)** (native `-220 dB` Byte-LUT SIMD `DsdDecimator64`, green `DSD` badge), **WAV** (PCM & 32/64-bit float), **AIFF/AIFC**, **MP3**, **M4A (ALAC/AAC)**, **WMA**, and **OGG** directly into the 106-bit / FP64 engine without the virtual ASIO driver.
-  - **True 0-Sample Gapless Playback** (pre-opens next track 15 s early for seamless same-rate transitions), **External `.cue` & Embedded FLAC `CUESHEET` support** (with split-track CUESHEET guard), **Fullscreen Now Playing** (50:50 centered split, blurred jacket backdrop, inline 32-band OLED spectrum toggle, drag-reorder queue), **Synced Lyrics** (local `.lrc` → embedded → LRCLIB auto-fetch with TV-size rejection & click-to-seek), **Favorites (`♥`)**, Playlists (`M3U/M3U8`), cover-art zoom, and automatic **`????` corrupted-tag healing**.
+  - **True 0-Sample Gapless Playback** (pre-opens next track 15 s early for seamless same-rate transitions), **Persistent Metadata Cache** (`library_cache.bin` for instant startup & folder switching with incremental delta scanning), **Expandable Library Search Bar** (`Ctrl+F`, click to expand scope filters for Title / Artist / Album / Folder + cross-folder background auto-indexing + Japanese IME support), **External `.cue` & Embedded FLAC `CUESHEET` support** (with split-track CUESHEET guard), **Fullscreen Now Playing** (50:50 centered split, blurred jacket backdrop, inline **32-band OLED Spectrum** & **Twin Analog VU Meter** toggle with IEC 300ms damped needle ballistics and selectable Theme-Linked / Obsidian Dark / Warm Ivory Classic dial faces, drag-reorder queue), **Synced Lyrics** (local `.lrc` → embedded → LRCLIB auto-fetch with TV-size rejection, active line fixed to artwork vertical center through the final line, configurable font size in Settings, click-to-seek), **Favorites (`♥`)**, Playlists (`M3U/M3U8`), cover-art zoom, and automatic **`????` corrupted-tag healing**.
 - **Next-Generation DSD Modulators & PCM Noise Shapers**:
   - **`Aurallis7` Look-Ahead Trellis Modulators**: Tracks up to 8 parallel beam candidates 48–64 bits ahead (`> 229 dB` DR20, `< 1 dB` NFM, zero overload resets), including pure-AVX2 hybrids (`Aurallis7-256/512-AVX2`), Volterra ISI & SCF OOB-optimized **`Aurallis7-256/512-AKM*`**, and opt-in parity-matched multi-core acceleration (`4 / 6 / 8` threads).
   - **9th-Order `SDM9`** (`sdm9-balanced`: **`246.93 dB` DR20** at DSD256; `sdm9-precision-512` for DSD512) alongside ultra-light `SDM7` / `SDM5`.
@@ -75,7 +75,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 | **[FILTER_AND_MODULATOR_GUIDE.md](FILTER_AND_MODULATOR_GUIDE.md)** | Full Japanese filter, modulator & PCM shaper guide (日本語) |
 | **[REFERENCE_DSP.md](REFERENCE_DSP.md)** | Technical specifications & digital audit measurements (`aura-*`, `Aurallis7`, GPU FP64, QoS, FFT) |
 | **[FILTERS.md](FILTERS.md)** | Specifications for cascaded polyphase Sinc (`casc-sinc-*`), long FFT Sinc (`sinc-64k..16m`), and 1-loop ΔΣ modulators |
-| **[CHANGELOG.md](CHANGELOG.md)** | Release history & full v2.1.0 release notes |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history & full v2.1.1 release notes |
 
 ---
 
@@ -94,7 +94,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 ## Quick Start (4 Steps)
 
 ### Step 1: Download & Extract to a Permanent Folder
-1. Download `AurallisCore-2.1.0-win-x64.zip` from the **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** page.
+1. Download `AurallisCore-2.1.1-win-x64.zip` from the **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** page.
 2. Right-click the ZIP → **Properties** → check **Unblock** (if shown) → **OK**.
 3. Extract to a permanent location such as `C:\Tools\AurallisCore`.
    > *Note*: If you register the virtual ASIO driver, Windows records the absolute path to `bin\AurallisCoreDriver.dll`. If you move the folder later, simply re-run driver registration.
@@ -121,7 +121,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
 #### Option A: Built-In Direct Music Player (`PLAYER` Tab — No Driver Setup Needed)
 1. Click the **`PLAYER`** tab in the bottom navigation bar (ensure external output on `HOME` is Stopped).
 2. Add your local music folders in the left pane and play **FLAC, DSF/DFF (DSD64–512), WAV, AIFF, MP3, M4A (ALAC/AAC), WMA, or OGG** (with `.cue` & embedded `CUESHEET` support and 0-sample gapless playback) directly through the 106-bit / FP64 engine to your DAC.
-3. Click the bottom mini-player to open **Fullscreen Now Playing** with synced lyrics, inline 32-band OLED spectrum, and drag-and-drop queue reordering.
+3. Click the bottom mini-player to open **Fullscreen Now Playing** with synced lyrics (centered to artwork, configurable font size), inline **32-band OLED spectrum** & **Twin Analog VU Meter**, and drag-and-drop queue reordering.
 
 #### Option B: External Players via Virtual ASIO Driver (Qobuz, foobar2000, Roon, etc.)
 1. **First Time Only — Register the Virtual ASIO Driver**:
@@ -135,7 +135,7 @@ On-chip digital filters and delta-sigma modulators inside commercial DAC silicon
      powershell -ExecutionPolicy Bypass -File .\Register-Driver.ps1 -Unregister
      ```
    > *Tip*: To process browser, desktop app, or external hardware line-in audio without registering the virtual driver, set **Input** to **`WASAPI Loopback / Input`** and choose any playback loopback or capture endpoint in the **`Settings`** tab.
-2. On **`HOME`**, click **`Start`** (gold button, bottom-right) — status changes to `Standby`.
+2. Switch the top-left sidebar toggle to **`ASIO Input`**, then click **`Start External Input`** (gold button) — status changes to `Standby` (Player tabs & transport controls are greyed out while in External Input mode).
 3. In Qobuz, foobar2000, or Roon, select ASIO output device **`Aurallis Core`** and press Play!
    > *Safety*: Lower your amplifier / DAC volume before the first test playback and confirm your DAC displays the expected DSD / PCM rate.
 

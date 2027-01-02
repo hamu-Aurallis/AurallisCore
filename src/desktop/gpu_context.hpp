@@ -109,6 +109,15 @@ public:
         d2d_factory_.Reset();
     }
 
+    void SetLyricsFontScale(float scale) {
+        if (!dwrite_) return;
+        float sc = std::clamp(scale, 0.70f, 1.60f);
+        const wchar_t* ui = L"Yu Gothic UI";
+        CreateTextFmt(ui, DWRITE_FONT_WEIGHT_BOLD,    22.5f * sc, fonts_.lyric_active);
+        CreateTextFmt(ui, DWRITE_FONT_WEIGHT_MEDIUM,  16.5f * sc, fonts_.lyric_near);
+        CreateTextFmt(ui, DWRITE_FONT_WEIGHT_REGULAR, 15.0f * sc, fonts_.lyric_far);
+    }
+
     bool Resize(uint32_t width_px, uint32_t height_px, float dpi) {
         dpi_ = dpi > 1.0f ? dpi : 96.0f;
         uint32_t nw = std::max<uint32_t>(1, width_px);

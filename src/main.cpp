@@ -142,7 +142,7 @@ struct Settings {
     std::wstring dac=L"generic",mode=L"dsd",input=L"asio",output=L"native",family=L"44";
     std::wstring asio,playback,capture=L"default",stop_name,gpu_device,predsp_file;
     unsigned ratio=0,latency_ms=750,pid=0,bench_rate=44100,bench_seconds=3,bench_block=2048;
-    unsigned pcm_max_rate=768000,pcm_bits=32;
+    unsigned pcm_max_rate=768000,pcm_bits=32,spectrum_max_khz=20;
     bool pcm_integer_multiple=true;
     PcmShaper pcm_shaper=PcmShaper::shaper15;
     std::string pcm_shaper_name="shaper-15";
@@ -243,6 +243,7 @@ Settings arguments(int argc,wchar_t** argv) {
             s.pcm_shaper=pcm_shaper_from(s.pcm_shaper_name);
         }
         else if (key==L"--latency-ms") s.latency_ms=integer(value(),150,2500);
+        else if (key==L"--spectrum-max-khz") s.spectrum_max_khz=integer(value(),20,50);
         else if (key==L"--capture-pid") s.pid=integer(value(),1,0x7fffffff);
         else if (key==L"--capture-device") s.capture=value();
         else if (key==L"--output-device") s.playback=value();
@@ -355,7 +356,7 @@ Settings arguments(int argc,wchar_t** argv) {
 }
 
 void usage() {
-    std::cout<<R"help(Aurallis Core 2.1.0 (Windows x64)
+    std::cout<<R"help(Aurallis Core 2.1.1 (Windows x64)
   --list                    List ASIO drivers, WASAPI endpoints and FP64 GPUs
   --profiles                List filter, modulator and PCM shaper IDs
   --probe                   Check selected ASIO DSD/PCM rate without streaming
@@ -759,6 +760,7 @@ public:
         predsp_cfg_=live_.predsp;
     }
     bool running() const { return !stopping() && !stop_.load(); }
+    bool is_player_mode() const { return s_.input==L"player"; }
     bool has_converter() const { return converter_!=nullptr; }
     bool is_reconnecting() const { return reconnecting_; }
     bool is_suspended() const { return suspended_; }
@@ -811,7 +813,7 @@ public:
         if (pcm_) apply_effective_loudness_norm(false);
     }
     bool needs_pcm() const {
-        if (suspended_ || reconnecting_) return true;
+        if (suspended_ || reconnecting_) return !is_player_mode();
         return (!queue_ && !pcm_queue_) || queued()<target_;
     }
 
@@ -935,19 +937,19 @@ public:
         }
     }
 
-    void feed(unsigned rate,std::span<const Frame> frames,double trim) {
-        if (frames.empty() || !running()) return;
-        if (suspended_) return;
+    bool feed(unsigned rate,std::span<const Frame> frames,double trim) {
+        if (frames.empty() || !running()) return true;
+        if (suspended_) return false;
         if (reconnecting_) {
-            if (Clock::now()<next_retry_) return;
+            if (Clock::now()<next_retry_) return false;
             next_retry_=Clock::now()+2s;
-            if (!start_format(rate)) return;
+            if (!start_format(rate)) return false;
             reconnecting_=false;
             std::cout<<"DAC reconnected and resumed streaming.\n";
         }
         if (!converter_ || pcm_!=rate) {
             finish();
-            if (!running() || !start_format(rate)) return;
+            if (!running() || !start_format(rate)) return false;
         }
         const auto t_pre0=Clock::now();
         const double vol_gain=live_muted_?0.:std::pow(10.,s_.volume_db/20.);
@@ -980,6 +982,7 @@ public:
         emit_norm_telemetry(false);
         report_backend_change();
         start_when_ready();
+        return true;
     }
 
     void reset_spectrum() {
@@ -1226,6 +1229,7 @@ private:
     double prev_fir_sec_=0.,prev_mod_sec_=0.;
     double converter_base_out_sec_=0.,converter_in_sec_=0.;
     bool output_started_=false;
+    bool ever_opened_=false;
     bool live_muted_=false;
     bool reconnecting_=false;
     bool suspended_=false;
@@ -1334,6 +1338,7 @@ private:
         spectrum_.reset();
         if (!reconnecting_) {
             emit_stdout("DAC unavailable ("+reason+"); waiting for automatic reconnection...\n");
+            emit_stdout("@reconnect\t"+reason+"\n");
             reconnecting_=true;
             state("reconnecting");
         }
@@ -1576,8 +1581,9 @@ private:
                     output_=s_.output==L"native"
                         ?open_native_pcm(s_.asio,out_rate_,*pcm_queue_)
                         :open_wasapi_pcm(s_.playback,out_rate_,s_.pcm_bits,*pcm_queue_);
+                    ever_opened_=true;
                 } catch (const std::exception& ex) {
-                    if (s_.auto_reconnect && is_transient_dac_error(ex.what())) {
+                    if (s_.auto_reconnect && is_transient_dac_error(ex.what()) && (!is_player_mode() || ever_opened_)) {
                         enter_reconnect(ex.what());
                         return false;
                     }
@@ -1590,8 +1596,9 @@ private:
                 try {
                     output_=s_.output==L"native"?open_native(s_.asio,out_rate_,*queue_,s_.asio_bytes,s_.asio_dsd_order)
                                                  :open_dop(s_.playback,out_rate_,*queue_);
+                    ever_opened_=true;
                 } catch (const std::exception& ex) {
-                    if (s_.auto_reconnect && is_transient_dac_error(ex.what())) {
+                    if (s_.auto_reconnect && is_transient_dac_error(ex.what()) && (!is_player_mode() || ever_opened_)) {
                         enter_reconnect(ex.what());
                         return false;
                     }
@@ -1648,8 +1655,12 @@ struct AudibleTransitionInfo {
 class DspWorker {
 public:
     explicit DspWorker(const Settings& settings,LiveControlState& live)
-        : asio_(settings.input==L"asio" || settings.input==L"player"),live_(live),
-          thread_([this,&settings]{run(settings);}) {}
+        : asio_(settings.input==L"asio" || settings.input==L"player"),
+          player_mode_(settings.input==L"player"),
+          live_(live),
+          thread_([this,&settings]{run(settings);}) {
+        spectrum_.set_max_freq(double(settings.spectrum_max_khz)*1000.0);
+    }
     ~DspWorker() { close(); }
     DspWorker(const DspWorker&)=delete;
     DspWorker& operator=(const DspWorker&)=delete;
@@ -1713,11 +1724,14 @@ public:
         std::lock_guard guard(mutex_);
         const auto duration=double(frames.size())/rate;
         if (hold_input_.load(std::memory_order_relaxed)) {
-            // While waiting for DAC reconnection or system suspend, discard backlog so player stays healthy.
-            while (!blocks_.empty() && queued_seconds_+duration>0.25) {
-                if (blocks_.front().rate>0)
-                    queued_seconds_=std::max(0.,queued_seconds_-double(blocks_.front().frames.size())/blocks_.front().rate);
-                blocks_.pop_front();
+            if (!player_mode_) {
+                // While waiting for DAC reconnection or system suspend on live external input,
+                // discard stale backlog so the virtual ASIO / loopback producer stays healthy.
+                while (!blocks_.empty() && queued_seconds_+duration>0.25) {
+                    if (blocks_.front().rate>0)
+                        queued_seconds_=std::max(0.,queued_seconds_-double(blocks_.front().frames.size())/blocks_.front().rate);
+                    blocks_.pop_front();
+                }
             }
             Block b;
             b.rate=rate;
@@ -1772,6 +1786,7 @@ public:
         if (thread_.joinable()) thread_.join();
     }
     int visual_latency_ms() const { return latency_ms_.load(std::memory_order_relaxed); }
+    void set_spectrum_max_hz(double max_hz) { spectrum_.set_max_freq(max_hz); }
     void emit_spectrum() {
         const bool clk=spec_clock_active_.load(std::memory_order_relaxed);
         double spk_sec=spec_anchor_sec_.load(std::memory_order_relaxed);
@@ -1804,6 +1819,7 @@ private:
         GaplessBoundary boundary{};
     };
     bool asio_;
+    bool player_mode_;
     LiveControlState& live_;
     std::atomic<bool> stop_{false},clock_ready_{false},hold_input_{false},idle_drained_{true},output_started_{false},spec_clock_active_{false};
     std::atomic<double> fill_{0.},trim_{0.},spec_anchor_sec_{0.};
@@ -1971,7 +1987,19 @@ private:
                 }
                 if (next.rate) {
                     idle_drained_.store(false,std::memory_order_relaxed);
-                    playback.feed(next.rate,next.frames,asio_?0.:trim_.load());
+                    const bool consumed=playback.feed(next.rate,next.frames,asio_?0.:trim_.load());
+                    if (!consumed && player_mode_ && (playback.is_reconnecting() || playback.is_suspended()) && playback.running()) {
+                        // Preserve unconsumed file-player frames at the front so playback freezes cleanly
+                        // during DAC reconnection/suspend and resumes from the exact sample (never fast-forwarding).
+                        std::lock_guard guard(mutex_);
+                        if (flush_gen_==applied_flush_gen) {
+                            queued_seconds_+=double(next.frames.size())/next.rate;
+                            blocks_.push_front(std::move(next));
+                        }
+                        hold_input_.store(true,std::memory_order_relaxed);
+                        waiting=true;
+                        continue;
+                    }
                     update_audible_transitions();
                     const int post_ms=std::clamp(static_cast<int>(std::lround(1000.0*playback.pipeline_latency_seconds())),0,25000);
                     spec_delay_ms_.store(post_ms,std::memory_order_relaxed);
@@ -2329,8 +2357,10 @@ int stream(const Settings& s) {
             const double lat=(player_playing || player_eof_pending)?(worker.visual_latency_ms()*0.001):0.;
             pos=std::clamp(raw_pos-lat,0.,dur>0.?dur:raw_pos);
         }
+        const bool is_advancing = !worker.is_holding_input() &&
+                                  (player_playing || player_eof_pending || player_gapless_swap_wait);
         char pbuf[96];
-        std::snprintf(pbuf,sizeof(pbuf),"%.2f,%.2f,%d",pos,dur,(player_playing || player_eof_pending || player_gapless_swap_wait)?1:0);
+        std::snprintf(pbuf,sizeof(pbuf),"%.2f,%.2f,%d",pos,dur,is_advancing?1:0);
         emit_stdout(std::string("@pos\t")+pbuf+"\n");
     };
     const auto handle_live_command=[&](const std::string& line) {
@@ -2415,6 +2445,12 @@ int stream(const Settings& s) {
                 live.suspended=false;
                 ++live.power_gen;
                 worker.wake();
+            } else if (cmd=="spec_range" && !arg.empty()) {
+                unsigned khz=20;
+                const auto res=std::from_chars(arg.data(),arg.data()+arg.size(),khz);
+                if (res.ec==std::errc{} && (khz==20 || khz==50)) {
+                    worker.set_spectrum_max_hz(double(khz)*1000.0);
+                }
             } else if (cmd=="amp" && !arg.empty()) {
                 AmpOptions next{};
                 if (!parse_amp_options(arg,next)) return;
@@ -2637,46 +2673,48 @@ int stream(const Settings& s) {
         pending.clear();
         if (player_mode) {
             sync_audible_spec();
-            if (player_playing && player_reader && player_reader->is_open()) {
-                if (preloader.has_target()) {
-                    const auto& ci=player_reader->info();
-                    preloader.maybe_start(decoding_spec,ci,ci.duration_sec,
-                                          player_reader->position_seconds(),player_reader->duration_seconds(),
-                                          is_per_track_norm_enabled(),false);
-                }
-                if (worker.input_queued_seconds()<0.30) {
-                    const size_t got=player_reader->read(pending,2048);
-                    if (got>0) {
-                        worker.push(player_reader->info().sample_rate,pending);
-                    } else if (preloader.has_target()) {
-                        // Hold swap until input queue <= 150 ms so seek on Track N stays responsive right up to the end
-                        player_playing=false;
-                        player_gapless_swap_wait=true;
-                    } else {
-                        player_playing=false;
+            if (!worker.is_holding_input()) {
+                if (player_playing && player_reader && player_reader->is_open()) {
+                    if (preloader.has_target()) {
+                        const auto& ci=player_reader->info();
+                        preloader.maybe_start(decoding_spec,ci,ci.duration_sec,
+                                              player_reader->position_seconds(),player_reader->duration_seconds(),
+                                              is_per_track_norm_enabled(),false);
+                    }
+                    if (worker.input_queued_seconds()<0.30) {
+                        const size_t got=player_reader->read(pending,2048);
+                        if (got>0) {
+                            worker.push(player_reader->info().sample_rate,pending);
+                        } else if (preloader.has_target()) {
+                            // Hold swap until input queue <= 150 ms so seek on Track N stays responsive right up to the end
+                            player_playing=false;
+                            player_gapless_swap_wait=true;
+                        } else {
+                            player_playing=false;
+                            player_eof_pending=true;
+                            worker.push_eof_drain();
+                        }
+                    }
+                } else if (player_gapless_swap_wait) {
+                    if (!preloader.has_target()) {
+                        player_gapless_swap_wait=false;
                         player_eof_pending=true;
                         worker.push_eof_drain();
+                    } else if (worker.input_queued_seconds()<=0.15) {
+                        player_gapless_swap_wait=false;
+                        if (try_execute_gapless_swap()) {
+                            player_playing=true;
+                        } else {
+                            player_eof_pending=true;
+                            worker.push_eof_drain();
+                        }
                     }
-                }
-            } else if (player_gapless_swap_wait) {
-                if (!preloader.has_target()) {
-                    player_gapless_swap_wait=false;
-                    player_eof_pending=true;
-                    worker.push_eof_drain();
-                } else if (worker.input_queued_seconds()<=0.15) {
-                    player_gapless_swap_wait=false;
-                    if (try_execute_gapless_swap()) {
-                        player_playing=true;
-                    } else {
-                        player_eof_pending=true;
-                        worker.push_eof_drain();
+                } else if (player_eof_pending) {
+                    if (worker.is_idle_drained()) {
+                        player_eof_pending=false;
+                        emit_player_pos(true);
+                        emit_stdout("@eof\t\n");
                     }
-                }
-            } else if (player_eof_pending) {
-                if (worker.is_idle_drained()) {
-                    player_eof_pending=false;
-                    emit_player_pos(true);
-                    emit_stdout("@eof\t\n");
                 }
             }
             emit_player_pos(false);
@@ -2740,7 +2778,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         if (s.diagnose) {
             std::cout<<"=== Engine Environment ===\n"
-                     <<"Version : 2.1.0\n"
+                     <<"Version : 2.1.1\n"
                      <<"AVX-512 : "<<(trellis_avx512_available()?"available":"not available")<<"\n";
             print_gpus(false);
             std::cout<<"\n=== Audio Devices ===\n";

@@ -21,16 +21,17 @@ namespace dsd {
 // cadence on the stream() polling thread so the UI spectrum never stutters or stalls.
 class RealtimeSpectrum {
 public:
+#if defined(__ANDROID__)
     static constexpr size_t kFftSize = 2048;
+    static constexpr size_t kFifoCap = 131072; // ~2.73 s at 48 kHz
+#else
+    static constexpr size_t kFftSize = 4096;   // 11.7 Hz/bin @ 48 kHz, 46.9 Hz/bin @ 192 kHz (clean 24 Hz..50 kHz)
+    static constexpr size_t kFifoCap = 2097152; // ~10.9 s @ 192 kHz, ~43.7 s @ 48 kHz (covers 16M NUPOLS + 2 s buffer)
+#endif
     static constexpr size_t kBands = 32;
     static constexpr double kMinFreq = 24.0;
     static constexpr double kMaxFreq = 20000.0;
     static constexpr double kFloorDb = -78.0;
-#if defined(__ANDROID__)
-    static constexpr size_t kFifoCap = 131072; // ~2.73 s at 48 kHz
-#else
-    static constexpr size_t kFifoCap = 1048576; // ~21.8 s at 48 kHz, ~23.8 s at 44.1 kHz (covers 16M NUPOLS + 2 s buffer)
-#endif
     static constexpr int kEmitIntervalMs = 25; // 40 Hz steady emission
 
     RealtimeSpectrum() : fifo_(kFifoCap) {
@@ -52,14 +53,21 @@ public:
             twiddle_re_[i] = static_cast<float>(std::cos(angle));
             twiddle_im_[i] = static_cast<float>(std::sin(angle));
         }
-        // Precompute logarithmic band edge frequencies (32 bands from 24 Hz to 20 kHz)
-        const double ratio = kMaxFreq / kMinFreq;
-        for (size_t b = 0; b <= kBands; ++b) {
-            band_edges_[b] = kMinFreq * std::pow(ratio, double(b) / double(kBands));
-        }
+        recompute_band_edges_locked(kMaxFreq);
         pop_buf_.reserve(8192);
         line_.reserve(256);
         last_emit_ = Clock::now();
+    }
+
+    void set_max_freq(double max_hz) {
+        const double clamped = std::clamp(max_hz, 16000.0, 96000.0);
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (std::abs(clamped - max_freq_hz_) < 1.0) return;
+        recompute_band_edges_locked(clamped);
+    }
+
+    double max_freq() const {
+        return max_freq_hz_;
     }
 
     void reset() {
@@ -88,12 +96,12 @@ public:
     // (seconds on the DAC consumed-sample clock) so spectrum emission matches speakers across any FIR delay (0 ms..16 s).
     void push_synced(unsigned sample_rate, std::span<const Frame> frames, double out_gain, double block_audio_sec) {
         if (!sample_rate || frames.empty()) return;
-        const unsigned dec = std::max(1u, sample_rate / 48000u);
-        const double next_eff = double(sample_rate) / double(dec);
         const double g = std::max(0.0, out_gain);
         const auto now = Clock::now();
 
         std::lock_guard<std::mutex> guard(mutex_);
+        const unsigned dec = std::max(1u, sample_rate / target_rate_ceil_);
+        const double next_eff = double(sample_rate) / double(dec);
         if (std::abs(next_eff - eff_rate_) > 1.0) {
             fifo_read_ = 0;
             fifo_write_ = 0;
@@ -143,12 +151,12 @@ public:
 
     void push(unsigned sample_rate, std::span<const Frame> frames, double out_gain = 1.0) {
         if (!sample_rate || frames.empty()) return;
-        const unsigned dec = std::max(1u, sample_rate / 48000u);
-        const double next_eff = double(sample_rate) / double(dec);
         const double g = std::max(0.0, out_gain);
         const auto now = Clock::now();
 
         std::lock_guard<std::mutex> guard(mutex_);
+        const unsigned dec = std::max(1u, sample_rate / target_rate_ceil_);
+        const double next_eff = double(sample_rate) / double(dec);
         if (std::abs(next_eff - eff_rate_) > 1.0) {
             fifo_read_ = 0;
             fifo_write_ = 0;
@@ -197,10 +205,12 @@ public:
         double eff_rate = 0.0;
         double rem_fifo_ms = 0.0;
         bool emit_zero = false;
+        std::array<double, kBands + 1> edges{};
         pop_buf_.clear();
 
         {
             std::lock_guard<std::mutex> guard(mutex_);
+            edges = band_edges_;
             if (reset_gen_ != last_seen_reset_gen_) {
                 last_seen_reset_gen_ = reset_gen_;
                 ring_.fill(0.0f);
@@ -351,12 +361,18 @@ public:
         line_ += ',';
         line_ += std::to_string(lvl_r);
 
+        const double nyquist = eff_rate * 0.5;
         for (size_t b = 0; b < kBands; ++b) {
-            const double f0 = band_edges_[b];
-            const double f1 = band_edges_[b + 1];
+            const double f0 = edges[b];
+            const double f1 = edges[b + 1];
+            if (f0 >= nyquist * 0.995) {
+                last_snapshot_[3 + b] = 0;
+                line_ += ",0";
+                continue;
+            }
             const double fc = std::sqrt(f0 * f1);
             size_t k0 = static_cast<size_t>(std::floor(f0 / bin_hz));
-            size_t k1 = static_cast<size_t>(std::ceil(f1 / bin_hz));
+            size_t k1 = static_cast<size_t>(std::ceil(std::min(f1, nyquist) / bin_hz));
             k0 = std::clamp<size_t>(k0, 1u, max_bin);
             k1 = std::clamp<size_t>(k1, k0, max_bin);
 
@@ -403,10 +419,12 @@ public:
 
         double eff_rate = 0.0;
         bool emit_zero = false;
+        std::array<double, kBands + 1> edges{};
         pop_buf_.clear();
 
         {
             std::lock_guard<std::mutex> guard(mutex_);
+            edges = band_edges_;
             if (reset_gen_ != last_seen_reset_gen_) {
                 last_seen_reset_gen_ = reset_gen_;
                 ring_.fill(0.0f);
@@ -534,12 +552,18 @@ public:
         line_ += std::to_string(lvl_l);
         line_ += ',';
         line_ += std::to_string(lvl_r);
+        const double nyquist = eff_rate * 0.5;
         for (size_t b = 0; b < kBands; ++b) {
-            const double f0 = band_edges_[b];
-            const double f1 = band_edges_[b + 1];
+            const double f0 = edges[b];
+            const double f1 = edges[b + 1];
+            if (f0 >= nyquist * 0.995) {
+                last_snapshot_[3 + b] = 0;
+                line_ += ",0";
+                continue;
+            }
             const double fc = std::sqrt(f0 * f1);
             size_t k0 = std::clamp<size_t>(static_cast<size_t>(std::floor(f0 / bin_hz)), 1u, max_bin);
-            size_t k1 = std::clamp<size_t>(static_cast<size_t>(std::ceil(f1 / bin_hz)), k0, max_bin);
+            size_t k1 = std::clamp<size_t>(static_cast<size_t>(std::ceil(std::min(f1, nyquist) / bin_hz)), k0, max_bin);
             double sum_sq = 0.0, max_mag = 0.0;
             for (size_t k = k0; k <= k1; ++k) {
                 const double mag = std::hypot(double(re_[k]), double(im_[k])) * norm;
@@ -598,6 +622,31 @@ private:
         float peak_r = 0.0f;
     };
 
+    void recompute_band_edges_locked(double max_hz) {
+        max_freq_hz_ = max_hz;
+        target_rate_ceil_ = (max_hz > 24000.0) ? 192000u : 48000u;
+        if (max_freq_hz_ > 24000.0) {
+            // Two-zone piecewise-logarithmic scale for 50 kHz Hi-Res mode:
+            // Bands 0..20 (21/32 ≈ 65.6% = left 2/3): 24 Hz .. 20 kHz
+            // Bands 21..31 (11/32 ≈ 34.4% = right 1/3): 20 kHz .. 50 kHz
+            constexpr size_t kSplit = 21;
+            constexpr double kSplitHz = 20000.0;
+            const double low_ratio = kSplitHz / kMinFreq;
+            const double hi_ratio = max_freq_hz_ / kSplitHz;
+            for (size_t b = 0; b <= kSplit; ++b) {
+                band_edges_[b] = kMinFreq * std::pow(low_ratio, double(b) / double(kSplit));
+            }
+            for (size_t b = kSplit + 1; b <= kBands; ++b) {
+                band_edges_[b] = kSplitHz * std::pow(hi_ratio, double(b - kSplit) / double(kBands - kSplit));
+            }
+        } else {
+            const double ratio = max_freq_hz_ / kMinFreq;
+            for (size_t b = 0; b <= kBands; ++b) {
+                band_edges_[b] = kMinFreq * std::pow(ratio, double(b) / double(kBands));
+            }
+        }
+    }
+
     void enqueue_locked(float mono, float peak_l, float peak_r) {
         if (fifo_count_ == kFifoCap) {
             fifo_read_ = (fifo_read_ + 1u) & (kFifoCap - 1u);
@@ -625,6 +674,8 @@ private:
     std::array<float, kFftSize / 2> twiddle_re_{};
     std::array<float, kFftSize / 2> twiddle_im_{};
     std::array<double, kBands + 1> band_edges_{};
+    double max_freq_hz_ = kMaxFreq;
+    unsigned target_rate_ceil_ = 48000u;
 
     // Shared producer (DspWorker) / consumer (stream) state
     std::mutex mutex_;

@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <imm.h>
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <algorithm>
@@ -48,6 +49,7 @@ namespace {
 
 constexpr UINT WM_SCAN_FOLDER_DONE      = WM_APP + 11;
 constexpr UINT WM_DIAG_DONE             = WM_APP + 12;
+constexpr UINT WM_SEARCH_INDEX_DONE     = WM_APP + 15;
 constexpr UINT WM_UPDATE_CHECK_DONE     = WM_APP + 20;
 constexpr UINT WM_UPDATE_PROGRESS       = WM_APP + 21;
 constexpr UINT WM_UPDATE_DOWNLOAD_DONE  = WM_APP + 22;
@@ -82,6 +84,9 @@ enum ComboId {
     CMB_GPU_DEV = 20,
     CMB_DSP_PRECISION = 21,
     CMB_UI_FPS = 22,
+    CMB_SPECTRUM_RANGE = 23,
+    CMB_LYRICS_FONT_SIZE = 24,
+    CMB_VU_DIAL_STYLE = 25,
     CMB_ALBUM_PLAYLIST_MENU = 100,
     CMB_TRACK_PLAYLIST_MENU = 101,
     CMB_PEQ_BAND_TYPE = 110
@@ -128,9 +133,12 @@ struct KnobHit {
 };
 
 struct FolderScanResult {
+    uint64_t gen = 0;
+    std::wstring folder_path;
     std::vector<TrackInfo> tracks;
     std::wstring folder_label;
     bool hit_limit = false;
+    int playlist_idx = -1;
 };
 
 struct FolderTreeNode {
@@ -214,16 +222,23 @@ public:
           config_path_((std::filesystem::path(config_dir_) / L"settings.ini").wstring()),
           dsp_path_((std::filesystem::path(config_dir_) / L"predsp.ini").wstring()),
           dsp_engine_cfg_path_((std::filesystem::path(config_dir_) / L"predsp.cfg").wstring()),
-          player_lib_path_((std::filesystem::path(config_dir_) / L"player.ini").wstring()) {
+          player_lib_path_((std::filesystem::path(config_dir_) / L"player.ini").wstring()),
+          library_cache_path_((std::filesystem::path(config_dir_) / L"library_cache.bin").wstring()),
+          library_cache_(std::make_shared<audio_tags::LibraryMetadataCache>()),
+          scan_gen_(std::make_shared<std::atomic<uint64_t>>(0)),
+          search_idx_gen_(std::make_shared<std::atomic<uint64_t>>(0)) {
         prefs_.LoadFromFile(config_path_);
         theme::ApplyTheme(prefs_.light_mode);
         dsp_.LoadFromFile(dsp_path_);
         lib_.Load(player_lib_path_);
+        library_cache_->Load(library_cache_path_);
         RebuildFavoriteSet();
         saved_amp_voicing_ = prefs_.amp_voicing;
     }
 
     ~AurallisNextApp() {
+        if (scan_gen_) scan_gen_->fetch_add(1);
+        if (search_idx_gen_) search_idx_gen_->fetch_add(1);
         frame_pacer_.StopThread();
         thumb_loader_.Stop();
         if (engine_) {
@@ -238,16 +253,26 @@ public:
 
     bool CreateAndShow(HINSTANCE hInst, MainTab initial_tab, int initial_settings_subtab = 0, int force_light_mode = -1,
                        int force_player_view = -1, const std::wstring& force_folder = L"", int force_album_idx = -1, bool force_loopback_ui = false,
-                       int force_now_playing = -1, bool force_np_spec = false, bool force_np_detail = false) {
+                       int force_now_playing = -1, bool force_np_spec = false, bool force_np_detail = false,
+                       bool force_ext_mode = false, bool force_search_expand = false, bool force_np_vu = false) {
         hinst_ = hInst;
         active_tab_ = initial_tab;
         settings_subtab_ = initial_settings_subtab;
         auto_open_album_idx_ = force_album_idx;
+        if (force_ext_mode) {
+            external_source_mode_ = true;
+            if (active_tab_ == MainTab::NowPlaying || active_tab_ == MainTab::Player) active_tab_ = MainTab::Home;
+        }
+        if (force_search_expand) {
+            search_expanded_ = true;
+            search_focused_ = true;
+        }
         if (force_now_playing == 0 || force_now_playing == 1) {
             active_tab_ = MainTab::NowPlaying;
             now_playing_open_ = true;
             np_right_tab_ = force_now_playing;
-            np_show_spectrum_ = force_np_spec;
+            np_show_spectrum_ = force_np_spec && !force_np_vu;
+            np_show_vu_ = force_np_vu;
             np_show_detail_ = force_np_detail;
         } else {
             now_playing_open_ = (active_tab_ == MainTab::NowPlaying);
@@ -309,6 +334,7 @@ public:
             MessageBoxW(hwnd_, L"Direct3D 11 / Direct2D 1.1 の初期化に失敗しました。", L"Aurallis Core", MB_ICONERROR);
             return false;
         }
+        gpu_.SetLyricsFontScale(prefs_.LyricsFontScale());
         {
             char ibuf[220];
             std::snprintf(ibuf, sizeof(ibuf), "GPU Init OK: dcomp=%d warp=%d %ux%u@%.0fdpi mon_hz=%.2f fps_limit=%d",
@@ -335,16 +361,26 @@ public:
             CheckUpdatesAsync(true);
         }
 
-        // Restore last folder or first root folder in Player (NEVER promote a child subfolder to a new root folder!)
-        std::wstring boot_folder = force_folder;
-        if (boot_folder.empty()) {
-            if (!prefs_.last_player_folder.empty()) boot_folder = theme::Utf8ToWide(prefs_.last_player_folder);
-            else if (!lib_.root_folders.empty()) boot_folder = lib_.root_folders[0];
+        // Restore last folder or first root folder in Player
+        // (NEVER resurrect a deleted last_player_folder when lib_.root_folders is empty!)
+        std::wstring boot_folder;
+        if (!force_folder.empty()) {
+            boot_folder = force_folder;
+        } else if (!lib_.root_folders.empty()) {
+            std::wstring cand = theme::Utf8ToWide(prefs_.last_player_folder);
+            if (!cand.empty() && IsPathUnderAnyRootFolder(cand)) {
+                boot_folder = cand;
+            } else {
+                boot_folder = lib_.root_folders[0];
+            }
+        } else if (!prefs_.last_player_folder.empty()) {
+            prefs_.last_player_folder.clear();
+            prefs_.SaveToFile(config_path_);
         }
         if (!boot_folder.empty()) {
             std::error_code ec;
             if (std::filesystem::exists(boot_folder, ec) && std::filesystem::is_directory(boot_folder, ec)) {
-                if (lib_.root_folders.empty()) {
+                if (!force_folder.empty() && lib_.root_folders.empty()) {
                     lib_.root_folders.push_back(boot_folder);
                     lib_.Save(player_lib_path_);
                 }
@@ -493,6 +529,7 @@ private:
                 else if (wp == kToastTimerId) {
                     KillTimer(hwnd, kToastTimerId);
                     player_toast_text_.clear();
+                    player_toast_is_error_ = false;
                     toast_undo_tracks_.clear();
                     player_list_reg_.MarkDirty();
                     if (active_tab_ == MainTab::Player) SchedulePartialRedraw(player_list_reg_.rect);
@@ -528,36 +565,69 @@ private:
             case WM_SCAN_FOLDER_DONE: {
                 auto* res = reinterpret_cast<FolderScanResult*>(lp);
                 if (res) {
-                    tracks_ = std::move(res->tracks);
-                    folder_label_ = res->folder_label;
-                    folder_hit_limit_ = res->hit_limit;
-                    selected_track_idx_ = tracks_.empty() ? -1 : 0;
-                    // Keep active playing track displayed in deck even when browsing another folder!
-                    SyncPlayingTrackIndexFromNowPlaying();
-                    track_scroll_y_ = 0.0f;
-                    album_scroll_y_ = 0.0f;
-                    album_scroller_.Stop();
-                    track_scroller_.Stop();
-                    active_album_detail_ = -1;
-                    active_artist_detail_.clear();
-                    scanning_folder_ = false;
-                    RebuildAlbumGroups();
-                    if (auto_open_album_idx_ >= 0 && auto_open_album_idx_ < static_cast<int>(albums_.size())) {
-                        active_album_detail_ = auto_open_album_idx_;
-                        auto_open_album_idx_ = -1;
-                        RebuildInteractiveRects();
-                    }
-                    player_list_reg_.MarkDirty();
-                    footer_reg_.MarkDirty();
-                    if (now_playing_open_) {
-                        dirty_.MarkFull();
-                        RenderFrame(true);
-                    } else {
-                        SchedulePartialRedraw(player_list_reg_.rect);
-                        SchedulePartialRedraw(footer_reg_.rect);
+                    const bool stale = !scan_gen_ || (res->gen != scan_gen_->load());
+                    if (!stale) {
+                        scanning_folder_ = false;
+                        scanning_folder_path_.clear();
+                        scan_has_cached_preview_ = false;
+
+                        if (res->playlist_idx >= 0) {
+                            if (viewing_playlist_idx_ == res->playlist_idx) {
+                                const bool unchanged = audio_tags::TracksVisuallyEqual(source_tracks_, res->tracks);
+                                folder_label_ = res->folder_label;
+                                folder_hit_limit_ = false;
+                                if (!unchanged) {
+                                    source_tracks_ = std::move(res->tracks);
+                                    ApplySearchFilter(false);
+                                }
+                            }
+                        } else if (viewing_playlist_idx_ < 0) {
+                            const bool same_folder = !loaded_folder_path_.empty() &&
+                                (audio_tags::NormPathKey(loaded_folder_path_) == audio_tags::NormPathKey(res->folder_path));
+                            const bool unchanged = same_folder &&
+                                (folder_hit_limit_ == res->hit_limit) &&
+                                audio_tags::TracksVisuallyEqual(source_tracks_, res->tracks);
+
+                            loaded_folder_path_ = res->folder_path;
+                            folder_label_ = res->folder_label;
+                            folder_hit_limit_ = res->hit_limit;
+
+                            if (!unchanged) {
+                                source_tracks_ = std::move(res->tracks);
+                                ApplySearchFilter(!same_folder);
+                                if (active_album_detail_ >= static_cast<int>(albums_.size())) {
+                                    active_album_detail_ = -1;
+                                }
+                            }
+                            if (auto_open_album_idx_ >= 0 && auto_open_album_idx_ < static_cast<int>(albums_.size())) {
+                                active_album_detail_ = auto_open_album_idx_;
+                                auto_open_album_idx_ = -1;
+                                RebuildInteractiveRects();
+                            }
+                            EnsureAllRootFoldersCachedAsync();
+                        }
+                        player_list_reg_.MarkDirty();
+                        footer_reg_.MarkDirty();
+                        if (now_playing_open_) {
+                            dirty_.MarkFull();
+                            RenderFrame(true);
+                        } else {
+                            SchedulePartialRedraw(player_list_reg_.rect);
+                            SchedulePartialRedraw(footer_reg_.rect);
+                        }
                     }
                     delete res;
                 }
+                return 0;
+            }
+
+            case WM_SEARCH_INDEX_DONE: {
+                indexing_search_folders_ = false;
+                if (search_active_ && search_all_folders_ && viewing_playlist_idx_ < 0) {
+                    ApplySearchFilter(false);
+                }
+                player_list_reg_.MarkDirty();
+                if (active_tab_ == MainTab::Player) SchedulePartialRedraw(player_list_reg_.rect);
                 return 0;
             }
 
@@ -717,6 +787,30 @@ private:
             case WM_KEYDOWN:
                 OnKeyDown(static_cast<UINT>(wp));
                 return 0;
+
+            case WM_CHAR:
+                if (OnChar(static_cast<wchar_t>(wp))) return 0;
+                break;
+
+            case WM_IME_STARTCOMPOSITION:
+                if (search_focused_ && active_tab_ == MainTab::Player) {
+                    UpdateImePosition();
+                }
+                break;
+
+            case WM_IME_COMPOSITION:
+                if (search_focused_ && active_tab_ == MainTab::Player && OnImeComposition(lp)) {
+                    return 0;
+                }
+                break;
+
+            case WM_IME_ENDCOMPOSITION:
+                if (!ime_comp_str_.empty()) {
+                    ime_comp_str_.clear();
+                    player_list_reg_.MarkDirty();
+                    if (active_tab_ == MainTab::Player) SchedulePartialRedraw(player_list_reg_.rect);
+                }
+                break;
 
             case WM_CLOSE:
                 SaveAllNow();
@@ -906,26 +1000,46 @@ private:
         combos_.clear();
 
         // === ZONE 1: PERSISTENT LEFT SIDEBAR (header_reg_) ===
-        // No redundant brand logo / software name / version block (shown in OS titlebar, taskbar & About)
+        // Unified Top Source & Engine Card: [Player | ASIO Input] + Theme Toggle + Status + Conditional Start/Stop
         const auto& sb_r = header_reg_.rect;
         float sx0 = sb_r.left + 12.0f;
         float sx1 = sb_r.right - 12.0f;
         float sw_in = std::max(120.0f, sx1 - sx0);
+        const bool is_ext_mode = IsExternalMode();
+        const bool show_action_btn = active_ || is_ext_mode; // Abolished Start Input button in Player stopped state!
 
-        // Top row: [Player | ASIO 入力] + compact Light/Dark Theme toggle button
-        float src_y = sb_r.top + 16.0f;
-        float src_h = 32.0f;
-        float theme_btn_sz = 32.0f;
-        header_theme_rect_ = D2D1::RectF(sx1 - theme_btn_sz, src_y, sx1, src_y + theme_btn_sz);
-        src_seg_bg_rect_ = D2D1::RectF(sx0, src_y, header_theme_rect_.left - 8.0f, src_y + src_h);
+        float card_t = sb_r.top + 14.0f;
+        float card_pad = 10.0f;
+        float src_y = card_t + card_pad;
+        float src_h = 30.0f;
+        float theme_btn_sz = 30.0f;
+        float cx0 = sx0 + card_pad;
+        float cx1 = sx1 - card_pad;
+        header_theme_rect_ = D2D1::RectF(cx1 - theme_btn_sz, src_y, cx1, src_y + theme_btn_sz);
+        src_seg_bg_rect_ = D2D1::RectF(cx0, src_y, header_theme_rect_.left - 6.0f, src_y + src_h);
         float src_hw = (theme::RectW(src_seg_bg_rect_) - 8.0f) * 0.5f;
         src_player_rect_ = D2D1::RectF(src_seg_bg_rect_.left + 3.0f, src_seg_bg_rect_.top + 3.0f,
                                        src_seg_bg_rect_.left + 3.0f + src_hw, src_seg_bg_rect_.bottom - 3.0f);
         src_asio_rect_   = D2D1::RectF(src_player_rect_.right + 2.0f, src_seg_bg_rect_.top + 3.0f,
                                        src_seg_bg_rect_.right - 3.0f, src_seg_bg_rect_.bottom - 3.0f);
 
+        float card_h = show_action_btn ? 128.0f : 94.0f;
+        sidebar_status_rect_ = D2D1::RectF(sx0, card_t, sx1, card_t + card_h);
+        D2D1_RECT_F act_r = D2D1::RectF(cx0, sidebar_status_rect_.bottom - 36.0f, cx1, sidebar_status_rect_.bottom - 10.0f);
+        if (active_) {
+            stop_btn_rect_ = act_r;
+            start_btn_rect_ = D2D1::RectF(0, 0, 0, 0);
+        } else if (is_ext_mode) {
+            start_btn_rect_ = act_r;
+            stop_btn_rect_ = D2D1::RectF(0, 0, 0, 0);
+        } else {
+            start_btn_rect_ = D2D1::RectF(0, 0, 0, 0);
+            stop_btn_rect_ = D2D1::RectF(0, 0, 0, 0);
+        }
+        diag_btn_rect_ = D2D1::RectF(0, 0, 0, 0);
+
         // Primary 5-Item Navigation Rail (4px Fluent 2 grid)
-        float ny = src_seg_bg_rect_.bottom + 14.0f;
+        float ny = sidebar_status_rect_.bottom + 14.0f;
         float nh = 36.0f;
         float ng = 4.0f;
         nav_nowplaying_rect_ = D2D1::RectF(sx0, ny, sx1, ny + nh); ny += nh + ng;
@@ -934,23 +1048,9 @@ private:
         nav_peq_rect_        = D2D1::RectF(sx0, ny, sx1, ny + nh); ny += nh + ng;
         nav_settings_rect_   = D2D1::RectF(sx0, ny, sx1, ny + nh); ny += nh + 14.0f;
 
-        // Bottom Engine Status Card (inside Sidebar bottom)
-        float st_h = 84.0f;
-        sidebar_status_rect_ = D2D1::RectF(sx0, sb_r.bottom - 14.0f - st_h, sx1, sb_r.bottom - 14.0f);
-        D2D1_RECT_F act_r = D2D1::RectF(sidebar_status_rect_.left + 10.0f, sidebar_status_rect_.bottom - 34.0f,
-                                        sidebar_status_rect_.right - 10.0f, sidebar_status_rect_.bottom - 8.0f);
-        if (active_) {
-            stop_btn_rect_ = act_r;
-            start_btn_rect_ = D2D1::RectF(0, 0, 0, 0);
-        } else {
-            start_btn_rect_ = act_r;
-            stop_btn_rect_ = D2D1::RectF(0, 0, 0, 0);
-        }
-        diag_btn_rect_ = D2D1::RectF(0, 0, 0, 0);
-
-        // Integrated Folders / Playlists Browser in Sidebar middle section
+        // Integrated Folders / Playlists Browser fills remaining Sidebar height cleanly
         float lib_top = ny + 8.0f;
-        float lib_bot = sidebar_status_rect_.top - 12.0f;
+        float lib_bot = sb_r.bottom - 14.0f;
         float tab_h = 26.0f;
         pl_side_seg_bg_rect_ = D2D1::RectF(sx0, lib_top, sx1, lib_top + tab_h);
         pl_tab_folders_rect_   = D2D1::RectF(pl_side_seg_bg_rect_.left + 2.5f, pl_side_seg_bg_rect_.top + 2.5f,
@@ -1036,7 +1136,7 @@ private:
         mini_player_layout_.visible = false;
 
         // Embedded Now Playing Layout inside Main Content Canvas
-        np_layout_ = nowplaying::ComputeFullscreenLayout(canvas_rect_, ui_sc_, np_show_spectrum_, true);
+        np_layout_ = nowplaying::ComputeFullscreenLayout(canvas_rect_, ui_sc_, np_show_spectrum_ || np_show_vu_, true);
 
         // HOME controls + embedded Aurallis Organic Engine Deck
         if (active_tab_ == MainTab::Home) {
@@ -1384,7 +1484,37 @@ private:
             pl_undo_rect_ = D2D1::RectF(pl_view_seg_bg_rect_.left - 96.0f, ty + 3.0f, pl_view_seg_bg_rect_.left - 10.0f, ty + seg_h - 3.0f);
             pl_fav_add_rect_ = D2D1::RectF(0, 0, 0, 0);
 
-            player_list_view_rect_ = D2D1::RectF(lx0, lr.top + 86.0f, lx1, lr.bottom - 14.0f);
+            // Top Library Search Bar (expands downward cleanly on click; collapses on Enter)
+            float sb_top = lr.top + 78.0f;
+            float sb_h = search_expanded_ ? 82.0f : 36.0f;
+            search_bar_rect_   = D2D1::RectF(lx0, sb_top, lx1, sb_top + sb_h);
+            search_input_rect_ = D2D1::RectF(lx0, sb_top, lx1, sb_top + 36.0f);
+            if (!search_query_.empty()) {
+                search_clear_rect_ = D2D1::RectF(lx1 - 34.0f, sb_top + 4.0f, lx1 - 6.0f, sb_top + 32.0f);
+            } else {
+                search_clear_rect_ = D2D1::RectF(0, 0, 0, 0);
+            }
+            if (search_expanded_) {
+                float row2_y = sb_top + 44.0f;
+                float row2_h = 28.0f;
+                float px = lx0 + 10.0f;
+                static constexpr float kScopeWidths[5] = { 62.0f, 56.0f, 88.0f, 74.0f, 74.0f };
+                for (int si = 0; si < 5; ++si) {
+                    search_scope_rects_[si] = D2D1::RectF(px, row2_y, px + kScopeWidths[si], row2_y + row2_h);
+                    px += kScopeWidths[si] + 6.0f;
+                }
+                search_go_rect_ = D2D1::RectF(lx1 - 10.0f - 78.0f, row2_y, lx1 - 10.0f, row2_y + row2_h);
+                if (viewing_playlist_idx_ < 0 && px + 126.0f < search_go_rect_.left) {
+                    search_all_folders_rect_ = D2D1::RectF(search_go_rect_.left - 126.0f - 8.0f, row2_y, search_go_rect_.left - 8.0f, row2_y + row2_h);
+                } else {
+                    search_all_folders_rect_ = D2D1::RectF(0, 0, 0, 0);
+                }
+            } else {
+                for (int si = 0; si < 5; ++si) search_scope_rects_[si] = D2D1::RectF(0, 0, 0, 0);
+                search_go_rect_ = search_all_folders_rect_ = D2D1::RectF(0, 0, 0, 0);
+            }
+
+            player_list_view_rect_ = D2D1::RectF(lx0, search_bar_rect_.bottom + 14.0f, lx1, lr.bottom - 14.0f);
         }
 
         // SETTINGS & ABOUT interactive rects
@@ -1572,6 +1702,12 @@ private:
                          true, theme::IsLightMode() }, row_h);
             add_row(s, { SettingsRowItem::Combo, CMB_UI_FPS, ComboCaption(CMB_UI_FPS),
                          T(L"DirectComposition VSync 描画フレームレート上限", L"DirectComposition VSync frame rate cap"), true }, row_h);
+            add_row(s, { SettingsRowItem::Combo, CMB_SPECTRUM_RANGE, ComboCaption(CMB_SPECTRUM_RANGE),
+                         T(L"ハイレゾ／DSD の超高域（〜50 kHz）表示に対応（再生中も即時切替）", L"Extend FFT spectrum up to 50 kHz for Hi-Res / DSD (live-switchable)"), true }, row_h);
+            add_row(s, { SettingsRowItem::Combo, CMB_VU_DIAL_STYLE, ComboCaption(CMB_VU_DIAL_STYLE),
+                         T(L"Now Playing 画面のアナログ VU メーター文字盤カラー", L"Dial face color for the Now Playing Twin Analog VU meter"), true }, row_h);
+            add_row(s, { SettingsRowItem::Combo, CMB_LYRICS_FONT_SIZE, ComboCaption(CMB_LYRICS_FONT_SIZE),
+                         T(L"Now Playing 画面に表示する同期歌詞・テキスト歌詞の文字サイズ", L"Font size for synced and plain lyrics in Now Playing"), true }, row_h);
             add_row(s, { SettingsRowItem::LangSeg, 504, T(L"表示言語", L"Display Language"),
                          T(L"インターフェースおよびガイドの表示言語", L"Interface and reference guide language"),
                          true, !prefs_.japanese }, row_h);
@@ -1744,6 +1880,8 @@ private:
                 nps.repeat_mode = repeat_mode_;
                 nps.is_favorite = has_now_playing_ && IsPathFavorited(now_playing_track_.TrackId());
                 nps.show_spectrum = np_show_spectrum_;
+                nps.show_vu = np_show_vu_;
+                nps.vu_warm_dial = (prefs_.vu_dial_style == "auto") ? theme::IsLightMode() : (prefs_.vu_dial_style == "warm");
                 nps.show_detail = np_show_detail_;
                 nps.spectrum = &spectrum_;
                 nps.state_kind = active_player_session_ ? state_kind_ : "idle";
@@ -1754,6 +1892,7 @@ private:
                 nps.lyrics = current_lyrics_;
                 nps.lyrics_scroll_y = np_lyrics_scroll_y_;
                 nps.lyrics_focus_idx = np_lyrics_focus_idx_;
+                nps.lyrics_font_scale = prefs_.LyricsFontScale();
                 nps.queue_scroll_y = np_queue_scroll_y_;
                 nps.queue = &play_queue_;
                 nps.queue_playing_idx = play_queue_idx_;
@@ -1782,7 +1921,7 @@ private:
                     home_controls_reg_.BlitTo(ctx, alpha, sx, 0.0f);
                     home_volume_reg_.BlitTo(ctx, alpha, sx, 0.0f);
                     D2D1_RECT_F sr = D2D1::RectF(home_spec_rect_.left + sx, home_spec_rect_.top, home_spec_rect_.right + sx, home_spec_rect_.bottom);
-                    widgets::DrawSpectrumOled(gpu_, ctx, sr, spectrum_, state_kind_, false);
+                    widgets::DrawSpectrumOled(gpu_, ctx, sr, spectrum_, state_kind_, false, prefs_.spectrum_max_khz);
                 } else if (tab == MainTab::PeqDsp) {
                     dsp_spatial_reg_.BlitTo(ctx, alpha, sx, 0.0f);
                     dsp_peq_reg_.BlitTo(ctx, alpha, sx, 0.0f);
@@ -1886,16 +2025,21 @@ private:
                                wr.right - header_reg_.rect.left, wr.bottom - header_reg_.rect.top);
         };
 
-        // 1. Source Switcher Segmented Pill: [Player | ASIO 入力] + Compact Theme Toggle (No redundant logo/title/version!)
-        bool is_ext_mode = active_ ? !active_player_session_ : external_source_mode_;
-        widgets::DrawSegmentedContainer(gpu_, ctx, loc(src_seg_bg_rect_), 9.0f);
+        // 1. Unified Top Source & Engine Control Card (DESIGN.md Surface 1 card + hairline)
+        const bool is_ext_mode = IsExternalMode();
+        const bool can_switch_src = !active_;
+        D2D1_RECT_F st = loc(sidebar_status_rect_);
+        ctx->FillRoundedRectangle(D2D1::RoundedRect(st, 12.0f, 12.0f), gpu_.Solid(theme::BgCard));
+        ctx->DrawRoundedRectangle(D2D1::RoundedRect(st, 12.0f, 12.0f), gpu_.Solid(theme::BorderHairline), 0.9f);
+
+        // Row 1 inside card: [Player | ASIO 入力] (greyed out while active) + Theme Toggle
+        widgets::DrawSegmentedContainer(gpu_, ctx, loc(src_seg_bg_rect_), 8.0f);
         widgets::DrawSegmentedItem(gpu_, ctx, loc(src_player_rect_), L"Player",
-                                   !is_ext_mode, hover_id_ == 108, true, false);
+                                   !is_ext_mode, can_switch_src && hover_id_ == 108, can_switch_src, false);
         widgets::DrawSegmentedItem(gpu_, ctx, loc(src_asio_rect_),
                                    prefs_.input == "loopback" ? T(L"WASAPI", L"WASAPI") : T(L"ASIO 入力", L"ASIO In"),
-                                   is_ext_mode, hover_id_ == 109, true, false);
+                                   is_ext_mode, can_switch_src && hover_id_ == 109, can_switch_src, false);
 
-        // Compact Material Symbols Sun / Moon Theme Toggle Button beside source switcher
         {
             D2D1_RECT_F tr = loc(header_theme_rect_);
             bool hov = (hover_id_ == 107);
@@ -1905,20 +2049,77 @@ private:
                 ctx->DrawRoundedRectangle(D2D1::RoundedRect(tr, 8.0f, 8.0f), gpu_.Solid(theme::BorderFocus), 0.9f);
             }
             widgets::DrawThemeGlyph(gpu_, ctx, (tr.left + tr.right) * 0.5f, (tr.top + tr.bottom) * 0.5f,
-                                    7.5f, theme::IsLightMode(), hov ? theme::GoldBright : theme::TextSecondary);
+                                    7.2f, theme::IsLightMode(), hov ? theme::GoldBright : theme::TextSecondary);
         }
 
-        // 3. Primary Navigation Rail (5 Views)
+        // Hairline divider inside top card
+        float card_div_y = loc(src_seg_bg_rect_).bottom + 9.0f;
+        ctx->DrawLine(D2D1::Point2F(st.left + 10.0f, card_div_y), D2D1::Point2F(st.right - 10.0f, card_div_y),
+                      gpu_.Solid(theme::BorderHairline), 1.0f);
+
+        // Status dot + live state / rate + speed
+        D2D1_COLOR_F dot_c = theme::TextMuted;
+        if (state_kind_ == "playing") dot_c = theme::Emerald;
+        else if (state_kind_ == "waiting" || state_kind_ == "buffering" || state_kind_ == "reconnecting") dot_c = theme::Amber;
+        else if (state_kind_ == "error") dot_c = theme::CoralRed;
+
+        float sy = card_div_y + 13.0f;
+        if (state_kind_ == "playing") {
+            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(st.left + 15.0f, sy), 5.5f, 5.5f),
+                             gpu_.Solid(D2D1::ColorF(dot_c.r, dot_c.g, dot_c.b, 0.25f)));
+        }
+        ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(st.left + 15.0f, sy), 3.3f, 3.3f), gpu_.Solid(dot_c));
+
+        std::wstring eng_lbl;
+        if (active_) {
+            if (state_kind_ == "reconnecting" || state_kind_ == "error") eng_lbl = status_label_;
+            else eng_lbl = FormatTargetHeadline() + (active_player_session_ ? L" Direct" : L" Bridge");
+        } else {
+            eng_lbl = (busy_asio_ && prefs_.input == "asio" && is_ext_mode) ? T(L"ASIO 使用中", L"ASIO Busy") : status_label_;
+        }
+        gpu_.DrawTextEllipsis(eng_lbl, gpu_.Fonts().ui_xs.Get(),
+                              D2D1::RectF(st.left + 24.0f, card_div_y + 5.0f, st.right - 52.0f, card_div_y + 21.0f),
+                              theme::TextPrimary);
+
+        if (active_ && state_kind_ == "playing" && live_speed_x_ > 0.01) {
+            wchar_t spb[24];
+            std::swprintf(spb, 24, L"%.2f×", live_speed_x_);
+            gpu_.DrawTextEllipsis(spb, gpu_.Fonts().mono_small.Get(),
+                                  D2D1::RectF(st.right - 52.0f, card_div_y + 5.0f, st.right - 10.0f, card_div_y + 21.0f),
+                                  theme::GoldBright, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        }
+
+        std::wstring sub_dev = FriendlyOutputName();
+        if (prefs_.cuda) sub_dev += L" · GPU";
+        gpu_.DrawTextEllipsis(sub_dev, gpu_.Fonts().mono_small.Get(),
+                              D2D1::RectF(st.left + 11.0f, card_div_y + 22.0f, st.right - 10.0f, card_div_y + 38.0f),
+                              theme::TextMuted);
+
+        // Conditional Action Button: Stop when active; "外部入力を開始" ONLY in External stopped mode; NONE in Player stopped mode
+        if (active_) {
+            widgets::DrawButton(gpu_, ctx, loc(stop_btn_rect_),
+                                stopping_ ? T(L"停止中…", L"Stopping…") : T(L"停止", L"Stop"),
+                                false, hover_id_ == 105, pressed_id_ == 105, true);
+        } else if (is_ext_mode) {
+            widgets::DrawButton(gpu_, ctx, loc(start_btn_rect_),
+                                T(L"外部入力を開始", L"Start External Input"),
+                                true, hover_id_ == 104, pressed_id_ == 104, (!busy_asio_ || prefs_.input != "asio"));
+        }
+
+        // 2. Primary Navigation Rail (5 Views; Now Playing & Library greyed out in External Input mode)
+        const bool player_nav_en = !is_ext_mode;
         widgets::DrawSidebarNavItem(gpu_, ctx, loc(nav_nowplaying_rect_), L"Now Playing",
-                                    widgets::NavIcon::NowPlaying, active_tab_ == MainTab::NowPlaying, hover_id_ == 111);
+                                    widgets::NavIcon::NowPlaying, active_tab_ == MainTab::NowPlaying,
+                                    player_nav_en && hover_id_ == 111, player_nav_en);
         widgets::DrawSidebarNavItem(gpu_, ctx, loc(nav_player_rect_), T(L"ライブラリ", L"Library"),
-                                    widgets::NavIcon::Player, active_tab_ == MainTab::Player, hover_id_ == 103);
+                                    widgets::NavIcon::Player, active_tab_ == MainTab::Player,
+                                    player_nav_en && hover_id_ == 103, player_nav_en);
         widgets::DrawSidebarNavItem(gpu_, ctx, loc(nav_home_rect_), T(L"サウンド / HOME", L"Sound / HOME"),
-                                    widgets::NavIcon::Home, active_tab_ == MainTab::Home, hover_id_ == 102);
+                                    widgets::NavIcon::Home, active_tab_ == MainTab::Home, hover_id_ == 102, true);
         widgets::DrawSidebarNavItem(gpu_, ctx, loc(nav_peq_rect_), T(L"PEQ / DSP", L"PEQ / DSP"),
-                                    widgets::NavIcon::Waveform, active_tab_ == MainTab::PeqDsp, hover_id_ == 101);
+                                    widgets::NavIcon::Waveform, active_tab_ == MainTab::PeqDsp, hover_id_ == 101, true);
         widgets::DrawSidebarNavItem(gpu_, ctx, loc(nav_settings_rect_), T(L"詳細設定", L"Settings"),
-                                    widgets::NavIcon::Settings, active_tab_ == MainTab::Settings, hover_id_ == 100);
+                                    widgets::NavIcon::Settings, active_tab_ == MainTab::Settings, hover_id_ == 100, true);
         if (has_update_result_ && latest_update_.ok && latest_update_.update_available) {
             D2D1_RECT_F sr = loc(nav_settings_rect_);
             ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sr.right - 12.0f, (sr.top + sr.bottom) * 0.5f), 3.6f, 3.6f),
@@ -1929,12 +2130,12 @@ private:
         float div_y = loc(pl_side_seg_bg_rect_).top - 9.0f;
         ctx->DrawLine(D2D1::Point2F(16.0f, div_y), D2D1::Point2F(w - 16.0f, div_y), gpu_.Solid(theme::BorderHairline), 1.0f);
 
-        // 4. Integrated Folders & Playlists Browser (Zero giant black box!)
+        // 3. Integrated Folders & Playlists Browser (greyed out when in External Input mode)
         widgets::DrawSegmentedContainer(gpu_, ctx, loc(pl_side_seg_bg_rect_), 8.0f);
         widgets::DrawSegmentedItem(gpu_, ctx, loc(pl_tab_folders_rect_), T(L"フォルダ", L"Folders"),
-                                   lib_.left_tab == 0, hover_id_ == 430, true, false);
+                                   lib_.left_tab == 0, player_nav_en && hover_id_ == 430, player_nav_en, false);
         widgets::DrawSegmentedItem(gpu_, ctx, loc(pl_tab_playlists_rect_), T(L"プレイリスト", L"Playlists"),
-                                   lib_.left_tab == 1, hover_id_ == 431, true, false);
+                                   lib_.left_tab == 1, player_nav_en && hover_id_ == 431, player_nav_en, false);
 
         D2D1_RECT_F list = loc(pl_side_list_rect_);
         ctx->PushAxisAlignedClip(list, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -2031,67 +2232,27 @@ private:
         // Compact Folder / Playlist Action Buttons
         if (lib_.left_tab == 0) {
             widgets::DrawButton(gpu_, ctx, loc(pl_side_add_rect_), T(L"+ フォルダ", L"+ Folder"),
-                                false, hover_id_ == 432, pressed_id_ == 432, true);
+                                false, player_nav_en && hover_id_ == 432, player_nav_en && pressed_id_ == 432, player_nav_en);
             widgets::DrawButton(gpu_, ctx, loc(pl_side_del_rect_), T(L"削除", L"Remove"),
-                                false, hover_id_ == 433, pressed_id_ == 433, !selected_folder_path_.empty());
+                                false, player_nav_en && hover_id_ == 433, player_nav_en && pressed_id_ == 433, player_nav_en && IsSelectedRootFolder());
         } else {
-            bool is_custom = (selected_playlist_idx_ >= 1 && selected_playlist_idx_ < static_cast<int>(lib_.playlists.size()));
+            bool is_custom = player_nav_en && (selected_playlist_idx_ >= 1 && selected_playlist_idx_ < static_cast<int>(lib_.playlists.size()));
             bool can_up = is_custom && (selected_playlist_idx_ > 1);
             bool can_dn = is_custom && (selected_playlist_idx_ + 1 < static_cast<int>(lib_.playlists.size()));
-            widgets::DrawButton(gpu_, ctx, loc(pl_pl_new_rect_), T(L"+ 新規", L"+ New"), false, hover_id_ == 450, pressed_id_ == 450, true);
-            widgets::DrawButton(gpu_, ctx, loc(pl_pl_ren_rect_), T(L"改名", L"Ren"),    false, hover_id_ == 451, pressed_id_ == 451, is_custom);
-            widgets::DrawButton(gpu_, ctx, loc(pl_pl_del_rect_), T(L"削除", L"Del"),    false, hover_id_ == 452, pressed_id_ == 452, is_custom);
-            widgets::DrawButton(gpu_, ctx, loc(pl_pl_up_rect_),  L"▲",                  false, hover_id_ == 453, pressed_id_ == 453, can_up);
-            widgets::DrawButton(gpu_, ctx, loc(pl_pl_dn_rect_),  L"▼",                  false, hover_id_ == 454, pressed_id_ == 454, can_dn);
-            widgets::DrawButton(gpu_, ctx, loc(pl_side_add_rect_), T(L"M3U読", L"Load"), false, hover_id_ == 432, pressed_id_ == 432, true);
-            widgets::DrawButton(gpu_, ctx, loc(pl_side_del_rect_), T(L"M3U書", L"Save"), false, hover_id_ == 433, pressed_id_ == 433, selected_playlist_idx_ >= 0);
+            widgets::DrawButton(gpu_, ctx, loc(pl_pl_new_rect_), T(L"+ 新規", L"+ New"), false, player_nav_en && hover_id_ == 450, player_nav_en && pressed_id_ == 450, player_nav_en);
+            widgets::DrawButton(gpu_, ctx, loc(pl_pl_ren_rect_), T(L"改名", L"Ren"),    false, player_nav_en && hover_id_ == 451, player_nav_en && pressed_id_ == 451, is_custom);
+            widgets::DrawButton(gpu_, ctx, loc(pl_pl_del_rect_), T(L"削除", L"Del"),    false, player_nav_en && hover_id_ == 452, player_nav_en && pressed_id_ == 452, is_custom);
+            widgets::DrawButton(gpu_, ctx, loc(pl_pl_up_rect_),  L"▲",                  false, player_nav_en && hover_id_ == 453, player_nav_en && pressed_id_ == 453, can_up);
+            widgets::DrawButton(gpu_, ctx, loc(pl_pl_dn_rect_),  L"▼",                  false, player_nav_en && hover_id_ == 454, player_nav_en && pressed_id_ == 454, can_dn);
+            widgets::DrawButton(gpu_, ctx, loc(pl_side_add_rect_), T(L"M3U読", L"Load"), false, player_nav_en && hover_id_ == 432, player_nav_en && pressed_id_ == 432, player_nav_en);
+            widgets::DrawButton(gpu_, ctx, loc(pl_side_del_rect_), T(L"M3U書", L"Save"), false, player_nav_en && hover_id_ == 433, player_nav_en && pressed_id_ == 433, player_nav_en && selected_playlist_idx_ >= 0);
         }
 
-        // 5. Bottom Engine Status Card (Subtle Surface 1 pill with live dot, speed, device & Start/Stop)
-        D2D1_RECT_F st = loc(sidebar_status_rect_);
-        ctx->FillRoundedRectangle(D2D1::RoundedRect(st, 11.0f, 11.0f), gpu_.Solid(theme::BgCard));
-        ctx->DrawRoundedRectangle(D2D1::RoundedRect(st, 11.0f, 11.0f), gpu_.Solid(theme::BorderHairline), 0.9f);
-
-        D2D1_COLOR_F dot_c = theme::TextMuted;
-        if (state_kind_ == "playing") dot_c = theme::Emerald;
-        else if (state_kind_ == "waiting" || state_kind_ == "buffering" || state_kind_ == "reconnecting") dot_c = theme::Amber;
-        else if (state_kind_ == "error") dot_c = theme::CoralRed;
-
-        float dy = st.top + 16.0f;
-        if (state_kind_ == "playing") {
-            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(st.left + 15.0f, dy), 5.5f, 5.5f),
-                             gpu_.Solid(D2D1::ColorF(dot_c.r, dot_c.g, dot_c.b, 0.25f)));
-        }
-        ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(st.left + 15.0f, dy), 3.3f, 3.3f), gpu_.Solid(dot_c));
-
-        std::wstring eng_lbl = active_ ? (FormatTargetHeadline() + (active_player_session_ ? L" Direct" : L" Bridge"))
-                                       : (busy_asio_ && prefs_.input == "asio" ? T(L"ASIO 使用中", L"ASIO Busy") : status_label_);
-        gpu_.DrawTextEllipsis(eng_lbl, gpu_.Fonts().ui_xs.Get(),
-                              D2D1::RectF(st.left + 24.0f, st.top + 8.0f, st.right - 52.0f, st.top + 24.0f),
-                              theme::TextPrimary);
-
-        if (active_ && state_kind_ == "playing" && live_speed_x_ > 0.01) {
-            wchar_t spb[24];
-            std::swprintf(spb, 24, L"%.2f×", live_speed_x_);
-            gpu_.DrawTextEllipsis(spb, gpu_.Fonts().mono_small.Get(),
-                                  D2D1::RectF(st.right - 52.0f, st.top + 8.0f, st.right - 10.0f, st.top + 24.0f),
-                                  theme::GoldBright, DWRITE_TEXT_ALIGNMENT_TRAILING);
-        }
-
-        std::wstring sub_dev = FriendlyOutputName();
-        if (prefs_.cuda) sub_dev += L" · GPU";
-        gpu_.DrawTextEllipsis(sub_dev, gpu_.Fonts().mono_small.Get(),
-                              D2D1::RectF(st.left + 12.0f, st.top + 26.0f, st.right - 10.0f, st.top + 42.0f),
-                              theme::TextMuted);
-
-        if (active_) {
-            widgets::DrawButton(gpu_, ctx, loc(stop_btn_rect_),
-                                stopping_ ? T(L"停止中…", L"Stopping…") : T(L"停止", L"Stop"),
-                                false, hover_id_ == 105, pressed_id_ == 105, true);
-        } else {
-            widgets::DrawButton(gpu_, ctx, loc(start_btn_rect_),
-                                is_ext_mode ? T(L"外部変換を開始", L"Start External") : T(L"外部入力を開始", L"Start Input"),
-                                is_ext_mode, hover_id_ == 104, pressed_id_ == 104, (!busy_asio_ || prefs_.input != "asio"));
+        // Subtle dim scrim over Folders/Playlists region when in External Input mode
+        if (is_ext_mode) {
+            D2D1_COLOR_F scrim = theme::BgSidebar;
+            scrim.a = theme::IsLightMode() ? 0.56f : 0.62f;
+            ctx->FillRectangle(D2D1::RectF(0.0f, div_y + 1.0f, w - 1.0f, h), gpu_.Solid(scrim));
         }
     }
 
@@ -2107,11 +2268,12 @@ private:
                                wr.right - footer_reg_.rect.left, wr.bottom - footer_reg_.rect.top);
         };
         const bool is_np_tab = (active_tab_ == MainTab::NowPlaying);
+        const bool is_ext_mode = IsExternalMode();
 
         // 1. Left: Clickable Current Track Area — hidden on Now Playing so title/artist/format never duplicate!
         if (!is_np_tab && theme::RectW(transport_track_rect_) > 10.0f) {
             D2D1_RECT_F tr = loc(transport_track_rect_);
-            bool hov = (hover_id_ == 700);
+            bool hov = !is_ext_mode && (hover_id_ == 700);
             if (hov) {
                 ctx->FillRoundedRectangle(D2D1::RoundedRect(tr, 9.0f, 9.0f), gpu_.Solid(theme::BgSubCard));
             }
@@ -2119,7 +2281,7 @@ private:
             float ay = (tr.top + tr.bottom - art_s) * 0.5f;
             D2D1_RECT_F ar = D2D1::RectF(tr.left + 4.0f, ay, tr.left + 4.0f + art_s, ay + art_s);
             ctx->FillRoundedRectangle(D2D1::RoundedRect(ar, 7.0f, 7.0f), gpu_.Solid(theme::BgOled));
-            if (current_art_bmp_ && has_now_playing_) {
+            if (current_art_bmp_ && has_now_playing_ && !is_ext_mode) {
                 ComPtr<ID2D1Factory> fac;
                 ctx->GetFactory(fac.GetAddressOf());
                 ComPtr<ID2D1RoundedRectangleGeometry> rgeo;
@@ -2133,13 +2295,25 @@ private:
             } else {
                 D2D1_POINT_2F ac{ (ar.left + ar.right) * 0.5f, (ar.top + ar.bottom) * 0.5f };
                 ctx->DrawEllipse(D2D1::Ellipse(ac, 13.0f, 13.0f), gpu_.Solid(Rgba(255, 255, 255, 0.14f)), 1.2f);
-                ctx->FillEllipse(D2D1::Ellipse(ac, 4.0f, 4.0f), gpu_.Solid(theme::GoldOnOled));
+                ctx->FillEllipse(D2D1::Ellipse(ac, 4.0f, 4.0f), gpu_.Solid(is_ext_mode ? theme::TextDisabled : theme::GoldOnOled));
             }
 
             float tx0 = ar.right + 12.0f;
             float mid_y = (tr.top + tr.bottom) * 0.5f;
-            const bool ext_act = active_ && !active_player_session_;
-            if (has_now_playing_) {
+            if (is_ext_mode) {
+                std::wstring t_line = (active_ && !live_input_text_.empty())
+                    ? live_input_text_
+                    : T(L"外部入力モード（Player 停止中）", L"External Input Mode (Player Disabled)");
+                std::wstring s_line = prefs_.input == "loopback"
+                    ? T(L"WASAPI 入力 / ループバック", L"WASAPI Input / Loopback")
+                    : T(L"仮想ASIO入力", L"Virtual ASIO Input");
+                gpu_.DrawTextEllipsis(t_line, gpu_.Fonts().ui_bold.Get(),
+                                      D2D1::RectF(tx0, tr.top + 6.0f, tr.right - 6.0f, mid_y + 2.0f),
+                                      theme::TextDisabled);
+                gpu_.DrawTextEllipsis(s_line, gpu_.Fonts().ui_small.Get(),
+                                      D2D1::RectF(tx0, mid_y + 1.0f, tr.right - 6.0f, tr.bottom - 5.0f),
+                                      theme::TextDisabled);
+            } else if (has_now_playing_) {
                 const std::wstring& t_line = now_playing_track_.title;
                 const std::wstring& al_line = now_playing_track_.album;
                 const std::wstring& ar_line = now_playing_track_.artist;
@@ -2163,16 +2337,6 @@ private:
                                           D2D1::RectF(tx0, mid_y + 1.0f, tr.right - 6.0f, tr.bottom - 5.0f),
                                           theme::TextSecondary);
                 }
-            } else if (ext_act) {
-                std::wstring t_line = live_input_text_.empty() ? T(L"外部入力 再生中", L"External Input Active") : live_input_text_;
-                std::wstring s_line = prefs_.input == "loopback" ? T(L"WASAPI ループバック", L"WASAPI Loopback")
-                                                                 : T(L"仮想ASIO入力", L"Virtual ASIO Input");
-                gpu_.DrawTextEllipsis(t_line, gpu_.Fonts().ui_bold.Get(),
-                                      D2D1::RectF(tx0, tr.top + 6.0f, tr.right - 6.0f, mid_y + 2.0f),
-                                      theme::TextPrimary);
-                gpu_.DrawTextEllipsis(s_line, gpu_.Fonts().ui_small.Get(),
-                                      D2D1::RectF(tx0, mid_y + 1.0f, tr.right - 6.0f, tr.bottom - 5.0f),
-                                      theme::TextSecondary);
             } else {
                 gpu_.DrawTextEllipsis(T(L"Aurallis Core Player", L"Aurallis Core Player"), gpu_.Fonts().ui_bold.Get(),
                                       D2D1::RectF(tx0, tr.top + 6.0f, tr.right - 6.0f, mid_y + 2.0f),
@@ -2184,39 +2348,47 @@ private:
         }
 
         // 2. Center: Transport Controls + Scrubbable Seekbar with Tabular Timestamps
-        bool ext_blk = active_ && !active_player_session_;
-        bool can_play = (!tracks_.empty() || has_now_playing_) && !ext_blk;
+        bool can_play = (!tracks_.empty() || has_now_playing_) && !is_ext_mode;
         widgets::DrawTransportButton(gpu_, ctx, loc(player_shuffle_rect_), widgets::TransportIcon::Shuffle,
-                                     false, hover_id_ == 405, pressed_id_ == 405, true, shuffle_);
+                                     false, !is_ext_mode && hover_id_ == 405, !is_ext_mode && pressed_id_ == 405, !is_ext_mode, !is_ext_mode && shuffle_);
         widgets::DrawTransportButton(gpu_, ctx, loc(player_prev_rect_), widgets::TransportIcon::Prev,
-                                     false, hover_id_ == 401, pressed_id_ == 401, can_play);
+                                     false, can_play && hover_id_ == 401, can_play && pressed_id_ == 401, can_play);
         widgets::DrawTransportButton(gpu_, ctx, loc(player_play_rect_),
-                                     (active_player_session_ && player_is_playing_) ? widgets::TransportIcon::Pause : widgets::TransportIcon::Play,
-                                     true, hover_id_ == 402, pressed_id_ == 402, can_play);
+                                     (!is_ext_mode && active_player_session_ && player_is_playing_) ? widgets::TransportIcon::Pause : widgets::TransportIcon::Play,
+                                     true, can_play && hover_id_ == 402, can_play && pressed_id_ == 402, can_play);
         widgets::DrawTransportButton(gpu_, ctx, loc(player_next_rect_), widgets::TransportIcon::Next,
-                                     false, hover_id_ == 404, pressed_id_ == 404, can_play);
+                                     false, can_play && hover_id_ == 404, can_play && pressed_id_ == 404, can_play);
         widgets::DrawTransportButton(gpu_, ctx, loc(player_repeat_rect_),
                                      repeat_mode_ == 2 ? widgets::TransportIcon::RepeatOne : widgets::TransportIcon::Repeat,
-                                     false, hover_id_ == 406, pressed_id_ == 406, true, repeat_mode_ != 0);
+                                     false, !is_ext_mode && hover_id_ == 406, !is_ext_mode && pressed_id_ == 406, !is_ext_mode, !is_ext_mode && repeat_mode_ != 0);
         if (!is_np_tab && theme::RectW(player_deck_fav_rect_) > 4.0f) {
             D2D1_RECT_F fr = loc(player_deck_fav_rect_);
-            bool fav = has_now_playing_ && IsPathFavorited(now_playing_track_.TrackId());
-            bool hov = (hover_id_ == 407);
+            bool fav = !is_ext_mode && has_now_playing_ && IsPathFavorited(now_playing_track_.TrackId());
+            bool hov = !is_ext_mode && (hover_id_ == 407);
             if (hov) ctx->FillRoundedRectangle(D2D1::RoundedRect(fr, 8.0f, 8.0f), gpu_.Solid(theme::BgControl));
             widgets::DrawHeartIcon(gpu_, ctx, D2D1::Point2F((fr.left + fr.right) * 0.5f, (fr.top + fr.bottom) * 0.5f),
                                    6.2f, fav, hov && has_now_playing_, false);
         }
 
         D2D1_RECT_F sk = loc(player_seek_rect_);
-        double dur = player_dur_sec_ > 0.1 ? player_dur_sec_ : (has_now_playing_ ? now_playing_track_.duration_sec : 0.0);
-        double pos = EffectivePlayerPosSec();
-        widgets::DrawSeekBar(gpu_, ctx, sk, pos, dur, hover_id_ == 410, dragging_seek_);
+        double dur = is_ext_mode ? 0.0 : (player_dur_sec_ > 0.1 ? player_dur_sec_ : (has_now_playing_ ? now_playing_track_.duration_sec : 0.0));
+        double pos = is_ext_mode ? 0.0 : EffectivePlayerPosSec();
+        widgets::DrawSeekBar(gpu_, ctx, sk, pos, dur, !is_ext_mode && hover_id_ == 410, !is_ext_mode && dragging_seek_);
+        D2D1_COLOR_F ts_col = is_ext_mode ? theme::TextDisabled : theme::TextMuted;
         gpu_.DrawTextEllipsis(TrackInfo::FormatTime(pos), gpu_.Fonts().mono_small.Get(),
                               D2D1::RectF(sk.left - 48.0f, sk.top - 1.0f, sk.left - 6.0f, sk.bottom + 1.0f),
-                              theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                              ts_col, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         gpu_.DrawTextEllipsis(TrackInfo::FormatTime(dur), gpu_.Fonts().mono_small.Get(),
                               D2D1::RectF(sk.right + 6.0f, sk.top - 1.0f, sk.right + 48.0f, sk.bottom + 1.0f),
-                              theme::TextMuted, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                              ts_col, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        // Grey-out scrim over Left track info & Center transport section when in External Input mode
+        if (is_ext_mode) {
+            D2D1_COLOR_F scrim = theme::BgHeader;
+            scrim.a = theme::IsLightMode() ? 0.52f : 0.56f;
+            float scrim_r = std::max(0.0f, loc(transport_mute_rect_).left - 14.0f);
+            ctx->FillRectangle(D2D1::RectF(0.0f, 1.0f, scrim_r, h), gpu_.Solid(scrim));
+        }
 
         // 3. Right: Speaker Mute Icon + Horizontal Volume Slider + Monospace dB Readout
         {
@@ -3282,9 +3454,23 @@ private:
 
         std::wstring count_s = std::to_wstring(albums_.size()) + T(L" アルバム · ", L" albums · ") +
                                std::to_wstring(tracks_.size()) + T(L" 曲", L" tracks");
-        if (folder_hit_limit_) count_s += T(L"（上限・詳細設定で撤廃可）", L" (limit · unlock in Settings)");
-        std::wstring sub = scanning_folder_ ? T(L"フォルダをスキャン中…", L"Scanning folder…")
-                                            : (folder_label_.empty() ? count_s : (folder_label_ + L" · " + count_s));
+        if (folder_hit_limit_ && !search_active_) count_s += T(L"（上限・詳細設定で撤廃可）", L" (limit · unlock in Settings)");
+        std::wstring base_sub;
+        if (search_active_) {
+            base_sub = T(L"検索結果: \"", L"Search: \"") + search_query_ + L"\" · " + count_s;
+            if (search_all_folders_ && viewing_playlist_idx_ < 0 && lib_.root_folders.size() > 1) {
+                base_sub += T(L"（全フォルダ）", L" (All Folders)");
+            }
+        } else {
+            base_sub = folder_label_.empty() ? count_s : (folder_label_ + L" · " + count_s);
+        }
+        std::wstring sub = scanning_folder_
+            ? ((scan_has_cached_preview_ && !tracks_.empty())
+                   ? (base_sub + T(L" · 変更を確認中…", L" · Checking for changes…"))
+                   : T(L"フォルダをスキャン中…", L"Scanning folder…"))
+            : (indexing_search_folders_ && search_active_
+                   ? (base_sub + T(L" · 他フォルダをインデックス中…", L" · Indexing other folders…"))
+                   : base_sub);
         bool show_toast = !player_toast_text_.empty();
         bool in_detail = (lib_.view_mode == 0 && active_album_detail_ >= 0) || (lib_.view_mode == 2 && !active_artist_detail_.empty());
 
@@ -3293,7 +3479,7 @@ private:
                               D2D1::RectF(26.0f, 16.0f, std::max(160.0f, hdr_r), 50.0f), theme::TextPrimary);
         gpu_.DrawTextEllipsis(show_toast ? player_toast_text_ : sub, gpu_.Fonts().ui_small.Get(),
                               D2D1::RectF(26.0f, 52.0f, std::max(180.0f, hdr_r), 72.0f),
-                              show_toast ? theme::GoldBright : theme::TextSecondary);
+                              show_toast ? (player_toast_is_error_ ? theme::CoralRed : theme::GoldBright) : theme::TextSecondary);
 
         if (show_toast && !toast_undo_tracks_.empty() && !in_detail) {
             widgets::DrawButton(gpu_, ctx, loc(pl_undo_rect_), T(L"元に戻す", L"Undo"),
@@ -3325,10 +3511,102 @@ private:
         }
         widgets::DrawButton(gpu_, ctx, loc(player_add_files_rect_), T(L"+ ファイル追加", L"+ Add Files"), false, hover_id_ == 421, pressed_id_ == 421, !scanning_folder_);
 
+        // Top Expandable Library Search Bar (DESIGN.md Surface 2/1 + Material Symbols Search)
+        {
+            D2D1_RECT_F sbr = loc(search_bar_rect_);
+            D2D1_RECT_F sir = loc(search_input_rect_);
+            const bool active_br = search_focused_ || search_expanded_ || hover_id_ == 478;
+            const float rad = search_expanded_ ? 12.0f : 10.0f;
+            ctx->FillRoundedRectangle(D2D1::RoundedRect(sbr, rad, rad),
+                                      gpu_.Solid(search_expanded_ ? theme::BgCard : theme::BgControl));
+            ctx->DrawRoundedRectangle(D2D1::RoundedRect(sbr, rad, rad),
+                                      gpu_.Solid((search_focused_ || search_expanded_) ? theme::BorderFocus
+                                                 : (active_br ? theme::BorderControl : theme::BorderHairline)),
+                                      (search_focused_ || search_expanded_) ? 1.25f : 0.9f);
+
+            float icy = (sir.top + sir.bottom) * 0.5f;
+            widgets::DrawMsIcon(gpu_, ctx, sir.left + 18.0f, icy, 16.5f, widgets::MsIcon::Search,
+                                (search_focused_ || search_active_) ? theme::GoldBright : theme::TextMuted, false);
+
+            float text_x0 = sir.left + 34.0f;
+            float text_x1 = !search_query_.empty() ? (loc(search_clear_rect_).left - 8.0f) : (sir.right - 14.0f);
+            std::wstring disp_text = search_query_ + ime_comp_str_;
+            if (disp_text.empty()) {
+                gpu_.DrawTextEllipsis(
+                    T(L"曲名・アーティスト・アルバム・フォルダ名で検索… (Ctrl+F)", L"Search tracks, artists, albums, folders… (Ctrl+F)"),
+                    gpu_.Fonts().ui_small.Get(),
+                    D2D1::RectF(text_x0, sir.top, text_x1, sir.bottom),
+                    theme::TextMuted, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            } else {
+                if (search_select_all_ && search_focused_ && ime_comp_str_.empty()) {
+                    float sw = std::min(text_x1 - text_x0, gpu_.MeasureTextWidth(search_query_, gpu_.Fonts().ui_reg.Get()));
+                    ctx->FillRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(text_x0 - 2.0f, sir.top + 6.0f, text_x0 + sw + 2.0f, sir.bottom - 6.0f), 4.0f, 4.0f),
+                        gpu_.Solid(theme::GoldDarkBg));
+                }
+                gpu_.DrawTextEllipsis(disp_text, gpu_.Fonts().ui_reg.Get(),
+                                      D2D1::RectF(text_x0, sir.top, text_x1, sir.bottom),
+                                      theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                // Underline live IME composition string
+                if (!ime_comp_str_.empty()) {
+                    float q_w = gpu_.MeasureTextWidth(search_query_, gpu_.Fonts().ui_reg.Get());
+                    float c_w = gpu_.MeasureTextWidth(ime_comp_str_, gpu_.Fonts().ui_reg.Get());
+                    float ux0 = std::min(text_x1, text_x0 + q_w);
+                    float ux1 = std::min(text_x1, ux0 + c_w);
+                    if (ux1 > ux0 + 1.0f) {
+                        ctx->DrawLine(D2D1::Point2F(ux0, sir.bottom - 7.0f), D2D1::Point2F(ux1, sir.bottom - 7.0f),
+                                      gpu_.Solid(theme::GoldBright), 1.4f);
+                    }
+                }
+            }
+            // Crisp vertical caret when search bar is focused
+            if (search_focused_) {
+                float cw = gpu_.MeasureTextWidth(disp_text, gpu_.Fonts().ui_reg.Get());
+                float cx = std::min(text_x1 - 1.0f, text_x0 + cw + 1.0f);
+                ctx->DrawLine(D2D1::Point2F(cx, sir.top + 8.0f), D2D1::Point2F(cx, sir.bottom - 8.0f),
+                              gpu_.Solid(theme::GoldBright), 1.6f);
+            }
+            if (!search_query_.empty()) {
+                D2D1_RECT_F cr = loc(search_clear_rect_);
+                bool chov = (hover_id_ == 475);
+                if (chov) ctx->FillRoundedRectangle(D2D1::RoundedRect(cr, 7.0f, 7.0f), gpu_.Solid(theme::BgSubCard));
+                widgets::DrawMsIcon(gpu_, ctx, (cr.left + cr.right) * 0.5f, (cr.top + cr.bottom) * 0.5f, 14.5f,
+                                    widgets::MsIcon::Close, chov ? theme::TextPrimary : theme::TextMuted, false);
+            }
+
+            if (search_expanded_) {
+                ctx->DrawLine(D2D1::Point2F(sbr.left + 10.0f, sir.bottom + 0.5f),
+                              D2D1::Point2F(sbr.right - 10.0f, sir.bottom + 0.5f),
+                              gpu_.Solid(theme::BorderHairline), 1.0f);
+                const wchar_t* scope_ja[5] = { L"すべて", L"曲名", L"アーティスト", L"アルバム", L"フォルダ" };
+                const wchar_t* scope_en[5] = { L"All", L"Title", L"Artist", L"Album", L"Folder" };
+                for (int si = 0; si < 5; ++si) {
+                    widgets::DrawButton(gpu_, ctx, loc(search_scope_rects_[si]),
+                                        prefs_.japanese ? scope_ja[si] : scope_en[si],
+                                        false, hover_id_ == (470 + si), pressed_id_ == (470 + si),
+                                        true, search_scope_ == si);
+                }
+                if (theme::RectW(search_all_folders_rect_) > 10.0f) {
+                    widgets::DrawButton(gpu_, ctx, loc(search_all_folders_rect_),
+                                        T(L"全フォルダ対象", L"All Folders"),
+                                        false, hover_id_ == 477, pressed_id_ == 477,
+                                        true, search_all_folders_);
+                }
+                widgets::DrawButton(gpu_, ctx, loc(search_go_rect_),
+                                    T(L"検索", L"Search"),
+                                    true, hover_id_ == 476, pressed_id_ == 476, true);
+            }
+        }
+
         D2D1_RECT_F lv = loc(player_list_view_rect_);
         if (tracks_.empty()) {
-            gpu_.DrawTextEllipsis(T(L"左のサイドバー「+ フォルダ」から音楽フォルダを登録するか、音声ファイルをドロップしてください",
-                                    L"Add a music folder from the left sidebar or drag & drop audio files here"),
+            std::wstring empty_msg = scanning_folder_
+                ? T(L"フォルダをスキャン中…", L"Scanning folder…")
+                : (search_active_
+                       ? T(L"検索条件に一致する曲が見つかりませんでした", L"No tracks matched your search")
+                       : T(L"左のサイドバー「+ フォルダ」から音楽フォルダを登録するか、音声ファイルをドロップしてください",
+                           L"Add a music folder from the left sidebar or drag & drop audio files here"));
+            gpu_.DrawTextEllipsis(empty_msg,
                                   gpu_.Fonts().ui_med.Get(), lv, theme::TextMuted,
                                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             return;
@@ -3583,18 +3861,18 @@ private:
 
                 float tx0 = jr.right + 14.0f;
                 float count_w = 72.0f;
-                float title_r = hdr.right - count_w - 12.0f;
+                float badge_w = item.is_hires ? 52.0f : 0.0f;
+                float title_r = hdr.right - count_w - badge_w - 14.0f;
                 gpu_.DrawTextEllipsis(item.album_title, gpu_.Fonts().card_title.Get(),
                                       D2D1::RectF(tx0, hdr.top + 10.0f, std::max(tx0 + 100.0f, title_r), cy + 2.0f),
                                       theme::GoldBright);
-                float sub_x = tx0;
-                if (item.is_hires) {
-                    widgets::DrawQualityBadge(gpu_, ctx, D2D1::RectF(tx0, cy + 7.0f, tx0 + 46.0f, cy + 24.0f), item.is_dsd);
-                    sub_x = tx0 + 54.0f;
-                }
                 gpu_.DrawTextEllipsis(item.artist_name, gpu_.Fonts().ui_med.Get(),
-                                      D2D1::RectF(sub_x, cy + 4.0f, std::max(sub_x + 80.0f, title_r), hdr.bottom - 8.0f),
+                                      D2D1::RectF(tx0, cy + 4.0f, std::max(tx0 + 80.0f, title_r), hdr.bottom - 8.0f),
                                       theme::TextSecondary);
+                if (item.is_hires) {
+                    float bx = hdr.right - count_w - 56.0f;
+                    widgets::DrawQualityBadge(gpu_, ctx, D2D1::RectF(bx, cy - 8.5f, bx + 46.0f, cy + 8.5f), item.is_dsd);
+                }
                 gpu_.DrawTextEllipsis(std::to_wstring(item.track_count) + T(L" 曲", L" tracks"),
                                       gpu_.Fonts().mono_small.Get(),
                                       D2D1::RectF(hdr.right - count_w, hdr.top, hdr.right - 12.0f, hdr.bottom),
@@ -3625,33 +3903,32 @@ private:
             float cy = (row.top + row.bottom) * 0.5f;
             float text_left = row.left + 42.0f;
 
+            // Strict fixed tabular columns (identical X alignment across Hi-Res and non-Hi-Res rows!)
             float rw = theme::RectW(row);
             float act_w = 56.0f; // Right-side ♡ favorite + ⋮ playlist menu buttons
             float dur_w = 52.0f;
-            float hr_w  = (rw > 480.0f && tr.IsHiRes()) ? 48.0f : 0.0f;
-            // Measure exact blue format badge width so M4A · 16-bit · 44.1 kHz NEVER truncates when room exists!
-            std::wstring fmt_txt = tr.FormatBadge();
-            float fmt_need = fmt_txt.empty() ? 0.0f : (std::ceil(gpu_.MeasureTextWidth(fmt_txt, gpu_.Fonts().mono_small.Get())) + 10.0f);
-            float fmt_w = (rw > 420.0f && fmt_need > 1.0f) ? std::min(fmt_need, std::max(150.0f, rw * 0.34f)) : 0.0f;
+            float hr_w  = (rw > 480.0f) ? 48.0f : 0.0f; // Always reserved uniformly so Artist column NEVER shifts!
+            float fmt_w = (rw > 560.0f) ? std::clamp(rw * 0.20f, 134.0f, 186.0f) : 0.0f;
             float right_meta_x = row.right - act_w - dur_w - hr_w - fmt_w - 10.0f;
 
             float avail_main = std::max(80.0f, right_meta_x - text_left);
-            float art_w = (avail_main > 260.0f) ? std::min(176.0f, avail_main * 0.30f) : 0.0f;
-            float tr_r = right_meta_x - art_w - 6.0f;
+            float art_w = (avail_main > 220.0f) ? std::clamp(avail_main * 0.34f, 110.0f, 210.0f) : 0.0f;
+            float tr_r = right_meta_x - art_w - 10.0f;
             gpu_.DrawTextEllipsis(tr.title, is_play ? gpu_.Fonts().ui_bold.Get() : gpu_.Fonts().ui_reg.Get(),
                                   D2D1::RectF(text_left, row.top, std::max(text_left + 80.0f, tr_r), row.bottom),
                                   is_play ? theme::GoldBright : theme::TextPrimary);
             if (art_w > 1.0f) {
                 gpu_.DrawTextEllipsis(tr.artist, gpu_.Fonts().ui_small.Get(),
-                                      D2D1::RectF(tr_r + 6.0f, row.top, right_meta_x - 4.0f, row.bottom), theme::TextSecondary);
+                                      D2D1::RectF(tr_r + 10.0f, row.top, right_meta_x - 6.0f, row.bottom), theme::TextSecondary);
             }
-            if (fmt_w > 1.0f) {
+            std::wstring fmt_txt = tr.FormatBadge();
+            if (fmt_w > 1.0f && !fmt_txt.empty()) {
                 gpu_.DrawTextEllipsis(fmt_txt, gpu_.Fonts().mono_small.Get(),
                                       D2D1::RectF(row.right - act_w - dur_w - hr_w - fmt_w - 6.0f, row.top,
                                                   row.right - act_w - dur_w - hr_w - 6.0f, row.bottom),
                                       theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
             }
-            if (hr_w > 1.0f) {
+            if (hr_w > 1.0f && tr.IsHiRes()) {
                 float hx = row.right - act_w - dur_w - hr_w;
                 widgets::DrawQualityBadge(gpu_, ctx, D2D1::RectF(hx + 2.0f, cy - 8.5f, hx + 44.0f, cy + 8.5f), tr.IsDsd());
             }
@@ -3891,7 +4168,7 @@ private:
         ctx->DrawLine(D2D1::Point2F(ban.left + 28.0f, ban.top + 1.5f), D2D1::Point2F(ban.right - 28.0f, ban.top + 1.5f),
                       gpu_.Solid(theme::Gold), 1.6f);
 
-        gpu_.DrawTextEllipsis(L"Aurallis Core   v2.1.0", gpu_.Fonts().display_big.Get(),
+        gpu_.DrawTextEllipsis(L"Aurallis Core   v2.1.1", gpu_.Fonts().display_big.Get(),
                               D2D1::RectF(ban.left + 24.0f, ban.top + 16.0f, ban.right - 24.0f, ban.top + 52.0f),
                               lm ? theme::GoldBright : theme::GoldOnOled);
         gpu_.DrawTextEllipsis(T(L"64-bit FP64 / 106-bit Double-Double リアルタイム DSD512 / 768kHz PCM アップサンプラー ＆ 空間・アナログ出力段エンジン",
@@ -3917,17 +4194,17 @@ private:
             upd_status = T(L"最新リリースを確認しています…", L"Checking GitHub Releases…");
             upd_col = theme::IceBlue;
         } else if (!has_update_result_) {
-            upd_status = T(L"現在のバージョン: v2.1.0（「アップデートを確認」で最新リリースを確認できます）",
-                           L"Current version: v2.1.0 (Click 'Check for Updates' to query GitHub Releases)");
+            upd_status = T(L"現在のバージョン: v2.1.1（「アップデートを確認」で最新リリースを確認できます）",
+                           L"Current version: v2.1.1 (Click 'Check for Updates' to query GitHub Releases)");
         } else if (!latest_update_.ok) {
             upd_status = T(L"確認に失敗しました: ", L"Update check failed: ") + latest_update_.error;
             upd_col = theme::Amber;
         } else if (latest_update_.update_available) {
             upd_status = T(L"新しいバージョン v", L"New version v") + theme::Utf8ToWide(latest_update_.latest_version) +
-                         T(L" が利用可能です！（現在: v2.1.0）", L" is available! (Current: v2.1.0)");
+                         T(L" が利用可能です！（現在: v2.1.1）", L" is available! (Current: v2.1.1)");
             upd_col = theme::GoldBright;
         } else {
-            upd_status = T(L"最新バージョン（v2.1.0）をお使いです。（公開中最新: ", L"You are up to date (v2.1.0). Latest public: ") +
+            upd_status = T(L"最新バージョン（v2.1.1）をお使いです。（公開中最新: ", L"You are up to date (v2.1.1). Latest public: ") +
                          theme::Utf8ToWide(latest_update_.tag_name.empty() ? latest_update_.latest_version : latest_update_.tag_name) + L")";
             upd_col = theme::Emerald;
         }
@@ -4014,6 +4291,9 @@ private:
             case CMB_GPU_DEV:        return T(L"GPU デバイス", L"GPU Device");
             case CMB_DSP_PRECISION:  return T(L"DSP 演算精度（PEQ / クロスフィード / 音量）", L"DSP Math Precision (PEQ / Crossfeed / Volume)");
             case CMB_UI_FPS:         return T(L"UI フレームレート", L"UI Frame Rate");
+            case CMB_SPECTRUM_RANGE: return T(L"スペアナ表示帯域", L"Spectrum Range");
+            case CMB_VU_DIAL_STYLE:  return T(L"VU メーターの文字盤", L"VU Meter Dial Face");
+            case CMB_LYRICS_FONT_SIZE: return T(L"歌詞の文字サイズ", L"Lyrics Font Size");
             default:                 return L"";
         }
     }
@@ -4166,6 +4446,21 @@ private:
                 out.push_back({ "120", L"120 fps" });
                 out.push_back({ "144", L"144 fps" });
                 break;
+            case CMB_SPECTRUM_RANGE:
+                out.push_back({ "20", T(L"標準（〜20 kHz）", L"Standard (up to 20 kHz)") });
+                out.push_back({ "50", T(L"広帯域（〜50 kHz · Hi-Res）", L"Extended (up to 50 kHz · Hi-Res)") });
+                break;
+            case CMB_VU_DIAL_STYLE:
+                out.push_back({ "auto",     T(L"テーマに連動（標準）", L"Follow App Theme (Default)") });
+                out.push_back({ "obsidian", T(L"オブシディアン黒", L"Obsidian Dark") });
+                out.push_back({ "warm",     T(L"温白色クラシック", L"Warm Ivory Classic") });
+                break;
+            case CMB_LYRICS_FONT_SIZE:
+                out.push_back({ "small",  T(L"小（コンパクト）", L"Small (Compact)") });
+                out.push_back({ "medium", T(L"標準", L"Standard") });
+                out.push_back({ "large",  T(L"大", L"Large") });
+                out.push_back({ "xlarge", T(L"特大", L"Extra Large") });
+                break;
             case CMB_PEQ_BAND_TYPE:
                 out.push_back({ "PK",  T(L"PK（ピーキング）", L"PK (Peaking)") });
                 out.push_back({ "LSC", T(L"LSC（ローシェルフ）", L"LSC (Low Shelf)") });
@@ -4201,6 +4496,9 @@ private:
             case CMB_GPU_DEV:        return prefs_.gpu_device;
             case CMB_DSP_PRECISION:  return std::to_string(dsp_.dsp_precision >= 106 ? 106 : 64);
             case CMB_UI_FPS:         return std::to_string(prefs_.ui_fps_limit);
+            case CMB_SPECTRUM_RANGE: return std::to_string(prefs_.spectrum_max_khz);
+            case CMB_VU_DIAL_STYLE:  return prefs_.vu_dial_style;
+            case CMB_LYRICS_FONT_SIZE: return prefs_.lyrics_font_size;
             default:                 return "";
         }
     }
@@ -4276,6 +4574,20 @@ private:
                 ApplyPreDspLiveNow();
                 break;
             case CMB_UI_FPS:     prefs_.ui_fps_limit = std::stoi(val); prefs_.Validate(); UpdateAnimTimer(); break;
+            case CMB_SPECTRUM_RANGE:
+                prefs_.spectrum_max_khz = (std::stoi(val) >= 50 ? 50 : 20);
+                prefs_.Validate();
+                if (active_ && !stopping_) engine_->SendCommand("spec_range " + std::to_string(prefs_.spectrum_max_khz));
+                break;
+            case CMB_VU_DIAL_STYLE:
+                prefs_.vu_dial_style = val;
+                prefs_.Validate();
+                break;
+            case CMB_LYRICS_FONT_SIZE:
+                prefs_.lyrics_font_size = val;
+                prefs_.Validate();
+                gpu_.SetLyricsFontScale(prefs_.LyricsFontScale());
+                break;
             case CMB_ALBUM_PLAYLIST_MENU:
             case CMB_TRACK_PLAYLIST_MENU:
                 HandlePlaylistMenuSelection(val);
@@ -4576,7 +4888,7 @@ private:
     nowplaying::ListScrollbar GetActiveNpScrollbar() const {
         float view_h = theme::RectH(np_layout_.list_clip);
         if (np_right_tab_ == 0) {
-            float total_h = nowplaying::ComputeLyricsTotalHeight(current_lyrics_, has_current_lyrics_, view_h);
+            float total_h = nowplaying::ComputeLyricsTotalHeight(current_lyrics_, has_current_lyrics_, view_h, prefs_.LyricsFontScale());
             return nowplaying::ComputeListScrollbar(np_layout_.list_clip, np_lyrics_scroll_y_, total_h);
         }
         const auto& q = play_queue_;
@@ -4604,10 +4916,10 @@ private:
         if (!theme::PtInRectF(mx, my, np_layout_.list_clip)) return -1;
         auto sb = GetActiveNpScrollbar();
         if (sb.visible && mx >= sb.track.left - 3.0f) return -1;
-        float view_h = theme::RectH(np_layout_.list_clip);
-        float pad_top = view_h * 0.36f;
+        float row_h = nowplaying::ComputeLyricRowH(prefs_.LyricsFontScale());
+        float pad_top = nowplaying::ComputeLyricsPadTop(np_layout_, row_h);
         float rel_y = (my - np_layout_.list_clip.top) + np_lyrics_scroll_y_ - pad_top;
-        int idx = static_cast<int>(std::floor(rel_y / nowplaying::kLyricRowH));
+        int idx = static_cast<int>(std::floor(rel_y / row_h));
         if (idx < 0 || idx >= static_cast<int>(current_lyrics_.synced_lines.size())) return -1;
         return idx;
     }
@@ -4636,38 +4948,49 @@ private:
         return idx;
     }
 
+    bool IsExternalMode() const {
+        return active_ ? !active_player_session_ : external_source_mode_;
+    }
+
     int HitTestId(float mx, float my) const {
+        const bool is_ext = IsExternalMode();
         // 1. Always hit-test Persistent Left Sidebar & Dedicated Bottom Transport Bar FIRST (available on EVERY view!)
         if (theme::PtInRectF(mx, my, header_theme_rect_))      return 107;
-        if (theme::PtInRectF(mx, my, src_player_rect_))        return 108;
-        if (theme::PtInRectF(mx, my, src_asio_rect_))          return 109;
-        if (theme::PtInRectF(mx, my, nav_nowplaying_rect_))    return 111;
-        if (theme::PtInRectF(mx, my, nav_player_rect_))        return 103;
+        if (!active_) {
+            if (theme::PtInRectF(mx, my, src_player_rect_))    return 108;
+            if (theme::PtInRectF(mx, my, src_asio_rect_))      return 109;
+        }
+        if (!is_ext) {
+            if (theme::PtInRectF(mx, my, nav_nowplaying_rect_)) return 111;
+            if (theme::PtInRectF(mx, my, nav_player_rect_))     return 103;
+        }
         if (theme::PtInRectF(mx, my, nav_home_rect_))          return 102;
         if (theme::PtInRectF(mx, my, nav_peq_rect_))           return 101;
         if (theme::PtInRectF(mx, my, nav_settings_rect_))      return 100;
         if (theme::PtInRectF(mx, my, start_btn_rect_))         return 104;
         if (theme::PtInRectF(mx, my, stop_btn_rect_))          return 105;
-        if (theme::PtInRectF(mx, my, pl_tab_folders_rect_))    return 430;
-        if (theme::PtInRectF(mx, my, pl_tab_playlists_rect_))  return 431;
-        if (theme::PtInRectF(mx, my, pl_side_add_rect_))       return 432;
-        if (theme::PtInRectF(mx, my, pl_side_del_rect_))       return 433;
-        if (lib_.left_tab == 1) {
-            if (theme::PtInRectF(mx, my, pl_pl_new_rect_)) return 450;
-            if (theme::PtInRectF(mx, my, pl_pl_ren_rect_)) return 451;
-            if (theme::PtInRectF(mx, my, pl_pl_del_rect_)) return 452;
-            if (theme::PtInRectF(mx, my, pl_pl_up_rect_))  return 453;
-            if (theme::PtInRectF(mx, my, pl_pl_dn_rect_))  return 454;
+        if (!is_ext) {
+            if (theme::PtInRectF(mx, my, pl_tab_folders_rect_))    return 430;
+            if (theme::PtInRectF(mx, my, pl_tab_playlists_rect_))  return 431;
+            if (theme::PtInRectF(mx, my, pl_side_add_rect_))       return 432;
+            if (theme::PtInRectF(mx, my, pl_side_del_rect_))       return 433;
+            if (lib_.left_tab == 1) {
+                if (theme::PtInRectF(mx, my, pl_pl_new_rect_)) return 450;
+                if (theme::PtInRectF(mx, my, pl_pl_ren_rect_)) return 451;
+                if (theme::PtInRectF(mx, my, pl_pl_del_rect_)) return 452;
+                if (theme::PtInRectF(mx, my, pl_pl_up_rect_))  return 453;
+                if (theme::PtInRectF(mx, my, pl_pl_dn_rect_))  return 454;
+            }
+            // Bottom Transport Bar (Playback info & transport active in Player mode only)
+            if (theme::PtInRectF(mx, my, transport_track_rect_))   return 700;
+            if (theme::PtInRectF(mx, my, player_shuffle_rect_))    return 405;
+            if (theme::PtInRectF(mx, my, player_prev_rect_))       return 401;
+            if (theme::PtInRectF(mx, my, player_play_rect_))       return 402;
+            if (theme::PtInRectF(mx, my, player_next_rect_))       return 404;
+            if (theme::PtInRectF(mx, my, player_repeat_rect_))     return 406;
+            if (theme::PtInRectF(mx, my, player_deck_fav_rect_))   return 407;
+            if (theme::PtInRectF(mx, my, player_seek_rect_))       return 410;
         }
-        // Bottom Transport Bar
-        if (theme::PtInRectF(mx, my, transport_track_rect_))   return 700;
-        if (theme::PtInRectF(mx, my, player_shuffle_rect_))    return 405;
-        if (theme::PtInRectF(mx, my, player_prev_rect_))       return 401;
-        if (theme::PtInRectF(mx, my, player_play_rect_))       return 402;
-        if (theme::PtInRectF(mx, my, player_next_rect_))       return 404;
-        if (theme::PtInRectF(mx, my, player_repeat_rect_))     return 406;
-        if (theme::PtInRectF(mx, my, player_deck_fav_rect_))   return 407;
-        if (theme::PtInRectF(mx, my, player_seek_rect_))       return 410;
         if (theme::PtInRectF(mx, my, transport_mute_rect_))    return 301;
         if (theme::PtInRectF(mx, my, transport_vol_rect_))     return 302;
 
@@ -4675,6 +4998,7 @@ private:
         if (now_playing_open_) {
             if (theme::PtInRectF(mx, my, np_layout_.fav_btn))      return 717;
             if (theme::PtInRectF(mx, my, np_layout_.waveform_btn)) return 718;
+            if (theme::PtInRectF(mx, my, np_layout_.vu_btn))       return 723;
             if (theme::PtInRectF(mx, my, np_show_detail_ ? np_layout_.detail_rect : np_layout_.art_rect)) return 719;
             if (theme::PtInRectF(mx, my, np_layout_.tab_lyrics))   return 720;
             if (theme::PtInRectF(mx, my, np_layout_.tab_queue))    return 721;
@@ -4743,6 +5067,15 @@ private:
             if (theme::PtInRectF(mx, my, conv_browse_rect_))    return 645;
             if (theme::PtInRectF(mx, my, conv_clear_rect_))     return 646;
         } else if (active_tab_ == MainTab::Player) {
+            if (theme::PtInRectF(mx, my, search_clear_rect_))       return 475;
+            if (search_expanded_) {
+                for (int si = 0; si < 5; ++si) {
+                    if (theme::PtInRectF(mx, my, search_scope_rects_[si])) return 470 + si;
+                }
+                if (theme::PtInRectF(mx, my, search_all_folders_rect_)) return 477;
+                if (theme::PtInRectF(mx, my, search_go_rect_))          return 476;
+            }
+            if (theme::PtInRectF(mx, my, search_bar_rect_))         return 478;
             if (active_ && !active_player_session_ && theme::PtInRectF(mx, my, player_banner_stop_rect_)) return 110;
             if (IsOverActiveVolumeDial(mx, my)) return 300;
             if (theme::PtInRectF(mx, my, player_mute_rect_))      return 301;
@@ -5034,14 +5367,58 @@ private:
             return;
         }
 
-        // Sidebar folder/playlist clicks work globally from ANY view!
-        if (int srow = HitTestSideRow(mx, my); srow >= 0) {
-            OnSideRowClicked(srow, mx, dbl);
-            return;
+        // Handle Library Search Bar focus / expand / collapse
+        if (active_tab_ == MainTab::Player && !IsExternalMode()) {
+            if (theme::PtInRectF(mx, my, search_bar_rect_)) {
+                int sid = HitTestId(mx, my);
+                if (sid >= 470 && sid <= 477) {
+                    pressed_id_ = sid;
+                    player_list_reg_.MarkDirty();
+                    SchedulePartialRedraw(player_list_reg_.rect);
+                    return;
+                }
+                search_focused_ = true;
+                if (!search_expanded_) {
+                    search_expanded_ = true;
+                    RebuildInteractiveRects();
+                }
+                search_select_all_ = false;
+                if (search_all_folders_) EnsureAllRootFoldersCachedAsync();
+                UpdateImePosition();
+                player_list_reg_.MarkDirty();
+                dirty_.MarkFull();
+                RenderFrame(true);
+                return;
+            }
+            if (search_focused_ || search_expanded_) {
+                search_focused_ = false;
+                search_select_all_ = false;
+                ime_comp_str_.clear();
+                if (search_expanded_) {
+                    const bool in_list = theme::PtInRectF(mx, my, player_list_view_rect_);
+                    search_expanded_ = false;
+                    RebuildInteractiveRects();
+                    player_list_reg_.MarkDirty();
+                    dirty_.MarkFull();
+                    RenderFrame(true);
+                    if (in_list) return;
+                } else {
+                    player_list_reg_.MarkDirty();
+                    SchedulePartialRedraw(player_list_reg_.rect);
+                }
+            }
+        }
+
+        // Sidebar folder/playlist clicks work globally from ANY view in Player mode (disabled in External Input mode)
+        if (!IsExternalMode()) {
+            if (int srow = HitTestSideRow(mx, my); srow >= 0) {
+                OnSideRowClicked(srow, mx, dbl);
+                return;
+            }
         }
 
         // Dedicated Bottom Transport Bar seekbar & volume slider work globally from ANY view!
-        if (theme::PtInRectF(mx, my, player_seek_rect_)) {
+        if (!IsExternalMode() && theme::PtInRectF(mx, my, player_seek_rect_)) {
             if (active_player_session_ && player_dur_sec_ > 0.1) {
                 dragging_seek_ = true; SetCapture(hwnd_); UpdateSeekFromMouse(mx, false);
             }
@@ -5321,7 +5698,7 @@ private:
             UpdateAnimTimer();
             return;
         }
-        if (theme::PtInRectF(mx, my, pl_side_list_rect_)) {
+        if (!IsExternalMode() && theme::PtInRectF(mx, my, pl_side_list_rect_)) {
             if (lib_.left_tab == 0) {
                 folder_scroller_.AddWheelImpulse(delta, 740.0f);
             } else {
@@ -5399,6 +5776,93 @@ private:
     }
 
     void OnKeyDown(UINT vk) {
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (active_tab_ == MainTab::Player && !IsExternalMode() && ctrl && vk == 'F') {
+            search_focused_ = true;
+            search_expanded_ = true;
+            search_select_all_ = !search_query_.empty();
+            if (search_all_folders_) EnsureAllRootFoldersCachedAsync();
+            UpdateImePosition();
+            RebuildInteractiveRects();
+            player_list_reg_.MarkDirty();
+            dirty_.MarkFull();
+            RenderFrame(true);
+            return;
+        }
+        if (search_focused_ && active_tab_ == MainTab::Player) {
+            if (vk == VK_RETURN) {
+                if (!ime_comp_str_.empty()) {
+                    for (wchar_t c : ime_comp_str_) {
+                        if (c >= 0x20 && search_query_.size() < 120) search_query_.push_back(c);
+                    }
+                    ime_comp_str_.clear();
+                }
+                search_focused_ = false;
+                search_expanded_ = false;
+                search_select_all_ = false;
+                ApplySearchFilter(true);
+                RebuildInteractiveRects();
+                player_list_reg_.MarkDirty();
+                dirty_.MarkFull();
+                RenderFrame(true);
+                return;
+            }
+            if (vk == VK_ESCAPE) {
+                bool had_q = !search_query_.empty();
+                search_query_.clear();
+                ime_comp_str_.clear();
+                search_focused_ = false;
+                search_expanded_ = false;
+                search_select_all_ = false;
+                if (had_q) ApplySearchFilter(true);
+                RebuildInteractiveRects();
+                player_list_reg_.MarkDirty();
+                dirty_.MarkFull();
+                RenderFrame(true);
+                return;
+            }
+            if (vk == VK_BACK) {
+                if (search_select_all_ || ctrl) {
+                    search_query_.clear();
+                    search_select_all_ = false;
+                } else if (!search_query_.empty()) {
+                    search_query_.pop_back();
+                }
+                ApplySearchFilter(true);
+                RebuildInteractiveRects();
+                player_list_reg_.MarkDirty();
+                dirty_.MarkFull();
+                RenderFrame(true);
+                return;
+            }
+            if (ctrl && vk == 'A') {
+                search_select_all_ = !search_query_.empty();
+                player_list_reg_.MarkDirty();
+                SchedulePartialRedraw(player_list_reg_.rect);
+                return;
+            }
+            if (ctrl && vk == 'V') {
+                if (OpenClipboard(hwnd_)) {
+                    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+                        if (const wchar_t* txt = static_cast<const wchar_t*>(GlobalLock(h))) {
+                            if (search_select_all_) { search_query_.clear(); search_select_all_ = false; }
+                            for (const wchar_t* p = txt; *p && search_query_.size() < 120; ++p) {
+                                if (*p >= 0x20) search_query_.push_back(*p);
+                            }
+                            GlobalUnlock(h);
+                            ApplySearchFilter(true);
+                            RebuildInteractiveRects();
+                            player_list_reg_.MarkDirty();
+                            dirty_.MarkFull();
+                            RenderFrame(true);
+                        }
+                    }
+                    CloseClipboard();
+                }
+                return;
+            }
+            return;
+        }
         if (vk == VK_ESCAPE && (info_modal_open_ || guide_modal_open_)) {
             info_modal_open_ = false; guide_modal_open_ = false;
             dirty_.MarkFull(); RenderFrame(true); return;
@@ -5410,16 +5874,232 @@ private:
             return;
         }
         if (now_playing_open_) {
-            if (vk == VK_SPACE) { TogglePlayPause(); dirty_.MarkFull(); RenderFrame(true); return; }
+            if (vk == VK_SPACE && !IsExternalMode()) { TogglePlayPause(); dirty_.MarkFull(); RenderFrame(true); return; }
             if (vk == 'M') { ToggleMute(); return; }
             return;
         }
         if (vk == 'M') { ToggleMute(); return; }
-        if (active_tab_ == MainTab::Player) {
+        if (active_tab_ == MainTab::Player && !IsExternalMode()) {
             if (vk == VK_SPACE && !tracks_.empty()) TogglePlayPause();
             else if (vk == VK_RETURN && selected_track_idx_ >= 0) PlayTrackAt(selected_track_idx_);
             else if (vk == VK_BACK) NavigatePlayerBack();
+            else if (vk == VK_F5 && !selected_folder_path_.empty() && viewing_playlist_idx_ < 0) ScanFolderAsync(selected_folder_path_, true);
         }
+    }
+
+    bool OnChar(wchar_t ch) {
+        if (!search_focused_ || active_tab_ != MainTab::Player || IsExternalMode()) return false;
+        if (ch < 0x20 || ch == 0x7F) return true;
+        if (search_select_all_) {
+            search_query_.clear();
+            search_select_all_ = false;
+        }
+        if (search_query_.size() < 120) {
+            search_query_.push_back(ch);
+            ApplySearchFilter(true);
+            UpdateImePosition();
+            RebuildInteractiveRects();
+            player_list_reg_.MarkDirty();
+            dirty_.MarkFull();
+            RenderFrame(true);
+        }
+        return true;
+    }
+
+    bool OnImeComposition(LPARAM lp) {
+        HIMC himc = ImmGetContext(hwnd_);
+        if (!himc) return false;
+        bool handled = false;
+        if (lp & GCS_COMPSTR) {
+            LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
+            if (bytes > 0) {
+                std::wstring tmp(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+                ImmGetCompositionStringW(himc, GCS_COMPSTR, tmp.data(), static_cast<DWORD>(bytes));
+                ime_comp_str_ = std::move(tmp);
+            } else {
+                ime_comp_str_.clear();
+            }
+            handled = true;
+        }
+        if (lp & GCS_RESULTSTR) {
+            LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
+            if (bytes > 0) {
+                std::wstring res(static_cast<size_t>(bytes) / sizeof(wchar_t), L'\0');
+                ImmGetCompositionStringW(himc, GCS_RESULTSTR, res.data(), static_cast<DWORD>(bytes));
+                if (search_select_all_) { search_query_.clear(); search_select_all_ = false; }
+                for (wchar_t c : res) {
+                    if (c >= 0x20 && search_query_.size() < 120) search_query_.push_back(c);
+                }
+            }
+            ime_comp_str_.clear();
+            ApplySearchFilter(true);
+            RebuildInteractiveRects();
+            handled = true;
+        }
+        ImmReleaseContext(hwnd_, himc);
+        if (handled) {
+            UpdateImePosition();
+            player_list_reg_.MarkDirty();
+            dirty_.MarkFull();
+            RenderFrame(true);
+        }
+        return handled;
+    }
+
+    void UpdateImePosition() {
+        if (!hwnd_ || !search_focused_) return;
+        HIMC himc = ImmGetContext(hwnd_);
+        if (!himc) return;
+        float sc = gpu_.Scale();
+        std::wstring disp = search_query_ + ime_comp_str_;
+        float cw = gpu_.MeasureTextWidth(disp, gpu_.Fonts().ui_reg.Get());
+        float x_dip = std::min(search_input_rect_.right - 40.0f, search_input_rect_.left + 34.0f + cw);
+        float y_dip = search_input_rect_.bottom + 2.0f;
+        COMPOSITIONFORM cf{};
+        cf.dwStyle = CFS_POINT;
+        cf.ptCurrentPos.x = static_cast<LONG>(std::round(x_dip * sc));
+        cf.ptCurrentPos.y = static_cast<LONG>(std::round(y_dip * sc));
+        ImmSetCompositionWindow(himc, &cf);
+        ImmReleaseContext(hwnd_, himc);
+    }
+
+    static std::wstring LowerWide(const std::wstring& s) {
+        std::wstring out;
+        out.reserve(s.size());
+        for (wchar_t c : s) out.push_back(static_cast<wchar_t>(towlower(c)));
+        return out;
+    }
+
+    void EnsureAllRootFoldersCachedAsync() {
+        if (!library_cache_ || indexing_search_folders_ || lib_.root_folders.size() <= 1) return;
+        std::vector<std::wstring> missing;
+        for (const auto& rf : lib_.root_folders) {
+            if (!rf.empty() && !library_cache_->HasFolderSnapshot(rf)) {
+                missing.push_back(rf);
+            }
+        }
+        if (missing.empty()) return;
+        indexing_search_folders_ = true;
+        const uint64_t my_gen = search_idx_gen_->fetch_add(1) + 1;
+        auto gen_ptr = search_idx_gen_;
+        auto cache = library_cache_;
+        std::wstring cache_path = library_cache_path_;
+        bool unlim = prefs_.player_unlimited_tracks;
+        HWND target = hwnd_;
+        std::thread([missing = std::move(missing), cache, cache_path, unlim, gen_ptr, my_gen, target]() {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            bool any_dirty = false;
+            for (const auto& folder : missing) {
+                if (gen_ptr->load() != my_gen) return;
+                std::vector<TrackInfo> tmp;
+                bool hit_lim = false, dirty = false;
+                int parsed = 0;
+                if (cache->ScanFolderIncremental(folder, unlim, gen_ptr.get(), my_gen, tmp, hit_lim, dirty, parsed)) {
+                    if (dirty) any_dirty = true;
+                }
+            }
+            if (gen_ptr->load() != my_gen) return;
+            if (any_dirty) cache->Save(cache_path);
+            if (target && IsWindow(target)) {
+                PostMessageW(target, WM_SEARCH_INDEX_DONE, 0, 0);
+            }
+        }).detach();
+    }
+
+    void ApplySearchFilter(bool reset_scroll) {
+        std::vector<std::wstring> tokens;
+        {
+            std::wstring cur;
+            for (wchar_t c : search_query_) {
+                if (c == L' ' || c == L'\t' || c == L'\u3000') {
+                    if (!cur.empty()) { tokens.push_back(LowerWide(cur)); cur.clear(); }
+                } else {
+                    cur.push_back(c);
+                }
+            }
+            if (!cur.empty()) tokens.push_back(LowerWide(cur));
+        }
+
+        if (tokens.empty()) {
+            search_active_ = false;
+            tracks_ = source_tracks_;
+        } else {
+            search_active_ = true;
+            std::vector<TrackInfo> pool;
+            if (search_all_folders_ && viewing_playlist_idx_ < 0 && library_cache_) {
+                std::unordered_set<std::wstring> seen;
+                seen.reserve(source_tracks_.size() + 256);
+                pool.reserve(source_tracks_.size() + 256);
+                for (const auto& t : source_tracks_) {
+                    if (seen.insert(audio_tags::NormPathKey(t.TrackId())).second) pool.push_back(t);
+                }
+                bool any_uncached = false;
+                for (const auto& rf : lib_.root_folders) {
+                    std::vector<TrackInfo> cached;
+                    bool dummy_lim = false;
+                    if (library_cache_->TryBuildFolderFromCache(rf, cached, dummy_lim)) {
+                        for (auto& ct : cached) {
+                            if (seen.insert(audio_tags::NormPathKey(ct.TrackId())).second) pool.push_back(std::move(ct));
+                        }
+                    } else {
+                        any_uncached = true;
+                    }
+                }
+                if (any_uncached) EnsureAllRootFoldersCachedAsync();
+            } else {
+                pool = source_tracks_;
+            }
+
+            tracks_.clear();
+            tracks_.reserve(std::min<size_t>(pool.size(), 512));
+            for (const auto& tr : pool) {
+                std::wstring t_lo = LowerWide(tr.title);
+                std::wstring ar_lo = LowerWide(tr.artist);
+                std::wstring al_lo = LowerWide(tr.album);
+                std::wstring dir_lo;
+                if (search_scope_ == 0 || search_scope_ == 4) {
+                    auto sl = tr.file_path.find_last_of(L"\\/");
+                    dir_lo = (sl != std::wstring::npos) ? LowerWide(tr.file_path.substr(0, sl)) : LowerWide(tr.file_path);
+                }
+                bool match = true;
+                for (const auto& tok : tokens) {
+                    bool ok = false;
+                    if (search_scope_ == 0) {
+                        ok = (t_lo.find(tok) != std::wstring::npos) ||
+                             (ar_lo.find(tok) != std::wstring::npos) ||
+                             (al_lo.find(tok) != std::wstring::npos) ||
+                             (dir_lo.find(tok) != std::wstring::npos);
+                    } else if (search_scope_ == 1) {
+                        ok = (t_lo.find(tok) != std::wstring::npos);
+                    } else if (search_scope_ == 2) {
+                        ok = (ar_lo.find(tok) != std::wstring::npos);
+                    } else if (search_scope_ == 3) {
+                        ok = (al_lo.find(tok) != std::wstring::npos);
+                    } else if (search_scope_ == 4) {
+                        ok = (dir_lo.find(tok) != std::wstring::npos);
+                    }
+                    if (!ok) { match = false; break; }
+                }
+                if (match) tracks_.push_back(tr);
+            }
+            audio_tags::LibraryMetadataCache::SortTracks(tracks_);
+        }
+
+        if (reset_scroll) {
+            track_scroll_y_ = 0.0f;
+            album_scroll_y_ = 0.0f;
+            album_scroller_.Stop();
+            track_scroller_.Stop();
+            active_album_detail_ = -1;
+            active_artist_detail_.clear();
+            selected_track_idx_ = tracks_.empty() ? -1 : 0;
+        } else if (selected_track_idx_ >= static_cast<int>(tracks_.size())) {
+            selected_track_idx_ = tracks_.empty() ? -1 : static_cast<int>(tracks_.size()) - 1;
+        } else if (selected_track_idx_ < 0 && !tracks_.empty()) {
+            selected_track_idx_ = 0;
+        }
+        SyncPlayingTrackIndexFromNowPlaying();
+        RebuildAlbumGroups();
     }
 
     void OpenComboPopup(int cid, const D2D1_RECT_F& field_rect) {
@@ -5428,7 +6108,7 @@ private:
         popup_.open = true;
         popup_.target_id = cid;
         // Horizontal settings rows pass the exact dropdown box rect directly; stacked fields offset past 22px caption
-        const bool is_settings_row = (active_tab_ == MainTab::Settings && cid >= CMB_INPUT && cid <= CMB_UI_FPS);
+        const bool is_settings_row = (active_tab_ == MainTab::Settings && cid >= CMB_INPUT && cid <= CMB_VU_DIAL_STYLE);
         popup_.anchor_rect = is_settings_row
             ? field_rect
             : D2D1::RectF(field_rect.left, field_rect.top + 22.0f, field_rect.right, field_rect.bottom);
@@ -5442,6 +6122,7 @@ private:
     }
 
     void SwitchTab(MainTab next) {
+        if (IsExternalMode() && (next == MainTab::NowPlaying || next == MainTab::Player)) return;
         if (next == active_tab_) return;
         if (popup_.open) popup_.Close();
         prev_tab_ = active_tab_;
@@ -5473,26 +6154,35 @@ private:
                 SwitchTab(MainTab::Player);
                 return;
             case 111: SwitchTab(MainTab::NowPlaying); return;
-            case 104: external_source_mode_ = true; StartSession(false, ""); return;
+            case 104:
+                if (!active_ && IsExternalMode()) StartSession(false, "");
+                return;
             case 105: StopSession(); return;
             case 106: ExportDiagnosticReportAsync(); return;
             case 107: ToggleLightMode(); return;
             case 108:
+                if (active_) return; // Locked while running
                 external_source_mode_ = false;
-                if (active_ && !active_player_session_) StopSession();
+                UpdateEnvironmentStatus();
                 RebuildInteractiveRects();
-                header_reg_.MarkDirty(); dirty_.MarkFull(); RenderFrame(true);
+                header_reg_.MarkDirty(); footer_reg_.MarkDirty(); home_signal_reg_.MarkDirty(); dirty_.MarkFull(); RenderFrame(true);
                 return;
             case 109:
+                if (active_) return; // Locked while running
                 external_source_mode_ = true;
-                if (active_ && active_player_session_) StopSession();
-                if (active_tab_ == MainTab::NowPlaying) SwitchTab(MainTab::Home);
-                else { RebuildInteractiveRects(); header_reg_.MarkDirty(); dirty_.MarkFull(); RenderFrame(true); }
+                UpdateEnvironmentStatus();
+                if (active_tab_ == MainTab::NowPlaying || active_tab_ == MainTab::Player) {
+                    SwitchTab(MainTab::Home);
+                } else {
+                    RebuildInteractiveRects();
+                    header_reg_.MarkDirty(); footer_reg_.MarkDirty(); home_signal_reg_.MarkDirty(); dirty_.MarkFull(); RenderFrame(true);
+                }
                 return;
             case 110: StopSession(); return;
 
             case 700:
             case 704:
+                if (IsExternalMode()) return;
                 if (active_tab_ == MainTab::NowPlaying) SwitchTab(MainTab::Player);
                 else SwitchTab(MainTab::NowPlaying);
                 return;
@@ -5538,7 +6228,15 @@ private:
                 return;
             case 718:
                 np_show_spectrum_ = !np_show_spectrum_;
-                np_layout_ = nowplaying::ComputeFullscreenLayout(canvas_rect_, ui_sc_, np_show_spectrum_, true);
+                if (np_show_spectrum_) np_show_vu_ = false;
+                np_layout_ = nowplaying::ComputeFullscreenLayout(canvas_rect_, ui_sc_, np_show_spectrum_ || np_show_vu_, true);
+                UpdateAnimTimer();
+                dirty_.MarkFull(); RenderFrame(true);
+                return;
+            case 723:
+                np_show_vu_ = !np_show_vu_;
+                if (np_show_vu_) np_show_spectrum_ = false;
+                np_layout_ = nowplaying::ComputeFullscreenLayout(canvas_rect_, ui_sc_, np_show_spectrum_ || np_show_vu_, true);
                 UpdateAnimTimer();
                 dirty_.MarkFull(); RenderFrame(true);
                 return;
@@ -5717,6 +6415,43 @@ private:
                 lib_.Save(player_lib_path_);
                 player_list_reg_.MarkDirty(); SchedulePartialRedraw(player_list_reg_.rect);
                 return;
+            case 470: case 471: case 472: case 473: case 474:
+                search_scope_ = id - 470;
+                ApplySearchFilter(true);
+                player_list_reg_.MarkDirty();
+                dirty_.MarkFull(); RenderFrame(true);
+                return;
+            case 475:
+                search_query_.clear();
+                ime_comp_str_.clear();
+                search_select_all_ = false;
+                ApplySearchFilter(true);
+                RebuildInteractiveRects();
+                player_list_reg_.MarkDirty();
+                dirty_.MarkFull(); RenderFrame(true);
+                return;
+            case 476:
+                if (!ime_comp_str_.empty()) {
+                    for (wchar_t c : ime_comp_str_) {
+                        if (c >= 0x20 && search_query_.size() < 120) search_query_.push_back(c);
+                    }
+                    ime_comp_str_.clear();
+                }
+                search_focused_ = false;
+                search_expanded_ = false;
+                search_select_all_ = false;
+                ApplySearchFilter(true);
+                RebuildInteractiveRects();
+                player_list_reg_.MarkDirty();
+                dirty_.MarkFull(); RenderFrame(true);
+                return;
+            case 477:
+                search_all_folders_ = !search_all_folders_;
+                if (search_all_folders_) EnsureAllRootFoldersCachedAsync();
+                ApplySearchFilter(true);
+                player_list_reg_.MarkDirty();
+                dirty_.MarkFull(); RenderFrame(true);
+                return;
 
             // Settings & About actions
             case 501: if (!active_ && engine_) engine_->ScanDevicesAsync(); return;
@@ -5727,7 +6462,15 @@ private:
             case 505: if (!active_) { prefs_.auto_reconnect = !prefs_.auto_reconnect; SaveAllNow(); settings_engine_reg_.MarkDirty(); SchedulePartialRedraw(settings_engine_reg_.rect); } return;
             case 506: prefs_.auto_start = !prefs_.auto_start; SaveAllNow(); settings_engine_reg_.MarkDirty(); SchedulePartialRedraw(settings_engine_reg_.rect); return;
             case 516: prefs_.gapless_playback = !prefs_.gapless_playback; SaveAllNow(); SyncGaplessNextToEngine(); settings_engine_reg_.MarkDirty(); SchedulePartialRedraw(settings_engine_reg_.rect); return;
-            case 507: prefs_.player_unlimited_tracks = !prefs_.player_unlimited_tracks; SaveAllNow(); settings_engine_reg_.MarkDirty(); SchedulePartialRedraw(settings_engine_reg_.rect); return;
+            case 507:
+                prefs_.player_unlimited_tracks = !prefs_.player_unlimited_tracks;
+                SaveAllNow();
+                if (!selected_folder_path_.empty() && viewing_playlist_idx_ < 0) {
+                    ScanFolderAsync(selected_folder_path_, true);
+                }
+                settings_engine_reg_.MarkDirty();
+                SchedulePartialRedraw(settings_engine_reg_.rect);
+                return;
             case 508: if (!active_) { prefs_.pcm_integer_multiple = !prefs_.pcm_integer_multiple; SaveAllNow(); settings_engine_reg_.MarkDirty(); SchedulePartialRedraw(settings_engine_reg_.rect); } return;
             case 509: ToggleLightMode(); return;
             case 530:
@@ -6203,6 +6946,7 @@ private:
     }
 
     int HitTestSideRow(float mx, float my) const {
+        if (IsExternalMode()) return -1;
         if (!theme::PtInRectF(mx, my, pl_side_list_rect_)) return -1;
         if (lib_.left_tab == 0) {
             int idx = static_cast<int>(std::floor((my - (pl_side_list_rect_.top + 2.0f) + folder_tree_scroll_y_) / 28.0f));
@@ -6299,10 +7043,16 @@ private:
             float chev_right = chev_left + 16.0f;
             if (nd.has_children && (dbl || (mx >= chev_left && mx <= chev_right))) {
                 ToggleFolderTreeNode(idx);
-                if (!dbl) return;
+                return;
             }
+            // Double-click on a folder row already ran single-click selection on the first click;
+            // never trigger a redundant second folder scan!
+            if (dbl) return;
             if (idx >= static_cast<int>(folder_tree_.size())) return;
             std::wstring path = folder_tree_[static_cast<size_t>(idx)].path;
+            const bool already_loaded = (viewing_playlist_idx_ < 0) &&
+                                        !loaded_folder_path_.empty() &&
+                                        (audio_tags::NormPathKey(loaded_folder_path_) == audio_tags::NormPathKey(path));
             selected_folder_path_ = path;
             selected_folder_idx_ = idx;
             viewing_playlist_idx_ = -1;
@@ -6310,8 +7060,21 @@ private:
             SaveAllNow();
             if (active_tab_ != MainTab::Player) SwitchTab(MainTab::Player);
             else { RebuildInteractiveRects(); header_reg_.MarkDirty(); }
-            ScanFolderAsync(path);
+            if (!already_loaded) {
+                search_query_.clear();
+                search_active_ = false;
+                search_expanded_ = false;
+                search_focused_ = false;
+                ime_comp_str_.clear();
+                ScanFolderAsync(path);
+            }
         } else if (lib_.left_tab == 1 && idx >= 0 && idx < static_cast<int>(lib_.playlists.size())) {
+            if (dbl) return;
+            search_query_.clear();
+            search_active_ = false;
+            search_expanded_ = false;
+            search_focused_ = false;
+            ime_comp_str_.clear();
             selected_playlist_idx_ = idx;
             viewing_playlist_idx_ = idx;
             LoadPlaylistIntoTracks(idx);
@@ -6325,21 +7088,69 @@ private:
 
     void LoadPlaylistIntoTracks(int pl_idx) {
         if (pl_idx < 0 || pl_idx >= static_cast<int>(lib_.playlists.size())) return;
-        tracks_.clear();
+        const uint64_t my_gen = scan_gen_->fetch_add(1) + 1;
+        loaded_folder_path_.clear();
+        scanning_folder_path_.clear();
+
         const auto& pl = lib_.playlists[static_cast<size_t>(pl_idx)];
-        for (const auto& p : pl.tracks) {
+        const std::wstring label = (pl_idx == 0 || pl.is_favorites) ? T(L"お気に入り", L"Favorites") : pl.name;
+        const std::vector<std::wstring> track_ids = pl.tracks;
+
+        // Instant pass from in-memory metadata cache (0 disk I/O -> instant display!)
+        source_tracks_.clear();
+        source_tracks_.reserve(track_ids.size());
+        size_t missing_cnt = 0;
+        for (const auto& id : track_ids) {
             TrackInfo tr;
-            if (audio_tags::ResolveTrackId(p, tr)) tracks_.push_back(std::move(tr));
+            if (library_cache_->TryLookupTrackIdInMemory(id, tr)) {
+                source_tracks_.push_back(std::move(tr));
+            } else {
+                ++missing_cnt;
+            }
         }
-        folder_label_ = (pl_idx == 0 || pl.is_favorites) ? T(L"お気に入り", L"Favorites") : pl.name;
+        folder_label_ = label;
         folder_hit_limit_ = false;
         active_album_detail_ = -1;
         active_artist_detail_.clear();
-        if (selected_track_idx_ >= static_cast<int>(tracks_.size())) {
-            selected_track_idx_ = tracks_.empty() ? -1 : static_cast<int>(tracks_.size()) - 1;
+        ApplySearchFilter(false);
+
+        // Validate file stats & parse any uncached/modified entries asynchronously without blocking UI
+        if (track_ids.empty()) {
+            scanning_folder_ = false;
+            scan_has_cached_preview_ = false;
+            return;
         }
-        SyncPlayingTrackIndexFromNowPlaying();
-        RebuildAlbumGroups();
+        scanning_folder_ = true;
+        scan_has_cached_preview_ = !tracks_.empty();
+        HWND target = hwnd_;
+        auto cache = library_cache_;
+        auto gen_ptr = scan_gen_;
+        std::wstring cache_path = library_cache_path_;
+        std::thread([pl_idx, label, track_ids, my_gen, target, cache, gen_ptr, cache_path]() {
+            auto* res = new FolderScanResult();
+            res->gen = my_gen;
+            res->folder_label = label;
+            res->playlist_idx = pl_idx;
+            res->tracks.reserve(track_ids.size());
+            bool cache_dirty = false;
+            for (const auto& id : track_ids) {
+                if (gen_ptr->load(std::memory_order_relaxed) != my_gen) {
+                    delete res;
+                    return;
+                }
+                TrackInfo tr;
+                if (cache->ResolveTrackIdCached(id, tr, cache_dirty)) {
+                    res->tracks.push_back(std::move(tr));
+                }
+            }
+            if (gen_ptr->load(std::memory_order_relaxed) != my_gen) {
+                delete res;
+                return;
+            }
+            if (cache_dirty) cache->Save(cache_path);
+            PostMessageW(target, WM_SCAN_FOLDER_DONE, 0, reinterpret_cast<LPARAM>(res));
+        }).detach();
+        (void)missing_cnt;
     }
 
     void SyncPlayingTrackIndexFromNowPlaying() {
@@ -6375,13 +7186,33 @@ private:
         return true;
     }
 
-    void ShowPlayerToast(const std::wstring& msg, std::vector<std::wstring> undo_favs = {}) {
+    void ShowPlayerToast(const std::wstring& msg, std::vector<std::wstring> undo_favs = {}, bool is_error = false) {
         player_toast_text_ = msg;
+        player_toast_is_error_ = is_error;
         toast_undo_tracks_ = std::move(undo_favs);
         KillTimer(hwnd_, kToastTimerId);
-        SetTimer(hwnd_, kToastTimerId, 4500, nullptr);
+        SetTimer(hwnd_, kToastTimerId, is_error ? 10000 : 4500, nullptr);
         player_list_reg_.MarkDirty();
         if (active_tab_ == MainTab::Player) SchedulePartialRedraw(player_list_reg_.rect);
+    }
+
+    std::wstring FormatOutputErrorHint(const std::string& raw) const {
+        std::string lo = raw;
+        for (auto& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        std::wstring w = theme::Utf8ToWide(raw);
+        if (w.rfind(L"Aurallis Core: ", 0) == 0) w = w.substr(15);
+        const bool is_io_err = (lo.find("asio") != std::string::npos) ||
+                               (lo.find("wasapi") != std::string::npos) ||
+                               (lo.find("dop") != std::string::npos) ||
+                               (lo.find("dac") != std::string::npos) ||
+                               (lo.find("endpoint") != std::string::npos) ||
+                               (lo.find("no stereo") != std::string::npos);
+        if (is_io_err) {
+            return T(L"出力エラー: ", L"Output error: ") + w +
+                   T(L"（詳細設定 → オーディオ入出力 で DAC を確認してください）",
+                     L" — Check DAC output in Settings → Audio I/O");
+        }
+        return T(L"エラー: ", L"Error: ") + w;
     }
 
     void TogglePathFavorite(const std::wstring& path, const std::wstring& title) {
@@ -6583,17 +7414,19 @@ private:
     }
 
     void MoveSelectedTrackInPlaylist(int delta) {
+        if (search_active_) return;
         if (viewing_playlist_idx_ < 0 || viewing_playlist_idx_ >= static_cast<int>(lib_.playlists.size())) return;
         auto& pl_tracks = lib_.playlists[static_cast<size_t>(viewing_playlist_idx_)].tracks;
         if (selected_track_idx_ < 0 || selected_track_idx_ >= static_cast<int>(tracks_.size())) return;
         int next = selected_track_idx_ + delta;
         if (next < 0 || next >= static_cast<int>(tracks_.size())) return;
         std::swap(tracks_[static_cast<size_t>(selected_track_idx_)], tracks_[static_cast<size_t>(next)]);
+        source_tracks_ = tracks_;
         if (playing_track_idx_ == selected_track_idx_) playing_track_idx_ = next;
         else if (playing_track_idx_ == next) playing_track_idx_ = selected_track_idx_;
         selected_track_idx_ = next;
         pl_tracks.clear();
-        for (const auto& t : tracks_) pl_tracks.push_back(t.TrackId());
+        for (const auto& t : source_tracks_) pl_tracks.push_back(t.TrackId());
         lib_.Save(player_lib_path_);
         RebuildAlbumGroups();
         player_list_reg_.MarkDirty();
@@ -6606,6 +7439,9 @@ private:
         std::wstring removed_path = tracks_[static_cast<size_t>(selected_track_idx_)].TrackId();
         std::wstring removed_title = tracks_[static_cast<size_t>(selected_track_idx_)].title;
         tracks_.erase(tracks_.begin() + selected_track_idx_);
+        for (auto it = source_tracks_.begin(); it != source_tracks_.end(); ++it) {
+            if (it->TrackId() == removed_path) { source_tracks_.erase(it); break; }
+        }
         if (playing_track_idx_ == selected_track_idx_) playing_track_idx_ = -1;
         else if (playing_track_idx_ > selected_track_idx_) --playing_track_idx_;
         if (selected_track_idx_ >= static_cast<int>(tracks_.size())) {
@@ -6613,7 +7449,7 @@ private:
         }
         auto& pl_tracks = lib_.playlists[static_cast<size_t>(viewing_playlist_idx_)].tracks;
         pl_tracks.clear();
-        for (const auto& t : tracks_) pl_tracks.push_back(t.TrackId());
+        for (const auto& t : source_tracks_) pl_tracks.push_back(t.TrackId());
         if (viewing_playlist_idx_ == 0) {
             RebuildFavoriteSet();
             ShowPlayerToast(T(L"お気に入りから解除: ", L"Removed from Favorites: ") + removed_title, { removed_path });
@@ -6672,17 +7508,89 @@ private:
         }).detach();
     }
 
-    void RemoveSelectedFolder() {
-        if (selected_folder_path_.empty()) return;
-        auto it = std::find(lib_.root_folders.begin(), lib_.root_folders.end(), selected_folder_path_);
-        if (it != lib_.root_folders.end()) {
-            lib_.root_folders.erase(it);
-            selected_folder_path_.clear();
-            selected_folder_idx_ = -1;
-            lib_.Save(player_lib_path_);
-            RebuildFolderTree();
-            SchedulePartialRedraw(header_reg_.rect);
+    bool IsPathUnderAnyRootFolder(const std::wstring& path) const {
+        if (path.empty()) return false;
+        std::wstring pk = audio_tags::NormPathKey(path);
+        while (pk.size() > 3 && pk.back() == L'\\') pk.pop_back();
+        for (const auto& rf : lib_.root_folders) {
+            std::wstring rk = audio_tags::NormPathKey(rf);
+            while (rk.size() > 3 && rk.back() == L'\\') rk.pop_back();
+            if (pk == rk || (pk.size() > rk.size() && pk.rfind(rk + L"\\", 0) == 0)) return true;
         }
+        return false;
+    }
+
+    int FindRootFolderIndex(const std::wstring& path) const {
+        if (path.empty()) return -1;
+        std::wstring pk = audio_tags::NormPathKey(path);
+        while (pk.size() > 3 && pk.back() == L'\\') pk.pop_back();
+        for (size_t i = 0; i < lib_.root_folders.size(); ++i) {
+            std::wstring rk = audio_tags::NormPathKey(lib_.root_folders[i]);
+            while (rk.size() > 3 && rk.back() == L'\\') rk.pop_back();
+            if (pk == rk) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    bool IsSelectedRootFolder() const {
+        return FindRootFolderIndex(selected_folder_path_) >= 0;
+    }
+
+    void RemoveSelectedFolder() {
+        int ridx = FindRootFolderIndex(selected_folder_path_);
+        if (ridx < 0 || ridx >= static_cast<int>(lib_.root_folders.size())) return;
+        std::wstring removed_path = lib_.root_folders[static_cast<size_t>(ridx)];
+        lib_.root_folders.erase(lib_.root_folders.begin() + ridx);
+        lib_.Save(player_lib_path_);
+
+        if (library_cache_ && library_cache_->RemoveFolderSnapshot(removed_path)) {
+            auto cache = library_cache_;
+            std::wstring cpath = library_cache_path_;
+            std::thread([cache, cpath]() { cache->Save(cpath); }).detach();
+        }
+
+        // Cancel any in-flight scan for the deleted folder
+        if (scan_gen_) scan_gen_->fetch_add(1);
+        scanning_folder_ = false;
+        scanning_folder_path_.clear();
+        scan_has_cached_preview_ = false;
+
+        selected_folder_path_.clear();
+        selected_folder_idx_ = -1;
+        loaded_folder_path_.clear();
+        folder_label_.clear();
+        folder_hit_limit_ = false;
+        active_album_detail_ = -1;
+        active_artist_detail_.clear();
+        selected_track_idx_ = -1;
+        playing_track_idx_ = -1;
+
+        if (viewing_playlist_idx_ < 0) {
+            source_tracks_.clear();
+            tracks_.clear();
+            albums_.clear();
+            artists_.clear();
+            track_scroll_y_ = 0.0f;
+            album_scroll_y_ = 0.0f;
+        }
+
+        if (!lib_.root_folders.empty()) {
+            selected_folder_path_ = lib_.root_folders[0];
+            prefs_.last_player_folder = theme::WideToUtf8(selected_folder_path_);
+            SaveAllNow();
+            RebuildFolderTree();
+            if (viewing_playlist_idx_ < 0) ScanFolderAsync(selected_folder_path_);
+        } else {
+            prefs_.last_player_folder.clear();
+            SaveAllNow();
+            RebuildFolderTree();
+        }
+        RebuildInteractiveRects();
+        header_reg_.MarkDirty();
+        player_list_reg_.MarkDirty();
+        footer_reg_.MarkDirty();
+        dirty_.MarkFull();
+        RenderFrame(true);
     }
 
     std::wstring OpenSingleFileDialog(const wchar_t* title, const wchar_t* filter_name, const wchar_t* filter_spec) {
@@ -6827,16 +7735,16 @@ private:
                             std::filesystem::path p(psz); CoTaskMemFree(psz);
                             if (audio_tags::IsCueFile(p)) {
                                 auto cts = audio_tags::ParseCueFile(p);
-                                for (auto& ct : cts) tracks_.push_back(std::move(ct));
+                                for (auto& ct : cts) source_tracks_.push_back(std::move(ct));
                             } else if (audio_tags::IsSupportedAudio(p)) {
                                 auto ats = audio_tags::ReadTracksForAudioFile(p);
-                                for (auto& at : ats) tracks_.push_back(std::move(at));
+                                for (auto& at : ats) source_tracks_.push_back(std::move(at));
                             }
                         }
                     }
                 }
                 if (folder_label_.empty()) folder_label_ = T(L"追加ファイル", L"Added Files");
-                RebuildAlbumGroups();
+                ApplySearchFilter(false);
                 player_list_reg_.MarkDirty(); footer_reg_.MarkDirty();
                 dirty_.MarkFull(); RenderFrame(true);
             }
@@ -6844,6 +7752,10 @@ private:
     }
 
     void OnDropFiles(HDROP hdrop) {
+        if (IsExternalMode() && active_) {
+            DragFinish(hdrop);
+            return;
+        }
         UINT n = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
         std::wstring first_dir;
         bool added = false;
@@ -6855,17 +7767,20 @@ private:
                 else if (audio_tags::IsCueFile(p)) {
                     auto cts = audio_tags::ParseCueFile(p);
                     if (!cts.empty()) {
-                        for (auto& ct : cts) tracks_.push_back(std::move(ct));
+                        for (auto& ct : cts) source_tracks_.push_back(std::move(ct));
                         added = true;
                     }
                 } else if (audio_tags::IsSupportedAudio(p)) {
                     auto ats = audio_tags::ReadTracksForAudioFile(p);
-                    for (auto& at : ats) tracks_.push_back(std::move(at));
+                    for (auto& at : ats) source_tracks_.push_back(std::move(at));
                     added = true;
                 }
             }
         }
         DragFinish(hdrop);
+        if (!first_dir.empty() || added) {
+            if (IsExternalMode()) external_source_mode_ = false;
+        }
         if (!first_dir.empty()) {
             SwitchTab(MainTab::Player);
             if (std::find(lib_.root_folders.begin(), lib_.root_folders.end(), first_dir) == lib_.root_folders.end()) {
@@ -6879,66 +7794,84 @@ private:
             ScanFolderAsync(first_dir);
         } else if (added) {
             SwitchTab(MainTab::Player);
-            RebuildAlbumGroups();
+            ApplySearchFilter(false);
             player_list_reg_.MarkDirty(); dirty_.MarkFull(); RenderFrame(true);
         }
     }
 
-    void ScanFolderAsync(const std::wstring& folder) {
-        if (scanning_folder_) return;
+    void ScanFolderAsync(const std::wstring& folder, bool force_rescan = false) {
+        if (folder.empty()) return;
+        const std::wstring norm = audio_tags::NormPathKey(folder);
+        if (!force_rescan && scanning_folder_ &&
+            !scanning_folder_path_.empty() &&
+            audio_tags::NormPathKey(scanning_folder_path_) == norm) {
+            return;
+        }
+        const uint64_t my_gen = scan_gen_->fetch_add(1) + 1;
         scanning_folder_ = true;
-        bool unlim = prefs_.player_unlimited_tracks;
+        scanning_folder_path_ = folder;
+
+        std::wstring label = std::filesystem::path(folder).filename().wstring();
+        if (label.empty()) label = folder;
+
+        // Instant hydration from persistent metadata cache so albums/tracks appear immediately on startup/switch
+        const bool already_showing = (viewing_playlist_idx_ < 0) &&
+                                     !loaded_folder_path_.empty() &&
+                                     (audio_tags::NormPathKey(loaded_folder_path_) == norm) &&
+                                     !source_tracks_.empty();
+        if (!already_showing) {
+            std::vector<TrackInfo> cached_tracks;
+            bool cached_hit_limit = false;
+            if (library_cache_->TryBuildFolderFromCache(folder, cached_tracks, cached_hit_limit)) {
+                source_tracks_ = std::move(cached_tracks);
+                loaded_folder_path_ = folder;
+                folder_label_ = label;
+                folder_hit_limit_ = cached_hit_limit;
+                ApplySearchFilter(true);
+                scan_has_cached_preview_ = !source_tracks_.empty();
+            } else {
+                source_tracks_.clear();
+                tracks_.clear();
+                albums_.clear();
+                artists_.clear();
+                loaded_folder_path_.clear();
+                folder_label_ = label;
+                folder_hit_limit_ = false;
+                selected_track_idx_ = -1;
+                active_album_detail_ = -1;
+                active_artist_detail_.clear();
+                scan_has_cached_preview_ = false;
+            }
+        } else {
+            scan_has_cached_preview_ = true;
+        }
+
         player_list_reg_.MarkDirty();
         SchedulePartialRedraw(player_list_reg_.rect);
+
+        bool unlim = prefs_.player_unlimited_tracks;
         HWND target = hwnd_;
-        std::thread([folder, unlim, target]() {
+        auto cache = library_cache_;
+        auto gen_ptr = scan_gen_;
+        std::wstring cache_path = library_cache_path_;
+
+        std::thread([folder, label, unlim, my_gen, target, cache, gen_ptr, cache_path]() {
             auto* res = new FolderScanResult();
-            res->folder_label = std::filesystem::path(folder).filename().wstring();
-            if (res->folder_label.empty()) res->folder_label = folder;
-            std::error_code ec;
-            auto it = std::filesystem::recursive_directory_iterator(
-                folder, std::filesystem::directory_options::skip_permission_denied, ec);
-            int max_tracks = unlim ? 100000 : 3000;
-            int max_depth = unlim ? 8 : 4;
-            std::vector<std::filesystem::path> cue_files;
-            std::vector<std::filesystem::path> audio_files;
-            for (; it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-                if (ec) { ec.clear(); continue; }
-                if (it.depth() > max_depth) { it.disable_recursion_pending(); continue; }
-                if (!it->is_regular_file(ec)) continue;
-                const auto& p = it->path();
-                if (audio_tags::IsCueFile(p)) cue_files.push_back(p);
-                else if (audio_tags::IsSupportedAudio(p)) audio_files.push_back(p);
+            res->gen = my_gen;
+            res->folder_path = folder;
+            res->folder_label = label;
+            bool cache_dirty = false;
+            int parsed_cnt = 0;
+            bool ok = cache->ScanFolderIncremental(
+                folder, unlim, gen_ptr.get(), my_gen,
+                res->tracks, res->hit_limit, cache_dirty, parsed_cnt);
+            if (!ok || gen_ptr->load(std::memory_order_relaxed) != my_gen) {
+                delete res;
+                return;
             }
-            // Parse external .cue sheets first so their backing image files are not duplicated
-            std::unordered_set<std::wstring> cue_claimed;
-            for (const auto& cp : cue_files) {
-                if (static_cast<int>(res->tracks.size()) >= max_tracks) { res->hit_limit = true; break; }
-                std::vector<std::wstring> claimed;
-                auto cts = audio_tags::ParseCueFile(cp, &claimed);
-                if (!cts.empty()) {
-                    for (const auto& cl : claimed) cue_claimed.insert(audio_tags::NormPathKey(cl));
-                    for (auto& ct : cts) {
-                        if (static_cast<int>(res->tracks.size()) >= max_tracks) { res->hit_limit = true; break; }
-                        res->tracks.push_back(std::move(ct));
-                    }
-                }
+            if (cache_dirty) {
+                cache->Save(cache_path);
             }
-            for (const auto& ap : audio_files) {
-                if (static_cast<int>(res->tracks.size()) >= max_tracks) { res->hit_limit = true; break; }
-                if (cue_claimed.count(audio_tags::NormPathKey(ap.wstring()))) continue;
-                auto ats = audio_tags::ReadTracksForAudioFile(ap);
-                for (auto& at : ats) {
-                    if (static_cast<int>(res->tracks.size()) >= max_tracks) { res->hit_limit = true; break; }
-                    res->tracks.push_back(std::move(at));
-                }
-            }
-            std::sort(res->tracks.begin(), res->tracks.end(), [](const TrackInfo& a, const TrackInfo& b) {
-                if (a.album != b.album) return a.album < b.album;
-                if (a.track_number != b.track_number) return a.track_number < b.track_number;
-                if (a.file_path != b.file_path) return a.file_path < b.file_path;
-                return a.cue_start_sec < b.cue_start_sec;
-            });
             PostMessageW(target, WM_SCAN_FOLDER_DONE, 0, reinterpret_cast<LPARAM>(res));
         }).detach();
     }
@@ -7045,7 +7978,7 @@ private:
             std::ofstream f(out_p, std::ios::binary | std::ios::trunc);
             if (f) {
                 f << "=====================================================================\n"
-                  << "Aurallis Core v2.1.0 Diagnostic Report\n"
+                  << "Aurallis Core v2.1.1 Diagnostic Report\n"
                   << "=====================================================================\n"
                   << "GPU Adapter : " << theme::WideToUtf8(adapter) << "\n"
                   << "Organic Amp : " << amp << "\n"
@@ -7120,7 +8053,8 @@ private:
 
     double EffectivePlayerPosSec() const {
         double dur = player_dur_sec_ > 0.1 ? player_dur_sec_ : (has_now_playing_ ? now_playing_track_.duration_sec : 0.0);
-        if (!player_is_playing_ || dragging_seek_ || dragging_np_seek_ || last_pos_recv_sec_ <= 0.0) {
+        if (!player_is_playing_ || dragging_seek_ || dragging_np_seek_ || last_pos_recv_sec_ <= 0.0 ||
+            state_kind_ == "reconnecting" || state_kind_ == "error" || state_kind_ == "waiting" || state_kind_ == "buffering") {
             return player_pos_sec_;
         }
         double elapsed = std::clamp(NowSec() - last_pos_recv_sec_, 0.0, 0.50);
@@ -7130,6 +8064,7 @@ private:
     }
 
     void PopulateNowPlayingTelemetry(nowplaying::FullscreenDrawState& nps) const {
+        nps.spectrum_max_khz = prefs_.spectrum_max_khz;
         const bool pre_106 = (dsp_.dsp_precision >= 106);
         const bool fir_106 = (prefs_.one_filter.find("-106bit") != std::string::npos) ||
                              (prefs_.nx_filter.find("-106bit") != std::string::npos);
@@ -7386,8 +8321,13 @@ private:
     void TogglePlayPause() {
         if (active_ && !active_player_session_) return;
         if (active_ && active_player_session_) {
-            if (player_is_playing_) { engine_->SendCommand("pause"); player_is_playing_ = false; }
-            else if (has_now_playing_) { engine_->SendCommand("resume_play"); player_is_playing_ = true; }
+            if (player_is_playing_) {
+                engine_->SendCommand("pause");
+                player_is_playing_ = false;
+                spectrum_.SoftSilence();
+                UpdateAnimTimer();
+            }
+            else if (has_now_playing_) { engine_->SendCommand("resume_play"); player_is_playing_ = true; UpdateAnimTimer(); }
             else if (!tracks_.empty()) PlayTrackAt(selected_track_idx_ >= 0 ? selected_track_idx_ : 0);
             footer_reg_.MarkDirty(); SchedulePartialRedraw(footer_reg_.rect);
             return;
@@ -7597,11 +8537,18 @@ private:
         if (active_ || close_pending_ || !engine_) return;
         if (prefs_.output == "native" && prefs_.output_driver.empty()) {
             SetStatus(T(L"開始できません", L"Cannot Start"), T(L"「詳細設定」から ASIOドライバ出力 を選択してください。", L"Select ASIO Driver Output in Settings."), "error");
+            if (player_mode) ShowPlayerToast(T(L"詳細設定 → オーディオ入出力 から ASIOドライバ出力 を選択してください。", L"Select ASIO Driver Output in Settings → Audio I/O."), {}, true);
             dirty_.MarkFull(); RenderFrame(true); return;
         }
         if (prefs_.output != "native" && prefs_.output_endpoint.empty()) {
             SetStatus(T(L"開始できません", L"Cannot Start"), T(L"「詳細設定」から WASAPI出力先 を選択してください。", L"Select WASAPI Output Device in Settings."), "error");
+            if (player_mode) ShowPlayerToast(T(L"詳細設定 → オーディオ入出力 から WASAPI出力先 を選択してください。", L"Select WASAPI Output Device in Settings → Audio I/O."), {}, true);
             dirty_.MarkFull(); RenderFrame(true); return;
+        }
+        if (player_toast_is_error_) {
+            player_toast_text_.clear();
+            player_toast_is_error_ = false;
+            KillTimer(hwnd_, kToastTimerId);
         }
         SaveAllNow();
         dsp_.WriteEngineConfig(dsp_engine_cfg_path_);
@@ -7656,6 +8603,8 @@ private:
                 ui_dirty = true;
                 if (prefs_.auto_start && !active_ && !auto_start_done_) {
                     auto_start_done_ = true;
+                    external_source_mode_ = true;
+                    if (active_tab_ == MainTab::NowPlaying || active_tab_ == MainTab::Player) active_tab_ = MainTab::Home;
                     StartSession(false, "");
                 }
             } else if (ev.kind == EngineEvent::Kind::Exited) {
@@ -7664,7 +8613,7 @@ private:
                 active_ = false; active_player_session_ = false; stopping_ = false; player_is_playing_ = false;
                 live_speed_x_ = 0.0; live_norm_gain_db_ = 0.0; live_norm_active_ = false;
                 live_input_text_.clear(); live_output_headline_.clear(); live_output_subline_.clear();
-                spectrum_.Reset();
+                spectrum_.SoftSilence();
                 if (close_pending_) { DestroyWindow(hwnd_); return; }
                 if (ev.exit_code != 0 && state_kind_ != "error") {
                     SetStatus(T(L"確認が必要", L"Attention"), T(L"エンジン終了 (code=", L"Engine exited (code=") + std::to_wstring(ev.exit_code) + L")", "error");
@@ -7680,7 +8629,11 @@ private:
                     RecordEngineLog("ERR  ", ev.text);
                     PersistEngineLastLog();
                     if (!stopping_) {
-                        SetStatus(T(L"確認が必要", L"Attention"), theme::Utf8ToWide(ev.text), "error");
+                        std::wstring detail = FormatOutputErrorHint(ev.text);
+                        SetStatus(T(L"確認が必要", L"Attention"), detail, "error");
+                        if (active_player_session_ || active_tab_ == MainTab::Player) {
+                            ShowPlayerToast(detail, {}, true);
+                        }
                         ui_dirty = true;
                     }
                 }
@@ -7828,13 +8781,22 @@ private:
             return false;
         }
         if (line.rfind("@playerr\t", 0) == 0) {
-            SetStatus(T(L"再生エラー", L"Playback Error"), theme::Utf8ToWide(line.substr(9)), "error");
+            std::wstring detail = FormatOutputErrorHint(line.substr(9));
+            SetStatus(T(L"再生エラー", L"Playback Error"), detail, "error");
+            ShowPlayerToast(detail, {}, true);
+            return true;
+        }
+        if (line.rfind("@reconnect\t", 0) == 0) {
+            std::wstring reason = theme::Utf8ToWide(line.substr(11));
+            std::wstring detail = T(L"DAC 再接続待機中: ", L"Waiting for DAC reconnection: ") + reason;
+            SetStatus(T(L"再接続待機", L"Reconnecting"), detail, "reconnecting");
+            if (active_player_session_) ShowPlayerToast(detail, {}, true);
             return true;
         }
         if (line.rfind("@bridge\t", 0) == 0) {
             std::string st = line.substr(8);
             if (st == "waiting") {
-                live_speed_x_ = 0.0; spectrum_.Reset();
+                live_speed_x_ = 0.0; spectrum_.SoftSilence(); UpdateAnimTimer();
                 SetStatus(T(L"入力待機", L"Standby"),
                           active_player_session_ ? T(L"PLAYER 画面から曲を選んで再生してください。", L"Select a track in PLAYER.")
                                                  : T(L"プレーヤー出力で「Aurallis Core」を選び再生してください。", L"Waiting for audio stream…"), "waiting");
@@ -7846,7 +8808,7 @@ private:
                 SetStatus(T(L"出力中", L"Playing"), T(L"リアルタイム高精細変換が稼働しています。", L"Real-time high-precision audio active."), "playing");
                 return true;
             } else if (st == "reconnecting") {
-                spectrum_.Reset();
+                spectrum_.SoftSilence(); UpdateAnimTimer();
                 SetStatus(T(L"再接続待機", L"Reconnecting"), T(L"DAC 再接続を待機しています…", L"Waiting for DAC reconnection…"), "reconnecting");
                 return true;
             }
@@ -7909,7 +8871,7 @@ private:
         bool transitioning = (tab_anim_t_ < 1.0f);
         bool scrolling = AnyScrollerActive();
         bool need_spec = active_ || spectrum_.HasEnergy();
-        bool need_np = now_playing_open_ && (player_is_playing_ || np_lyrics_animating_ || (np_show_spectrum_ && need_spec));
+        bool need_np = now_playing_open_ && (player_is_playing_ || np_lyrics_animating_ || ((np_show_spectrum_ || np_show_vu_) && need_spec));
         bool need = transitioning || scrolling || need_spec || need_np;
         if (need && !anim_timer_on_) {
             anim_timer_on_ = true;
@@ -8044,7 +9006,8 @@ private:
 
                     if (!dragging_np_scrollbar_ && !np_lyrics_scroller_.active && now >= np_lyrics_manual_until_) {
                         auto sb = GetActiveNpScrollbar();
-                        float target_y = std::clamp(act * nowplaying::kLyricRowH, 0.0f, sb.max_scroll);
+                        float row_h = nowplaying::ComputeLyricRowH(prefs_.LyricsFontScale());
+                        float target_y = std::clamp(act * row_h, 0.0f, sb.max_scroll);
                         float diff = target_y - np_lyrics_scroll_y_;
                         if (std::fabs(diff) > 0.12f) {
                             float ease = 1.0f - std::exp(-dt * 9.5f);
@@ -8059,7 +9022,7 @@ private:
                 }
             }
             bool spec_step = spectrum_.Step(now, dt);
-            if ((np_show_spectrum_ && (spec_step || active_)) || player_is_playing_ || active_) {
+            if (((np_show_spectrum_ || np_show_vu_) && (spec_step || active_)) || player_is_playing_ || active_) {
                 np_dirty = true;
             }
             if (np_dirty) {
@@ -8102,8 +9065,27 @@ private:
     }
 
     void AutoSelectDeviceIfEmpty() {
-        if (prefs_.output == "native" && prefs_.output_driver.empty() && !catalog_.drivers.empty()) prefs_.output_driver = catalog_.drivers[0].value;
-        if (prefs_.output != "native" && prefs_.output_endpoint.empty() && !catalog_.endpoints.empty()) prefs_.output_endpoint = catalog_.endpoints[0].value;
+        if (prefs_.output == "native" && prefs_.output_driver.empty() && !catalog_.drivers.empty()) {
+            // Prefer dedicated hardware DAC ASIO drivers over onboard/generic wrappers when available
+            auto is_generic_asio = [](const std::string& name) -> bool {
+                std::string lo = name;
+                for (auto& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                return lo.find("realtek") != std::string::npos ||
+                       lo.find("asio4all") != std::string::npos ||
+                       lo.find("fl studio") != std::string::npos ||
+                       lo.find("voicemeeter") != std::string::npos ||
+                       lo.find("steinberg built-in") != std::string::npos ||
+                       lo.find("generic low latency") != std::string::npos;
+            };
+            std::string picked = catalog_.drivers[0].value;
+            for (const auto& d : catalog_.drivers) {
+                if (!is_generic_asio(d.value)) { picked = d.value; break; }
+            }
+            prefs_.output_driver = std::move(picked);
+        }
+        if (prefs_.output != "native" && prefs_.output_endpoint.empty() && !catalog_.endpoints.empty()) {
+            prefs_.output_endpoint = catalog_.endpoints[0].value;
+        }
     }
 
     void UpdateEnvPollTimer() {
@@ -8135,8 +9117,13 @@ private:
         if (active_) return;
         registered_ = EngineBridge::IsAsioDriverRegistered();
         busy_asio_ = (prefs_.input == "asio") && EngineBridge::IsAsioInUse();
-        if (busy_asio_) SetStatus(T(L"ドライバ使用中", L"Driver Busy"), T(L"既存プレーヤーを停止してから開始してください。", L"Stop existing player first."), "error");
-        else SetStatus(T(L"停止中", L"Stopped"), T(L"設定は自動保存 · ライブラリまたは左下のボタンから再生開始", L"Auto-saved · Start from Library or bottom-left button"), "idle");
+        if (busy_asio_) {
+            SetStatus(T(L"ドライバ使用中", L"Driver Busy"), T(L"既存プレーヤーを停止してから開始してください。", L"Stop existing player first."), "error");
+        } else if (IsExternalMode()) {
+            SetStatus(T(L"停止中", L"Stopped"), T(L"設定は自動保存 · 左上の「外部入力を開始」から開始", L"Auto-saved · Click 'Start External Input' at top-left"), "idle");
+        } else {
+            SetStatus(T(L"停止中", L"Stopped"), T(L"設定は自動保存 · ライブラリから曲を選んで再生開始", L"Auto-saved · Select a track in Library to play"), "idle");
+        }
         UpdateEnvPollTimer();
     }
 
@@ -8176,7 +9163,11 @@ private:
     }
 
     // Paths & Configs (stored in %LOCALAPPDATA%\AurallisCore\*.ini)
-    std::wstring app_dir_, config_dir_, config_path_, dsp_path_, dsp_engine_cfg_path_, player_lib_path_;
+    std::wstring app_dir_, config_dir_, config_path_, dsp_path_, dsp_engine_cfg_path_, player_lib_path_, library_cache_path_;
+    std::shared_ptr<audio_tags::LibraryMetadataCache> library_cache_;
+    std::shared_ptr<std::atomic<uint64_t>> scan_gen_;
+    std::shared_ptr<std::atomic<uint64_t>> search_idx_gen_;
+    bool indexing_search_folders_ = false;
     Preferences prefs_;
     PreDspSettings dsp_;
     audio_tags::PlayerLibraryData lib_;
@@ -8224,6 +9215,8 @@ private:
     D2D1_RECT_F player_art_rect_{}, player_seek_rect_{};
     D2D1_RECT_F player_prev_rect_{}, player_play_rect_{}, player_stop_rect_{}, player_next_rect_{}, player_shuffle_rect_{}, player_repeat_rect_{}, player_deck_fav_rect_{};
     D2D1_RECT_F pl_view_albums_rect_{}, pl_view_tracks_rect_{}, pl_view_artists_rect_{}, pl_back_rect_{}, player_add_files_rect_{}, pl_fav_add_rect_{}, player_list_view_rect_{};
+    D2D1_RECT_F search_bar_rect_{}, search_input_rect_{}, search_clear_rect_{}, search_go_rect_{}, search_all_folders_rect_{};
+    D2D1_RECT_F search_scope_rects_[5]{};
     D2D1_RECT_F pl_trk_up_rect_{}, pl_trk_dn_rect_{}, pl_trk_rm_rect_{}, pl_undo_rect_{};
     D2D1_RECT_F pl_zoom_out_rect_{}, pl_zoom_in_rect_{};
     D2D1_RECT_F set_sub_seg_rect_{}, set_sub0_rect_{}, set_sub1_rect_{}, set_guide_rect_{}, set_driver_rect_{}, set_diag_rect_{}, set_rescan_rect_{};
@@ -8283,6 +9276,7 @@ private:
     nowplaying::FullscreenLayout np_layout_{};
     bool now_playing_open_ = false;
     bool np_show_spectrum_ = false;
+    bool np_show_vu_ = false;
     bool np_show_detail_ = false;
     bool np_lyrics_animating_ = false;
     bool hover_np_scrollbar_ = false, dragging_np_scrollbar_ = false;
@@ -8359,6 +9353,7 @@ private:
     bool live_norm_active_ = false;
 
     // Player Library State
+    std::vector<TrackInfo> source_tracks_;
     std::vector<TrackInfo> tracks_;
     std::vector<TrackInfo> play_queue_;
     int play_queue_idx_ = -1;
@@ -8378,14 +9373,18 @@ private:
     std::vector<std::wstring> pending_pl_paths_;
     std::wstring pending_pl_label_;
     std::wstring player_toast_text_;
+    bool player_toast_is_error_ = false;
     std::vector<std::wstring> toast_undo_tracks_;
     std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap>> thumb_cache_;
     std::deque<std::wstring> thumb_cache_order_;
     uint64_t thumb_cache_epoch_ = 0;
     AsyncThumbLoader thumb_loader_;
     FramePacer frame_pacer_;
-    std::wstring folder_label_, active_artist_detail_;
-    bool scanning_folder_ = false, folder_hit_limit_ = false, player_is_playing_ = false, shuffle_ = false;
+    std::wstring folder_label_, active_artist_detail_, loaded_folder_path_, scanning_folder_path_;
+    std::wstring search_query_, ime_comp_str_;
+    int search_scope_ = 0; // 0=All, 1=Title, 2=Artist, 3=Album, 4=Folder
+    bool search_focused_ = false, search_expanded_ = false, search_active_ = false, search_select_all_ = false, search_all_folders_ = true;
+    bool scanning_folder_ = false, scan_has_cached_preview_ = false, folder_hit_limit_ = false, player_is_playing_ = false, shuffle_ = false;
     int selected_track_idx_ = -1, playing_track_idx_ = -1, active_album_detail_ = -1, auto_open_album_idx_ = -1;
     int selected_folder_idx_ = -1, selected_playlist_idx_ = 0, viewing_playlist_idx_ = -1, repeat_mode_ = 0;
     double player_pos_sec_ = 0.0, player_dur_sec_ = 0.0;
@@ -8422,8 +9421,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     int force_album = -1;
     int force_now_playing = -1;
     bool force_np_spec = false;
+    bool force_np_vu = false;
     bool force_np_detail = false;
     bool force_lb = false;
+    bool force_ext_mode = false;
+    bool force_search_expand = false;
     std::wstring force_folder;
     if (cmdLine && cmdLine[0]) {
         std::wstring cl(cmdLine);
@@ -8434,6 +9436,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
         if (cl.find(L"--nowplaying-queue") != std::wstring::npos) force_now_playing = 1;
         else if (cl.find(L"--nowplaying") != std::wstring::npos) force_now_playing = 0;
         if (cl.find(L"--nowplaying-spec") != std::wstring::npos) force_np_spec = true;
+        if (cl.find(L"--nowplaying-vu") != std::wstring::npos) force_np_vu = true;
         if (cl.find(L"--nowplaying-detail") != std::wstring::npos) force_np_detail = true;
         if (cl.find(L"--light") != std::wstring::npos) force_light = 1;
         else if (cl.find(L"--dark") != std::wstring::npos) force_light = 0;
@@ -8441,6 +9444,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
         else if (cl.find(L"--view tracks") != std::wstring::npos) force_view = 1;
         else if (cl.find(L"--view artists") != std::wstring::npos) force_view = 2;
         if (cl.find(L"--loopback-ui") != std::wstring::npos) force_lb = true;
+        if (cl.find(L"--ext-mode") != std::wstring::npos) force_ext_mode = true;
+        if (cl.find(L"--search-expand") != std::wstring::npos) force_search_expand = true;
         if (auto p = cl.find(L"--album "); p != std::wstring::npos) {
             try { force_album = std::stoi(cl.substr(p + 8)); } catch (...) {}
         }
@@ -8454,7 +9459,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     int code = 0;
     {
         AurallisNextApp app(GetExeDirectory());
-        if (app.CreateAndShow(hInst, initial_tab, initial_subtab, force_light, force_view, force_folder, force_album, force_lb, force_now_playing, force_np_spec, force_np_detail)) code = app.RunMessageLoop();
+        if (app.CreateAndShow(hInst, initial_tab, initial_subtab, force_light, force_view, force_folder, force_album, force_lb, force_now_playing, force_np_spec, force_np_detail, force_ext_mode, force_search_expand, force_np_vu)) code = app.RunMessageLoop();
         else code = 1;
     }
 

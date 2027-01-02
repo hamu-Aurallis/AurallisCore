@@ -26,7 +26,7 @@ enum class MsIcon {
     PlayCircle, LibraryMusic, Equalizer, Tune, Settings,
     Cable, Memory, Palette, Info, MenuBook, CheckCircle,
     Description, Refresh, Folder, CreateNewFolder, Delete,
-    Lyrics, QueueMusic, ExpandMore, CloudDone, ZoomOut, ZoomIn, Add, GraphicEq
+    Lyrics, QueueMusic, ExpandMore, CloudDone, ZoomOut, ZoomIn, Add, GraphicEq, VuMeter, Search, Close
 };
 
 // Shared rounded cap/join stroke style for crisp Material Symbols Rounded geometry
@@ -229,6 +229,40 @@ inline void DrawMsIcon(GpuContext& gpu, ID2D1DeviceContext* ctx, float cx, float
             ctx->DrawLine(pt(12.0f, 4.4f), pt(12.0f, 19.6f), br, sw * 1.18f, ss);
             ctx->DrawLine(pt(15.8f, 7.2f), pt(15.8f, 16.8f), br, sw * 1.18f, ss);
             ctx->DrawLine(pt(19.5f, 10.2f), pt(19.5f, 13.8f), br, sw * 1.18f, ss);
+            break;
+        case MsIcon::VuMeter: {
+            // Material Symbols `speed` / analog VU dial arc + needle + pivot
+            ComPtr<ID2D1Factory> fac;
+            ctx->GetFactory(fac.GetAddressOf());
+            if (fac) {
+                ComPtr<ID2D1PathGeometry> geo;
+                if (SUCCEEDED(fac->CreatePathGeometry(geo.GetAddressOf()))) {
+                    ComPtr<ID2D1GeometrySink> sink;
+                    if (SUCCEEDED(geo->Open(sink.GetAddressOf()))) {
+                        float rx = 8.4f * k, ry = 8.4f * k;
+                        D2D1_POINT_2F c = pt(12.0f, 16.4f);
+                        float a0 = -kPi * 0.88f, a1 = -kPi * 0.12f;
+                        sink->BeginFigure(D2D1::Point2F(c.x + std::cos(a0) * rx, c.y + std::sin(a0) * ry), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink->AddArc(D2D1::ArcSegment(
+                            D2D1::Point2F(c.x + std::cos(a1) * rx, c.y + std::sin(a1) * ry),
+                            D2D1::SizeF(rx, ry), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                        sink->Close();
+                        ctx->DrawGeometry(geo.Get(), br, sw, ss);
+                    }
+                }
+            }
+            ctx->DrawLine(pt(12.0f, 16.4f), pt(16.0f, 10.6f), br, sw, ss);
+            ctx->FillEllipse(D2D1::Ellipse(pt(12.0f, 16.4f), 1.6f * k, 1.6f * k), br);
+            break;
+        }
+        case MsIcon::Search:
+            ctx->DrawEllipse(D2D1::Ellipse(pt(10.6f, 10.6f), 6.2f * k, 6.2f * k), br, sw, ss);
+            ctx->DrawLine(pt(15.3f, 15.3f), pt(19.8f, 19.8f), br, sw * 1.08f, ss);
+            break;
+        case MsIcon::Close:
+            ctx->DrawLine(pt(6.2f, 6.2f), pt(17.8f, 17.8f), br, sw, ss);
+            ctx->DrawLine(pt(17.8f, 6.2f), pt(6.2f, 17.8f), br, sw, ss);
             break;
     }
 }
@@ -1081,7 +1115,7 @@ inline void DrawRotaryVolumeDial(GpuContext& gpu, ID2D1DeviceContext* ctx, D2D1_
 
 // Recessed Dark Obsidian OLED 32-Band FFT Spectrum + L/R Semantic VU Meters
 inline void DrawSpectrumOled(GpuContext& gpu, ID2D1DeviceContext* ctx, const D2D1_RECT_F& r,
-                             const SpectrumState& spec, const std::string& state_kind, bool compact = false) {
+                             const SpectrumState& spec, const std::string& state_kind, bool compact = false, int max_khz = 20) {
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), 12.0f, 12.0f);
     ctx->FillRoundedRectangle(rr, gpu.Solid(theme::BgOled));
     ctx->DrawRoundedRectangle(rr, gpu.Solid(Rgba(255, 255, 255, 0.055f)), 0.9f);
@@ -1090,9 +1124,13 @@ inline void DrawSpectrumOled(GpuContext& gpu, ID2D1DeviceContext* ctx, const D2D
     float h = theme::RectH(r);
     if (w < 80.0f || h < 50.0f) return;
 
+    const bool wide50 = (max_khz >= 50);
     float pad = compact ? 10.0f : 14.0f;
     float header_h = compact ? 18.0f : 22.0f;
-    gpu.DrawTextEllipsis(compact ? L"32-BAND FFT" : L"SPECTRUM · 32-BAND FFT", gpu.Fonts().mono_small.Get(),
+    std::wstring hdr_lbl = wide50
+        ? (compact ? L"32-BAND · 50kHz" : L"SPECTRUM · 32-BAND FFT · 50kHz")
+        : (compact ? L"32-BAND FFT" : L"SPECTRUM · 32-BAND FFT");
+    gpu.DrawTextEllipsis(hdr_lbl, gpu.Fonts().mono_small.Get(),
                          D2D1::RectF(r.left + pad, r.top + 6.0f, r.right - 144.0f, r.top + header_h + 2.0f),
                          theme::TextOnOledMuted);
 
@@ -1174,15 +1212,38 @@ inline void DrawSpectrumOled(GpuContext& gpu, ID2D1DeviceContext* ctx, const D2D
         }
     }
 
-    static const std::pair<float, const wchar_t*> kFreqs[] = {
-        { 0.03f, L"31" }, { 0.20f, L"125" }, { 0.40f, L"500" },
-        { 0.60f, L"2k" }, { 0.80f, L"8k" },  { 0.96f, L"16k" }
+    auto freq_to_norm = [&](double hz) -> float {
+        if (wide50) {
+            constexpr double split_frac = 21.0 / 32.0; // Left 2/3: 24 Hz..20 kHz, Right 1/3: 20 kHz..50 kHz
+            if (hz <= 20000.0) {
+                return static_cast<float>(split_frac * std::log(hz / 24.0) / std::log(20000.0 / 24.0));
+            }
+            return static_cast<float>(split_frac + (1.0 - split_frac) * std::log(hz / 20000.0) / std::log(50000.0 / 20000.0));
+        }
+        return static_cast<float>(std::log(hz / 24.0) / std::log(20000.0 / 24.0));
     };
-    for (auto [fx, lbl] : kFreqs) {
-        float lx = plot_l + fx * plot_w - 16.0f;
-        gpu.DrawTextEllipsis(lbl, gpu.Fonts().mono_small.Get(),
-                             D2D1::RectF(lx, plot_b + 2.0f, lx + 32.0f, r.bottom - 2.0f),
-                             theme::TextOnOledMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    auto draw_freq_ticks = [&](std::initializer_list<std::pair<double, const wchar_t*>> ticks) {
+        for (auto [hz, lbl] : ticks) {
+            float fx = std::clamp(freq_to_norm(hz), 0.025f, 0.975f);
+            float lx = plot_l + fx * plot_w - 16.0f;
+            gpu.DrawTextEllipsis(lbl, gpu.Fonts().mono_small.Get(),
+                                 D2D1::RectF(lx, plot_b + 2.0f, lx + 32.0f, r.bottom - 2.0f),
+                                 theme::TextOnOledMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+    };
+    if (wide50) {
+        if (plot_w >= 340.0f) {
+            draw_freq_ticks({ { 31.0, L"31" }, { 125.0, L"125" }, { 500.0, L"500" },
+                              { 2000.0, L"2k" }, { 8000.0, L"8k" }, { 20000.0, L"20k" },
+                              { 30000.0, L"30k" }, { 50000.0, L"50k" } });
+        } else {
+            draw_freq_ticks({ { 31.0, L"31" }, { 250.0, L"250" }, { 2000.0, L"2k" },
+                              { 20000.0, L"20k" }, { 35000.0, L"35k" }, { 50000.0, L"50k" } });
+        }
+    } else {
+        draw_freq_ticks({ { 31.0, L"31" }, { 125.0, L"125" }, { 500.0, L"500" },
+                          { 2000.0, L"2k" }, { 8000.0, L"8k" }, { 20000.0, L"20k" } });
     }
 
     // Semantic Stereo L / R VU bars (Emerald safe -> Amber warn -> CoralRed clip)
@@ -1225,6 +1286,239 @@ inline void DrawSpectrumOled(GpuContext& gpu, ID2D1DeviceContext* ctx, const D2D
     };
     draw_vu(vu_x0, spec.VuL(), spec.PeakL(), hot_l, L"L");
     draw_vu(vu_x0 + single_w + bar_gap, spec.VuR(), spec.PeakR(), hot_r, L"R");
+}
+
+// =========================================================================
+// Precision Twin Analog VU Meter (Design A: Obsidian Dark / Warm Ivory Dial)
+// =========================================================================
+inline float VuDbToScaleNorm(float db) {
+    if (db <= -120.0f) return 0.0f;
+    float lin = std::pow(10.0f, db / 20.0f);
+    return std::clamp(std::pow(lin / 1.4125375f, 0.52f), 0.0f, 1.0f);
+}
+
+inline void DrawSingleAnalogVuMeter(GpuContext& gpu, ID2D1DeviceContext* ctx, const D2D1_RECT_F& r,
+                                    const wchar_t* ch_label, float vu_pos, float hold_pos, float clip_glow, bool warm_dial) {
+    float w = theme::RectW(r);
+    float h = theme::RectH(r);
+    if (w < 60.0f || h < 50.0f) return;
+
+    D2D1_ROUNDED_RECT outer_rr = D2D1::RoundedRect(
+        D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), 9.0f, 9.0f);
+
+    // Dial face radial gradient (Obsidian Dark vs Warm Champagne Ivory)
+    ComPtr<ID2D1RadialGradientBrush> face_grad;
+    {
+        D2D1_GRADIENT_STOP stops[3] = {
+            { 0.00f, warm_dial ? Rgba(255, 244, 220) : Rgba(27, 25, 22) },
+            { 0.55f, warm_dial ? Rgba(239, 224, 190) : Rgba(17, 17, 20) },
+            { 1.00f, warm_dial ? Rgba(206, 188, 148) : Rgba(8, 8, 10) }
+        };
+        ComPtr<ID2D1GradientStopCollection> coll;
+        if (SUCCEEDED(ctx->CreateGradientStopCollection(stops, 3, coll.GetAddressOf()))) {
+            ctx->CreateRadialGradientBrush(
+                D2D1::RadialGradientBrushProperties(
+                    D2D1::Point2F(r.left + w * 0.5f, r.top + h * (warm_dial ? 0.92f : 1.05f)),
+                    D2D1::Point2F(0, 0), std::max(w, h) * 0.85f, std::max(w, h) * 0.85f),
+                coll.Get(), face_grad.GetAddressOf());
+        }
+    }
+    ctx->FillRoundedRectangle(outer_rr, face_grad ? static_cast<ID2D1Brush*>(face_grad.Get())
+                                                  : static_cast<ID2D1Brush*>(gpu.Solid(warm_dial ? Rgba(239, 224, 190) : Rgba(14, 14, 17))));
+
+    // Clip all interior details to the rounded dial window
+    ComPtr<ID2D1Factory> fac;
+    ctx->GetFactory(fac.GetAddressOf());
+    ComPtr<ID2D1RoundedRectangleGeometry> clip_geo;
+    bool pushed_layer = false;
+    if (fac && SUCCEEDED(fac->CreateRoundedRectangleGeometry(
+            D2D1::RoundedRect(D2D1::RectF(r.left + 1.0f, r.top + 1.0f, r.right - 1.0f, r.bottom - 1.0f), 8.5f, 8.5f),
+            clip_geo.GetAddressOf()))) {
+        ctx->PushLayer(D2D1::LayerParameters(r, clip_geo.Get()), nullptr);
+        pushed_layer = true;
+    } else {
+        ctx->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+
+    // Subtle warm top instrument lamp glow in Obsidian Dark mode
+    if (!warm_dial) {
+        ComPtr<ID2D1RadialGradientBrush> lamp;
+        D2D1_GRADIENT_STOP ls[2] = {
+            { 0.0f, Rgba(214, 180, 108, 0.12f) },
+            { 1.0f, Rgba(214, 180, 108, 0.00f) }
+        };
+        ComPtr<ID2D1GradientStopCollection> coll;
+        if (SUCCEEDED(ctx->CreateGradientStopCollection(ls, 2, coll.GetAddressOf()))) {
+            ctx->CreateRadialGradientBrush(
+                D2D1::RadialGradientBrushProperties(D2D1::Point2F(r.left + w * 0.5f, r.top),
+                                                    D2D1::Point2F(0, 0), w * 0.72f, h * 0.78f),
+                coll.Get(), lamp.GetAddressOf());
+        }
+        if (lamp) ctx->FillRectangle(r, lamp.Get());
+    }
+
+    // Pivot sits below dial bottom so the arc sweeps gracefully across the window
+    float cx = r.left + w * 0.5f;
+    float radius = std::min(w * 0.55f, h * 1.14f);
+    float cy = r.top + h * 0.94f + radius * 0.38f;
+    float a_start = -kPi * 0.5f - 0.66f;
+    float a_end   = -kPi * 0.5f + 0.66f;
+    float a_zero  = a_start + (a_end - a_start) * VuDbToScaleNorm(0.0f);
+
+    D2D1_COLOR_F ink_main   = warm_dial ? Rgba(38, 32, 24) : Rgba(232, 228, 220);
+    D2D1_COLOR_F ink_muted  = warm_dial ? Rgba(46, 38, 28, 0.62f) : Rgba(182, 178, 170, 0.56f);
+    D2D1_COLOR_F red_zone   = warm_dial ? Rgba(201, 56, 56) : Rgba(240, 82, 82);
+    D2D1_COLOR_F gold_acc   = warm_dial ? Rgba(152, 114, 40) : Rgba(214, 180, 108);
+
+    auto draw_arc = [&](float rad, float a0, float a1, const D2D1_COLOR_F& col, float stroke_w) {
+        if (!fac || a1 <= a0 + 0.002f) return;
+        ComPtr<ID2D1PathGeometry> geo;
+        if (FAILED(fac->CreatePathGeometry(geo.GetAddressOf()))) return;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(geo->Open(sink.GetAddressOf()))) return;
+        D2D1_POINT_2F p0 = D2D1::Point2F(cx + std::cos(a0) * rad, cy + std::sin(a0) * rad);
+        D2D1_POINT_2F p1 = D2D1::Point2F(cx + std::cos(a1) * rad, cy + std::sin(a1) * rad);
+        sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink->AddArc(D2D1::ArcSegment(p1, D2D1::SizeF(rad, rad), 0.0f,
+                                      D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        sink->Close();
+        ctx->DrawGeometry(geo.Get(), gpu.Solid(col), stroke_w);
+    };
+
+    // Main scale arc (-20..0) + Red zone (0..+3) + Fine inner hairline arc
+    draw_arc(radius, a_start, a_zero, warm_dial ? Rgba(40, 32, 22, 0.48f) : Rgba(232, 228, 220, 0.36f), 1.3f);
+    draw_arc(radius, a_zero, a_end, red_zone, 2.6f);
+    draw_arc(radius - std::max(3.5f, h * 0.044f), a_start, a_zero,
+             warm_dial ? Rgba(40, 32, 22, 0.18f) : Rgba(214, 180, 108, 0.20f), 0.8f);
+
+    // Graduated ticks & numeric labels
+    struct VuMark { float db; const wchar_t* lbl; bool major; };
+    static constexpr VuMark kMarks[] = {
+        { -20.0f, L"20", true }, { -10.0f, L"10", true }, { -7.0f, L"7", true },
+        { -5.0f,  L"5",  true }, { -3.0f,  L"3",  true }, { -2.0f, L"",  false },
+        { -1.0f,  L"",   false }, { 0.0f,  L"0",  true }, { 1.0f,  L"",  false },
+        { 2.0f,   L"",   false }, { 3.0f,  L"+3", true }
+    };
+    D2D1_MATRIX_3X2_F saved_xf{};
+    ctx->GetTransform(&saved_xf);
+    float lbl_scale = std::clamp(h / 118.0f, 0.72f, 0.96f);
+
+    for (const auto& m : kMarks) {
+        float a = a_start + (a_end - a_start) * VuDbToScaleNorm(m.db);
+        bool is_red = (m.db > 0.0f);
+        float tlen = m.major ? std::max(5.5f, h * 0.072f) : std::max(3.2f, h * 0.042f);
+        float r0 = radius - 0.8f;
+        float r1 = radius + tlen;
+        D2D1_COLOR_F tcol = is_red ? red_zone : (std::fabs(m.db) < 0.1f ? gold_acc : ink_main);
+        ctx->DrawLine(D2D1::Point2F(cx + std::cos(a) * r0, cy + std::sin(a) * r0),
+                      D2D1::Point2F(cx + std::cos(a) * r1, cy + std::sin(a) * r1),
+                      gpu.Solid(tcol), m.major ? 1.3f : 0.85f);
+
+        if (m.lbl[0] != L'\0' && (w >= 145.0f || std::fabs(m.db + 5.0f) > 0.2f)) {
+            float rt = radius + tlen + std::max(6.8f, h * 0.082f);
+            float lx = cx + std::cos(a) * rt;
+            float ly = cy + std::sin(a) * rt;
+            D2D1_COLOR_F lcol = is_red ? red_zone : (std::fabs(m.db) < 0.1f ? gold_acc : ink_muted);
+            ctx->SetTransform(D2D1::Matrix3x2F::Scale(lbl_scale, lbl_scale, D2D1::Point2F(lx, ly)) * saved_xf);
+            gpu.DrawTextEllipsis(m.lbl, gpu.Fonts().mono_small.Get(),
+                                 D2D1::RectF(lx - 14.0f, ly - 7.0f, lx + 14.0f, ly + 7.0f),
+                                 lcol, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            ctx->SetTransform(saved_xf);
+        }
+    }
+
+    // Center VU stamp & top-left channel label
+    gpu.DrawTextEllipsis(L"VU", gpu.Fonts().card_title.Get(),
+                         D2D1::RectF(cx - 26.0f, r.top + h * 0.56f, cx + 26.0f, r.top + h * 0.78f),
+                         warm_dial ? Rgba(38, 32, 24, 0.68f) : Rgba(214, 180, 108, 0.62f),
+                         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    gpu.DrawTextEllipsis(ch_label, gpu.Fonts().mono_small.Get(),
+                         D2D1::RectF(r.left + 8.0f, r.top + 5.0f, r.left + 58.0f, r.top + 19.0f),
+                         ink_muted);
+
+    // Top-right Peak LED indicator
+    D2D1_POINT_2F led_c = D2D1::Point2F(r.right - 12.0f, r.top + 11.5f);
+    if (clip_glow > 0.04f) {
+        ctx->FillEllipse(D2D1::Ellipse(led_c, 6.0f, 6.0f),
+                         gpu.Solid(Rgba(240, 82, 82, 0.28f * clip_glow)));
+        ctx->FillEllipse(D2D1::Ellipse(led_c, 2.9f, 2.9f),
+                         gpu.Solid(Rgba(240, 82, 82, 0.45f + 0.55f * clip_glow)));
+    } else {
+        ctx->FillEllipse(D2D1::Ellipse(led_c, 2.7f, 2.7f),
+                         gpu.Solid(warm_dial ? Rgba(40, 32, 22, 0.16f) : Rgba(255, 255, 255, 0.13f)));
+    }
+
+    // Subtle Peak-Hold marker dot on inner arc
+    const float zero_pos = VuDbToScaleNorm(0.0f);
+    if (hold_pos > 0.04f) {
+        float ah = a_start + (a_end - a_start) * std::clamp(hold_pos, 0.0f, 1.0f);
+        float hr = radius - 3.6f;
+        ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + std::cos(ah) * hr, cy + std::sin(ah) * hr), 2.0f, 2.0f),
+                         gpu.Solid(hold_pos > zero_pos ? red_zone : gold_acc));
+    }
+
+    // Damped Precision Needle + Soft Cast Shadow (smooth continuous angle 0.0 .. 1.0)
+    float clamped_pos = std::clamp(vu_pos, 0.0f, 1.0f);
+    float ang = a_start + (a_end - a_start) * clamped_pos;
+    float tip_r = radius + std::max(4.5f, h * 0.052f);
+    float base_r = radius * 0.42f;
+    D2D1_POINT_2F nb = D2D1::Point2F(cx + std::cos(ang) * base_r, cy + std::sin(ang) * base_r);
+    D2D1_POINT_2F nt = D2D1::Point2F(cx + std::cos(ang) * tip_r,  cy + std::sin(ang) * tip_r);
+    auto round_ss = MakeRoundStroke(ctx);
+
+    ctx->DrawLine(D2D1::Point2F(nb.x + 1.8f, nb.y + 2.2f), D2D1::Point2F(nt.x + 1.8f, nt.y + 2.2f),
+                  gpu.Solid(Rgba(0, 0, 0, 0.28f)), 2.0f, round_ss.Get());
+    D2D1_COLOR_F ncol = warm_dial ? Rgba(30, 26, 22) : (clamped_pos > zero_pos + 0.015f ? Rgba(248, 113, 113) : Rgba(243, 220, 155));
+    ctx->DrawLine(nb, nt, gpu.Solid(ncol), 1.65f, round_ss.Get());
+
+    // Lower pivot shroud cap
+    float cap_r = std::max(15.0f, h * 0.20f);
+    D2D1_POINT_2F cap_c = D2D1::Point2F(cx, r.bottom + 8.0f);
+    ctx->FillEllipse(D2D1::Ellipse(cap_c, cap_r, cap_r), gpu.Solid(warm_dial ? Rgba(34, 30, 26) : Rgba(25, 25, 30)));
+    ctx->DrawEllipse(D2D1::Ellipse(cap_c, cap_r, cap_r), gpu.Solid(Rgba(214, 180, 108, 0.24f)), 0.9f);
+
+    // Top-edge glass reflection sheen
+    ComPtr<ID2D1LinearGradientBrush> glass;
+    {
+        D2D1_GRADIENT_STOP gs[2] = {
+            { 0.0f, Rgba(255, 255, 255, warm_dial ? 0.26f : 0.055f) },
+            { 1.0f, Rgba(255, 255, 255, 0.0f) }
+        };
+        ComPtr<ID2D1GradientStopCollection> coll;
+        if (SUCCEEDED(ctx->CreateGradientStopCollection(gs, 2, coll.GetAddressOf()))) {
+            ctx->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.left, r.top + h * 0.36f)),
+                coll.Get(), glass.GetAddressOf());
+        }
+    }
+    if (glass) ctx->FillRectangle(D2D1::RectF(r.left, r.top, r.right, r.top + h * 0.36f), glass.Get());
+
+    if (pushed_layer) ctx->PopLayer();
+    else ctx->PopAxisAlignedClip();
+
+    // Crisp outer dial bezel hairline
+    ctx->DrawRoundedRectangle(outer_rr,
+                              gpu.Solid(warm_dial ? Rgba(90, 68, 36, 0.36f) : Rgba(255, 255, 255, 0.075f)), 1.0f);
+}
+
+inline void DrawAnalogVuMeterPair(GpuContext& gpu, ID2D1DeviceContext* ctx, const D2D1_RECT_F& r,
+                                  const SpectrumState& spec, bool warm_dial) {
+    D2D1_ROUNDED_RECT dock_rr = D2D1::RoundedRect(
+        D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), 12.0f, 12.0f);
+    bool light_housing = theme::IsLightMode() && warm_dial;
+    ctx->FillRoundedRectangle(dock_rr, gpu.Solid(light_housing ? Rgba(238, 243, 250, 0.84f) : theme::BgOled));
+    ctx->DrawRoundedRectangle(dock_rr, gpu.Solid(light_housing ? Rgba(20, 32, 52, 0.11f) : Rgba(255, 255, 255, 0.06f)), 0.9f);
+
+    float pad = 7.0f;
+    float gap = 8.0f;
+    float avail_w = theme::RectW(r) - pad * 2.0f - gap;
+    if (avail_w < 120.0f || theme::RectH(r) < 60.0f) return;
+    float mw = avail_w * 0.5f;
+    D2D1_RECT_F lr = D2D1::RectF(r.left + pad, r.top + pad, r.left + pad + mw, r.bottom - pad);
+    D2D1_RECT_F rr = D2D1::RectF(lr.right + gap, r.top + pad, r.right - pad, r.bottom - pad);
+    DrawSingleAnalogVuMeter(gpu, ctx, lr, L"LEFT",  spec.AnalogVuPosL(), spec.AnalogVuHoldPosL(), spec.AnalogVuClipGlowL(), warm_dial);
+    DrawSingleAnalogVuMeter(gpu, ctx, rr, L"RIGHT", spec.AnalogVuPosR(), spec.AnalogVuHoldPosR(), spec.AnalogVuClipGlowR(), warm_dial);
 }
 
 inline void DrawSeekBar(GpuContext& gpu, ID2D1DeviceContext* ctx, const D2D1_RECT_F& r,
@@ -1394,22 +1688,22 @@ inline void DrawMiniRotaryKnob(GpuContext& gpu, ID2D1DeviceContext* ctx, const M
     }
 }
 
-// Fluent 2 + Material Symbols Left Sidebar Navigation Item (with crisp left active pill)
+// Fluent 2 + Material Symbols Left Sidebar Navigation Item (with crisp left active pill & disabled state)
 inline void DrawSidebarNavItem(GpuContext& gpu, ID2D1DeviceContext* ctx, const D2D1_RECT_F& r,
-                               const std::wstring& label, NavIcon icon, bool active, bool hovered) {
-    if (active) {
+                               const std::wstring& label, NavIcon icon, bool active, bool hovered, bool enabled = true) {
+    if (enabled && active) {
         ctx->FillRoundedRectangle(D2D1::RoundedRect(r, 8.0f, 8.0f), gpu.Solid(theme::GoldDarkBg));
         // Fluent 2 left active indicator pill (3px wide)
         ctx->FillRoundedRectangle(
             D2D1::RoundedRect(D2D1::RectF(r.left, r.top + 8.0f, r.left + 3.0f, r.bottom - 8.0f), 1.5f, 1.5f),
             gpu.Solid(theme::Gold));
-    } else if (hovered) {
+    } else if (enabled && hovered) {
         ctx->FillRoundedRectangle(D2D1::RoundedRect(r, 8.0f, 8.0f), gpu.Solid(theme::BgSubCard));
     }
 
-    D2D1_COLOR_F fg = active ? (theme::IsLightMode() ? theme::TextPrimary : theme::TextPrimary)
-                    : (hovered ? theme::TextPrimary : theme::TextSecondary);
-    D2D1_COLOR_F ic_col = active ? theme::GoldBright : fg;
+    D2D1_COLOR_F fg = !enabled ? theme::TextDisabled
+                    : (active ? theme::TextPrimary : (hovered ? theme::TextPrimary : theme::TextSecondary));
+    D2D1_COLOR_F ic_col = !enabled ? theme::TextDisabled : (active ? theme::GoldBright : fg);
     float cy = (r.top + r.bottom) * 0.5f;
     float ix = r.left + 20.0f;
 
@@ -1418,9 +1712,9 @@ inline void DrawSidebarNavItem(GpuContext& gpu, ID2D1DeviceContext* ctx, const D
     else if (icon == NavIcon::Player)   ms = MsIcon::LibraryMusic;
     else if (icon == NavIcon::Home)     ms = MsIcon::Equalizer;
     else if (icon == NavIcon::Waveform) ms = MsIcon::Tune;
-    DrawMsIcon(gpu, ctx, ix, cy, 18.0f, ms, ic_col, active);
+    DrawMsIcon(gpu, ctx, ix, cy, 18.0f, ms, ic_col, active && enabled);
 
-    gpu.DrawTextEllipsis(label, active ? gpu.Fonts().ui_bold.Get() : gpu.Fonts().ui_med.Get(),
+    gpu.DrawTextEllipsis(label, (active && enabled) ? gpu.Fonts().ui_bold.Get() : gpu.Fonts().ui_med.Get(),
                          D2D1::RectF(r.left + 37.0f, r.top, r.right - 10.0f, r.bottom),
                          fg, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }

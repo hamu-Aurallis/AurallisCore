@@ -62,6 +62,9 @@ struct Preferences {
     bool player_unlimited_tracks = false;
     bool check_updates_on_startup = true;
     int ui_fps_limit = 120;                   // 60 | 120 | 144 | 165 | 240
+    int spectrum_max_khz = 20;                // 20 | 50
+    std::string vu_dial_style = "auto";       // "auto" | "obsidian" | "warm"
+    std::string lyrics_font_size = "medium";  // "small" | "medium" | "large" | "xlarge"
     bool light_mode = false;
     bool japanese = true;
     int sound_control_mode = 0;               // 0 = Easy (かんたん), 1 = Advanced (高度)
@@ -106,6 +109,13 @@ struct Preferences {
         return amp_enabled;
     }
 
+    float LyricsFontScale() const {
+        if (lyrics_font_size == "small") return 0.82f;
+        if (lyrics_font_size == "large") return 1.20f;
+        if (lyrics_font_size == "xlarge") return 1.42f;
+        return 1.00f;
+    }
+
     void Validate() {
         if (output_mode != "dsd" && output_mode != "pcm") output_mode = "dsd";
         if (input != "asio" && input != "loopback") input = "asio";
@@ -137,6 +147,13 @@ struct Preferences {
         if (ui_fps_limit != 60 && ui_fps_limit != 75 && ui_fps_limit != 90 &&
             ui_fps_limit != 120 && ui_fps_limit != 144)
             ui_fps_limit = 120;
+        if (spectrum_max_khz != 20 && spectrum_max_khz != 50)
+            spectrum_max_khz = 20;
+        if (vu_dial_style != "auto" && vu_dial_style != "obsidian" && vu_dial_style != "warm")
+            vu_dial_style = "auto";
+        if (lyrics_font_size != "small" && lyrics_font_size != "medium" &&
+            lyrics_font_size != "large" && lyrics_font_size != "xlarge")
+            lyrics_font_size = "medium";
         if (capture_device.empty()) capture_device = "default";
         buffer_ms = std::clamp(buffer_ms, 150, 2500);
         if (gpu_device.empty()) gpu_device = "auto";
@@ -202,6 +219,9 @@ struct Preferences {
         add(L"--1x"); add8(one_filter);
         add(L"--nx"); add8(nx_filter);
         add(L"--latency-ms"); add(std::to_wstring(buffer_ms));
+        if (spectrum_max_khz == 50) {
+            add(L"--spectrum-max-khz"); add(L"50");
+        }
         add(L"--volume-db"); add8(vol_buf);
         add(L"--live-control");
         if (auto_reconnect) add(L"--auto-reconnect");
@@ -304,6 +324,9 @@ struct Preferences {
                 else if (k == "player_unlimited_tracks") player_unlimited_tracks = (v == "1");
                 else if (k == "check_updates_on_startup") check_updates_on_startup = (v != "0");
                 else if (k == "ui_fps_limit") ui_fps_limit = std::stoi(v);
+                else if (k == "spectrum_max_khz") spectrum_max_khz = std::stoi(v);
+                else if (k == "vu_dial_style") vu_dial_style = v;
+                else if (k == "lyrics_font_size") lyrics_font_size = v;
                 else if (k == "light_mode") light_mode = (v == "1");
                 else if (k == "japanese") japanese = (v != "0");
                 else if (k == "sound_control_mode") { sound_control_mode = std::stoi(v); has_sc_mode = true; }
@@ -361,6 +384,9 @@ struct Preferences {
           << "player_unlimited_tracks=" << (player_unlimited_tracks ? 1 : 0) << "\n"
           << "check_updates_on_startup=" << (check_updates_on_startup ? 1 : 0) << "\n"
           << "ui_fps_limit=" << ui_fps_limit << "\n"
+          << "spectrum_max_khz=" << spectrum_max_khz << "\n"
+          << "vu_dial_style=" << vu_dial_style << "\n"
+          << "lyrics_font_size=" << lyrics_font_size << "\n"
           << "light_mode=" << (light_mode ? 1 : 0) << "\n"
           << "japanese=" << (japanese ? 1 : 0) << "\n"
           << "sound_control_mode=" << sound_control_mode << "\n"

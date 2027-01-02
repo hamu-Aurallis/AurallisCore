@@ -38,6 +38,7 @@ struct FullscreenLayout {
     D2D1_RECT_F spec_rect{};
     D2D1_RECT_F title_rect{};
     D2D1_RECT_F waveform_btn{};
+    D2D1_RECT_F vu_btn{};
     D2D1_RECT_F subtitle_rect{};
     D2D1_RECT_F badge_rect{};
     D2D1_RECT_F seek_rect{};
@@ -54,6 +55,7 @@ struct FullscreenLayout {
     D2D1_RECT_F refresh_btn{};
     D2D1_RECT_F source_badge{};
     D2D1_RECT_F list_clip{};
+    float lyrics_anchor_y = 0.0f;
     bool show_spectrum = false;
     bool embedded = false;
 };
@@ -68,6 +70,28 @@ struct ListScrollbar {
 constexpr float kLyricRowH = 50.0f;
 constexpr float kPlainLyricRowH = 32.0f;
 constexpr float kQueueRowH = 52.0f;
+
+inline float ComputeLyricRowH(float font_scale) {
+    return std::round(kLyricRowH * std::clamp(font_scale, 0.70f, 1.60f));
+}
+
+inline float ComputePlainLyricRowH(float font_scale) {
+    return std::round(kPlainLyricRowH * std::clamp(font_scale, 0.70f, 1.60f));
+}
+
+// Exact vertical anchor offset inside list_clip fixed to the non-dock artwork vertical center
+inline float ComputeLyricsAnchorOffset(const FullscreenLayout& f, float row_h) {
+    float view_h = std::max(row_h, theme::RectH(f.list_clip));
+    float anchor_y = (f.lyrics_anchor_y > 1.0f) ? f.lyrics_anchor_y : ((f.art_rect.top + f.art_rect.bottom) * 0.5f);
+    float rel = anchor_y - f.list_clip.top;
+    float lo = row_h * 0.5f;
+    float hi = std::max(lo, view_h - row_h * 0.5f);
+    return std::clamp(rel, lo, hi);
+}
+
+inline float ComputeLyricsPadTop(const FullscreenLayout& f, float row_h) {
+    return ComputeLyricsAnchorOffset(f, row_h) - row_h * 0.5f;
+}
 
 // =========================================================================
 // Crisp Vector Micro-Icons
@@ -125,15 +149,17 @@ inline ListScrollbar ComputeListScrollbar(const D2D1_RECT_F& clip, float scroll_
     return sb;
 }
 
-inline float ComputeLyricsTotalHeight(const TrackLyrics& lyr, bool has_lyrics, float view_h) {
+inline float ComputeLyricsTotalHeight(const TrackLyrics& lyr, bool has_lyrics, float view_h, float font_scale = 1.0f) {
     if (!has_lyrics) return 0.0f;
     if (lyr.is_synced) {
-        float pad = view_h * 0.36f;
-        return pad + static_cast<float>(lyr.synced_lines.size()) * kLyricRowH + pad;
+        if (lyr.synced_lines.empty()) return view_h;
+        float row_h = ComputeLyricRowH(font_scale);
+        // Exact total height so max_scroll = (n - 1) * row_h, allowing BOTH line 0 and the final line to center on artwork!
+        return view_h + static_cast<float>(lyr.synced_lines.size() - 1) * row_h;
     }
     int lines = 1;
     for (wchar_t c : lyr.plain_text) if (c == L'\n') ++lines;
-    return 28.0f + static_cast<float>(lines) * kPlainLyricRowH;
+    return 28.0f + static_cast<float>(lines) * ComputePlainLyricRowH(font_scale);
 }
 
 inline MiniPlayerLayout ComputeMiniPlayerLayout(const D2D1_RECT_F& footer_rect, float left_limit, float right_limit) {
@@ -208,7 +234,14 @@ inline FullscreenLayout ComputeFullscreenLayout(const D2D1_RECT_F& canvas, float
     float left_cx = left_x0 + left_w * 0.5f;
 
     float info_h = 84.0f;
-    float spec_h = show_spectrum ? std::clamp(content_h * 0.17f, 88.0f, 124.0f) : 0.0f;
+    // Always compute baseline artwork center (as if no inline spectrum/VU dock is shown)
+    // so synced lyrics stay fixed at the true vertical center and NEVER jump upward when toggling Spectrum/VU!
+    float base_max_art = std::min(left_w - 12.0f, content_h - info_h - 28.0f);
+    float base_art_sz  = std::clamp(base_max_art, 160.0f, 380.0f);
+    float base_start_y = content_t + std::max(0.0f, (content_h - (base_art_sz + 20.0f + info_h)) * 0.44f);
+    f.lyrics_anchor_y  = base_start_y + base_art_sz * 0.5f;
+
+    float spec_h = show_spectrum ? std::clamp(content_h * 0.175f, 96.0f, 128.0f) : 0.0f;
     float spec_gap = show_spectrum ? 16.0f : 0.0f;
     float max_art = std::min(left_w - 12.0f, content_h - info_h - spec_h - spec_gap - 28.0f);
     float art_sz = std::clamp(max_art, 160.0f, 380.0f);
@@ -225,8 +258,9 @@ inline FullscreenLayout ComputeFullscreenLayout(const D2D1_RECT_F& canvas, float
     float cx1 = f.art_rect.right;
     float iy = f.art_rect.bottom + 20.0f;
     float btn_sz = 32.0f;
-    f.waveform_btn  = D2D1::RectF(cx1 - btn_sz, iy + 2.0f, cx1, iy + 2.0f + btn_sz);
-    f.fav_btn       = D2D1::RectF(f.waveform_btn.left - 6.0f - btn_sz, iy + 2.0f, f.waveform_btn.left - 6.0f, iy + 2.0f + btn_sz);
+    f.vu_btn        = D2D1::RectF(cx1 - btn_sz, iy + 2.0f, cx1, iy + 2.0f + btn_sz);
+    f.waveform_btn  = D2D1::RectF(f.vu_btn.left - 4.0f - btn_sz, iy + 2.0f, f.vu_btn.left - 4.0f, iy + 2.0f + btn_sz);
+    f.fav_btn       = D2D1::RectF(f.waveform_btn.left - 4.0f - btn_sz, iy + 2.0f, f.waveform_btn.left - 4.0f, iy + 2.0f + btn_sz);
     f.title_rect    = D2D1::RectF(cx0, iy, f.fav_btn.left - 8.0f, iy + 34.0f);
     f.subtitle_rect = D2D1::RectF(cx0, iy + 36.0f, cx1, iy + 58.0f);
     f.badge_rect    = D2D1::RectF(cx0, iy + 60.0f, cx1, iy + 80.0f);
@@ -268,6 +302,9 @@ struct FullscreenDrawState {
     int repeat_mode = 0;
     bool is_favorite = false;
     bool show_spectrum = false;
+    bool show_vu = false;
+    bool vu_warm_dial = false;
+    int spectrum_max_khz = 20;
     bool show_detail = false;
     const SpectrumState* spectrum = nullptr;
     std::string state_kind;
@@ -281,6 +318,7 @@ struct FullscreenDrawState {
     TrackLyrics lyrics{};
     float lyrics_scroll_y = 0.0f;
     float lyrics_focus_idx = -1.0f;
+    float lyrics_font_scale = 1.0f;
     float queue_scroll_y = 0.0f;
     const std::vector<TrackInfo>* queue = nullptr;
     int queue_playing_idx = -1;
@@ -501,7 +539,7 @@ inline void DrawFullscreenNowPlaying(GpuContext& gpu, ID2D1DeviceContext* ctx,
         }
     }
 
-    // Favorite Heart Button & Spectrum Waveform Toggle Button
+    // Favorite Heart Button, Spectrum Waveform Button & Analog VU Meter Toggle Button
     {
         bool hov = (st.hover_id == 717);
         float cx = (f.fav_btn.left + f.fav_btn.right) * 0.5f;
@@ -521,10 +559,24 @@ inline void DrawFullscreenNowPlaying(GpuContext& gpu, ID2D1DeviceContext* ctx,
         widgets::DrawMsIcon(gpu, ctx, cx, cy, 17.5f, widgets::MsIcon::GraphicEq,
                             st.show_spectrum ? theme::GoldBright : (w_hov ? theme::TextPrimary : theme::TextSecondary), false);
     }
+    {
+        bool v_hov = (st.hover_id == 723);
+        float cx = (f.vu_btn.left + f.vu_btn.right) * 0.5f;
+        float cy = (f.vu_btn.top + f.vu_btn.bottom) * 0.5f;
+        if (st.show_vu) {
+            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 16.0f, 16.0f), gpu.Solid(theme::GoldDarkBg));
+        } else if (v_hov) {
+            ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 16.0f, 16.0f), gpu.Solid(theme::BgSubCard));
+        }
+        widgets::DrawMsIcon(gpu, ctx, cx, cy, 18.0f, widgets::MsIcon::VuMeter,
+                            st.show_vu ? theme::GoldBright : (v_hov ? theme::TextPrimary : theme::TextSecondary), false);
+    }
 
-    // Optional Sleek Inline 32-Band OLED Spectrum directly below track typography
-    if (st.show_spectrum && st.spectrum) {
-        widgets::DrawSpectrumOled(gpu, ctx, f.spec_rect, *st.spectrum, st.state_kind, true);
+    // Optional Inline Dock directly below track typography: 32-Band OLED Spectrum OR Twin Analog VU Meter
+    if (st.show_vu && st.spectrum) {
+        widgets::DrawAnalogVuMeterPair(gpu, ctx, f.spec_rect, *st.spectrum, st.vu_warm_dial);
+    } else if (st.show_spectrum && st.spectrum) {
+        widgets::DrawSpectrumOled(gpu, ctx, f.spec_rect, *st.spectrum, st.state_kind, true, st.spectrum_max_khz);
     }
 
     // =========================================================================
@@ -555,24 +607,26 @@ inline void DrawFullscreenNowPlaying(GpuContext& gpu, ID2D1DeviceContext* ctx,
                                  gpu.Fonts().ui_med.Get(), f.list_clip, theme::TextMuted,
                                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         } else {
-            float total_h = ComputeLyricsTotalHeight(st.lyrics, st.has_lyrics, view_h);
+            float row_h = ComputeLyricRowH(st.lyrics_font_scale);
+            float plain_row_h = ComputePlainLyricRowH(st.lyrics_font_scale);
+            float total_h = ComputeLyricsTotalHeight(st.lyrics, st.has_lyrics, view_h, st.lyrics_font_scale);
             ListScrollbar sb = ComputeListScrollbar(f.list_clip, st.lyrics_scroll_y, total_h);
             float right_e = f.list_clip.right - (sb.visible ? 16.0f : 4.0f);
 
             if (st.lyrics.is_synced) {
                 int active_idx = FindActiveLyricIndex(st.lyrics, st.pos_sec);
                 float focus_idx = (st.lyrics_focus_idx >= 0.0f) ? st.lyrics_focus_idx : static_cast<float>(active_idx);
-                float pad_top = view_h * 0.36f;
+                float pad_top = ComputeLyricsPadTop(f, row_h);
                 int n = static_cast<int>(st.lyrics.synced_lines.size());
                 D2D1_MATRIX_3X2_F saved_xf{};
                 ctx->GetTransform(&saved_xf);
                 for (int i = 0; i < n; ++i) {
-                    float y = f.list_clip.top + pad_top + i * kLyricRowH - st.lyrics_scroll_y;
-                    if (y + kLyricRowH < f.list_clip.top - 10.0f) continue;
+                    float y = f.list_clip.top + pad_top + i * row_h - st.lyrics_scroll_y;
+                    if (y + row_h < f.list_clip.top - 10.0f) continue;
                     if (y > f.list_clip.bottom + 10.0f) break;
 
                     // Soft vertical edge fade (mimics CSS linear-gradient mask over blurred artwork!)
-                    float cy = y + kLyricRowH * 0.5f;
+                    float cy = y + row_h * 0.5f;
                     float edge_fade = 1.0f;
                     float fade_zone = std::min(68.0f, view_h * 0.16f);
                     if (cy - f.list_clip.top < fade_zone) {
@@ -593,10 +647,10 @@ inline void DrawFullscreenNowPlaying(GpuContext& gpu, ID2D1DeviceContext* ctx,
                     float a = std::clamp(base_alpha * edge_fade, 0.0f, 1.0f);
                     D2D1_COLOR_F col = D2D1::ColorF(theme::TextPrimary.r, theme::TextPrimary.g, theme::TextPrimary.b, a);
 
-                    float scale = 0.74f + 0.26f * emph; // Smooth continuous 16.65dip <-> 22.5dip
+                    float scale = 0.74f + 0.26f * emph;
                     float tx_left = f.list_clip.left + 2.0f;
                     float tx_right = right_e - (is_hov ? 62.0f : 4.0f);
-                    D2D1_RECT_F tr = D2D1::RectF(tx_left, y, tx_right, y + kLyricRowH);
+                    D2D1_RECT_F tr = D2D1::RectF(tx_left, y, tx_right, y + row_h);
 
                     ctx->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale, D2D1::Point2F(tx_left, cy)) * saved_xf);
                     gpu.DrawTextEllipsis(st.lyrics.synced_lines[static_cast<size_t>(i)].text,
@@ -607,7 +661,7 @@ inline void DrawFullscreenNowPlaying(GpuContext& gpu, ID2D1DeviceContext* ctx,
                     if (is_hov) {
                         gpu.DrawTextEllipsis(TrackInfo::FormatTime(st.lyrics.synced_lines[static_cast<size_t>(i)].time_sec),
                                              gpu.Fonts().mono_small.Get(),
-                                             D2D1::RectF(right_e - 58.0f, y, right_e - 4.0f, y + kLyricRowH),
+                                             D2D1::RectF(right_e - 58.0f, y, right_e - 4.0f, y + row_h),
                                              theme::Gold, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                     }
                 }
@@ -623,11 +677,11 @@ inline void DrawFullscreenNowPlaying(GpuContext& gpu, ID2D1DeviceContext* ctx,
                     p = nl + 1;
                 }
                 for (int i = 0; i < static_cast<int>(lines.size()); ++i) {
-                    float y = f.list_clip.top + 14.0f + i * kPlainLyricRowH - st.lyrics_scroll_y;
-                    if (y + kPlainLyricRowH < f.list_clip.top) continue;
+                    float y = f.list_clip.top + 14.0f + i * plain_row_h - st.lyrics_scroll_y;
+                    if (y + plain_row_h < f.list_clip.top) continue;
                     if (y > f.list_clip.bottom) break;
                     gpu.DrawTextEllipsis(lines[static_cast<size_t>(i)], gpu.Fonts().lyric_near.Get(),
-                                         D2D1::RectF(f.list_clip.left + 2.0f, y, right_e - 4.0f, y + kPlainLyricRowH),
+                                         D2D1::RectF(f.list_clip.left + 2.0f, y, right_e - 4.0f, y + plain_row_h),
                                          theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 }
             }

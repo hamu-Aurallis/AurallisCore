@@ -3,6 +3,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -10,8 +11,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "theme.hpp"
 
@@ -1543,6 +1546,716 @@ struct AlbumGroup {
     std::vector<int> track_indices;
     bool is_hires = false;
     bool is_dsd = false;
+};
+
+// =========================================================================
+// Persistent Library Metadata Cache & Fast Incremental Delta Scanner
+// =========================================================================
+struct FileStat {
+    uint64_t size = 0;
+    int64_t mtime = 0;
+    bool valid = false;
+};
+
+inline FileStat QueryFileStat(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return {};
+    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return {};
+    FileStat st;
+    st.size = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow);
+    st.mtime = (static_cast<int64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+               static_cast<int64_t>(fad.ftLastWriteTime.dwLowDateTime);
+    st.valid = true;
+    return st;
+}
+
+inline bool HasExtensionInsensitive(const wchar_t* name, const wchar_t* dot_ext) {
+    if (!name || !dot_ext) return false;
+    const wchar_t* dot = std::wcsrchr(name, L'.');
+    if (!dot) return false;
+    return _wcsicmp(dot, dot_ext) == 0;
+}
+
+inline bool IsCueFilename(const wchar_t* name) {
+    return HasExtensionInsensitive(name, L".cue");
+}
+
+inline bool IsSupportedAudioFilename(const wchar_t* name) {
+    if (!name) return false;
+    const wchar_t* dot = std::wcsrchr(name, L'.');
+    if (!dot) return false;
+    return _wcsicmp(dot, L".flac") == 0 || _wcsicmp(dot, L".wav") == 0 || _wcsicmp(dot, L".wave") == 0 ||
+           _wcsicmp(dot, L".dsf") == 0 || _wcsicmp(dot, L".dff") == 0 ||
+           _wcsicmp(dot, L".aif") == 0 || _wcsicmp(dot, L".aiff") == 0 || _wcsicmp(dot, L".aifc") == 0 ||
+           _wcsicmp(dot, L".mp3") == 0 || _wcsicmp(dot, L".m4a") == 0 || _wcsicmp(dot, L".mp4") == 0 ||
+           _wcsicmp(dot, L".aac") == 0 || _wcsicmp(dot, L".wma") == 0 ||
+           _wcsicmp(dot, L".ogg") == 0 || _wcsicmp(dot, L".opus") == 0;
+}
+
+inline bool TracksVisuallyEqual(const std::vector<TrackInfo>& a, const std::vector<TrackInfo>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const auto& x = a[i];
+        const auto& y = b[i];
+        if (x.track_number != y.track_number ||
+            x.sample_rate != y.sample_rate ||
+            x.bit_depth != y.bit_depth ||
+            x.is_cue_track != y.is_cue_track ||
+            std::fabs(x.duration_sec - y.duration_sec) > 0.05 ||
+            std::fabs(x.cue_start_sec - y.cue_start_sec) > 0.01 ||
+            std::fabs(x.cue_end_sec - y.cue_end_sec) > 0.01 ||
+            x.file_path != y.file_path ||
+            x.title != y.title ||
+            x.artist != y.artist ||
+            x.album != y.album ||
+            x.codec != y.codec) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct CachedCueBacking {
+    std::wstring path_key;
+    uint64_t size = 0;
+    int64_t mtime = 0;
+};
+
+struct CachedFileEntry {
+    uint64_t file_size = 0;
+    int64_t mtime = 0;
+    bool is_cue = false;
+    std::vector<CachedCueBacking> cue_backings;
+    std::vector<TrackInfo> tracks;
+};
+
+struct CachedFolderSnapshot {
+    bool hit_limit = false;
+    bool unlimited = false;
+    std::vector<std::wstring> file_keys;
+};
+
+class LibraryMetadataCache {
+public:
+    static constexpr uint32_t kMagic = 0x434C4341u; // "ACLC"
+    static constexpr uint32_t kVersion = 2u;
+
+    bool Load(const std::wstring& path) {
+        std::ifstream f(std::filesystem::path(path), std::ios::binary);
+        if (!f) return false;
+        f.seekg(0, std::ios::end);
+        std::streamoff fsz = f.tellg();
+        if (fsz < 16 || fsz > 128 * 1024 * 1024) return false;
+        f.seekg(0, std::ios::beg);
+        std::vector<uint8_t> buf(static_cast<size_t>(fsz));
+        if (!f.read(reinterpret_cast<char*>(buf.data()), fsz)) return false;
+
+        size_t pos = 0;
+        auto rd_u8 = [&](uint8_t& out) -> bool {
+            if (pos + 1 > buf.size()) return false;
+            out = buf[pos++];
+            return true;
+        };
+        auto rd_u32 = [&](uint32_t& out) -> bool {
+            if (pos + 4 > buf.size()) return false;
+            std::memcpy(&out, buf.data() + pos, 4);
+            pos += 4;
+            return true;
+        };
+        auto rd_i32 = [&](int32_t& out) -> bool {
+            if (pos + 4 > buf.size()) return false;
+            std::memcpy(&out, buf.data() + pos, 4);
+            pos += 4;
+            return true;
+        };
+        auto rd_u64 = [&](uint64_t& out) -> bool {
+            if (pos + 8 > buf.size()) return false;
+            std::memcpy(&out, buf.data() + pos, 8);
+            pos += 8;
+            return true;
+        };
+        auto rd_i64 = [&](int64_t& out) -> bool {
+            if (pos + 8 > buf.size()) return false;
+            std::memcpy(&out, buf.data() + pos, 8);
+            pos += 8;
+            return true;
+        };
+        auto rd_f64 = [&](double& out) -> bool {
+            if (pos + 8 > buf.size()) return false;
+            std::memcpy(&out, buf.data() + pos, 8);
+            pos += 8;
+            return true;
+        };
+        auto rd_wstr = [&](std::wstring& out) -> bool {
+            uint32_t len = 0;
+            if (!rd_u32(len) || len > 32768u || pos + len > buf.size()) return false;
+            if (len == 0) { out.clear(); return true; }
+            std::string u8(reinterpret_cast<const char*>(buf.data() + pos), len);
+            pos += len;
+            out = theme::Utf8ToWide(u8);
+            return true;
+        };
+
+        uint32_t magic = 0, ver = 0, file_cnt = 0, folder_cnt = 0;
+        if (!rd_u32(magic) || !rd_u32(ver) || magic != kMagic || ver != kVersion) return false;
+        if (!rd_u32(file_cnt) || file_cnt > 500000u) return false;
+
+        std::unordered_map<std::wstring, CachedFileEntry> loaded_files;
+        loaded_files.reserve(file_cnt);
+        for (uint32_t i = 0; i < file_cnt; ++i) {
+            std::wstring key;
+            CachedFileEntry ent;
+            uint8_t flags = 0;
+            uint32_t bcnt = 0, tcnt = 0;
+            if (!rd_wstr(key) || !rd_u64(ent.file_size) || !rd_i64(ent.mtime) || !rd_u8(flags)) return false;
+            ent.is_cue = (flags & 1u) != 0;
+            if (!rd_u32(bcnt) || bcnt > 256u) return false;
+            ent.cue_backings.resize(bcnt);
+            for (uint32_t b = 0; b < bcnt; ++b) {
+                if (!rd_wstr(ent.cue_backings[b].path_key) ||
+                    !rd_u64(ent.cue_backings[b].size) ||
+                    !rd_i64(ent.cue_backings[b].mtime)) return false;
+            }
+            if (!rd_u32(tcnt) || tcnt > 512u) return false;
+            ent.tracks.resize(tcnt);
+            for (uint32_t t = 0; t < tcnt; ++t) {
+                auto& tr = ent.tracks[t];
+                int32_t tn = 0, sr = 0, bd = 0, br = 0;
+                uint8_t tflags = 0;
+                if (!rd_wstr(tr.file_path) || !rd_wstr(tr.title) || !rd_wstr(tr.artist) || !rd_wstr(tr.album) ||
+                    !rd_i32(tn) || !rd_f64(tr.duration_sec) || !rd_i32(sr) || !rd_i32(bd) || !rd_i32(br) ||
+                    !rd_wstr(tr.codec) || !rd_wstr(tr.cue_path) ||
+                    !rd_f64(tr.cue_start_sec) || !rd_f64(tr.cue_end_sec) || !rd_u8(tflags)) return false;
+                tr.track_number = tn;
+                tr.sample_rate = sr;
+                tr.bit_depth = bd;
+                tr.bitrate_kbps = br;
+                tr.is_cue_track = (tflags & 1u) != 0;
+            }
+            loaded_files.emplace(std::move(key), std::move(ent));
+        }
+
+        if (!rd_u32(folder_cnt) || folder_cnt > 10000u) return false;
+        std::unordered_map<std::wstring, CachedFolderSnapshot> loaded_folders;
+        loaded_folders.reserve(folder_cnt);
+        for (uint32_t i = 0; i < folder_cnt; ++i) {
+            std::wstring fkey;
+            CachedFolderSnapshot snap;
+            uint8_t fflags = 0;
+            uint32_t kcnt = 0;
+            if (!rd_wstr(fkey) || !rd_u8(fflags) || !rd_u32(kcnt) || kcnt > 200000u) return false;
+            snap.hit_limit = (fflags & 1u) != 0;
+            snap.unlimited = (fflags & 2u) != 0;
+            snap.file_keys.resize(kcnt);
+            for (uint32_t k = 0; k < kcnt; ++k) {
+                if (!rd_wstr(snap.file_keys[k])) return false;
+            }
+            loaded_folders.emplace(std::move(fkey), std::move(snap));
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        files_ = std::move(loaded_files);
+        folders_ = std::move(loaded_folders);
+        return true;
+    }
+
+    bool Save(const std::wstring& path) const {
+        std::vector<uint8_t> buf;
+        auto wr_raw = [&](const void* p, size_t n) {
+            const auto* b = static_cast<const uint8_t*>(p);
+            buf.insert(buf.end(), b, b + n);
+        };
+        auto wr_u8 = [&](uint8_t v) { buf.push_back(v); };
+        auto wr_u32 = [&](uint32_t v) { wr_raw(&v, 4); };
+        auto wr_i32 = [&](int32_t v) { wr_raw(&v, 4); };
+        auto wr_u64 = [&](uint64_t v) { wr_raw(&v, 8); };
+        auto wr_i64 = [&](int64_t v) { wr_raw(&v, 8); };
+        auto wr_f64 = [&](double v) { wr_raw(&v, 8); };
+        auto wr_wstr = [&](const std::wstring& ws) {
+            std::string u8 = theme::WideToUtf8(ws);
+            uint32_t len = static_cast<uint32_t>(std::min<size_t>(u8.size(), 32768u));
+            wr_u32(len);
+            if (len > 0) wr_raw(u8.data(), len);
+        };
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            buf.reserve(files_.size() * 220 + folders_.size() * 64 + 64);
+            wr_u32(kMagic);
+            wr_u32(kVersion);
+            wr_u32(static_cast<uint32_t>(files_.size()));
+            for (const auto& [key, ent] : files_) {
+                wr_wstr(key);
+                wr_u64(ent.file_size);
+                wr_i64(ent.mtime);
+                wr_u8(ent.is_cue ? 1u : 0u);
+                wr_u32(static_cast<uint32_t>(ent.cue_backings.size()));
+                for (const auto& b : ent.cue_backings) {
+                    wr_wstr(b.path_key);
+                    wr_u64(b.size);
+                    wr_i64(b.mtime);
+                }
+                wr_u32(static_cast<uint32_t>(ent.tracks.size()));
+                for (const auto& tr : ent.tracks) {
+                    wr_wstr(tr.file_path);
+                    wr_wstr(tr.title);
+                    wr_wstr(tr.artist);
+                    wr_wstr(tr.album);
+                    wr_i32(static_cast<int32_t>(tr.track_number));
+                    wr_f64(tr.duration_sec);
+                    wr_i32(static_cast<int32_t>(tr.sample_rate));
+                    wr_i32(static_cast<int32_t>(tr.bit_depth));
+                    wr_i32(static_cast<int32_t>(tr.bitrate_kbps));
+                    wr_wstr(tr.codec);
+                    wr_wstr(tr.cue_path);
+                    wr_f64(tr.cue_start_sec);
+                    wr_f64(tr.cue_end_sec);
+                    wr_u8(tr.is_cue_track ? 1u : 0u);
+                }
+            }
+            wr_u32(static_cast<uint32_t>(folders_.size()));
+            for (const auto& [fkey, snap] : folders_) {
+                wr_wstr(fkey);
+                uint8_t ff = (snap.hit_limit ? 1u : 0u) | (snap.unlimited ? 2u : 0u);
+                wr_u8(ff);
+                wr_u32(static_cast<uint32_t>(snap.file_keys.size()));
+                for (const auto& fk : snap.file_keys) wr_wstr(fk);
+            }
+        }
+
+        std::filesystem::path dst(path);
+        std::error_code ec;
+        if (dst.has_parent_path()) std::filesystem::create_directories(dst.parent_path(), ec);
+        std::wstring tmp_path = path + L".tmp";
+        {
+            std::ofstream f(std::filesystem::path(tmp_path), std::ios::binary | std::ios::trunc);
+            if (!f) return false;
+            f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            if (!f.good()) return false;
+        }
+        if (!MoveFileExW(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tmp_path.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    bool HasFolderSnapshot(const std::wstring& folder) const {
+        std::wstring fkey = NormPathKey(folder);
+        std::wstring trimmed = fkey;
+        while (trimmed.size() > 3 && trimmed.back() == L'\\') trimmed.pop_back();
+        std::lock_guard<std::mutex> lk(mu_);
+        if (folders_.find(fkey) != folders_.end()) return true;
+        if (trimmed != fkey && folders_.find(trimmed) != folders_.end()) return true;
+        return false;
+    }
+
+    // Instant in-memory reconstruction of a previously scanned folder (0 disk I/O!)
+    bool TryBuildFolderFromCache(const std::wstring& folder,
+                                 std::vector<TrackInfo>& out_tracks,
+                                 bool& out_hit_limit) const {
+        out_tracks.clear();
+        out_hit_limit = false;
+        std::wstring fkey = NormPathKey(folder);
+        std::wstring trimmed = fkey;
+        while (trimmed.size() > 3 && trimmed.back() == L'\\') trimmed.pop_back();
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = folders_.find(fkey);
+        if (it == folders_.end() && trimmed != fkey) it = folders_.find(trimmed);
+        if (it == folders_.end()) return false;
+        const auto& snap = it->second;
+        out_hit_limit = snap.hit_limit;
+        out_tracks.reserve(snap.file_keys.size());
+        for (const auto& k : snap.file_keys) {
+            auto fit = files_.find(k);
+            if (fit == files_.end()) continue;
+            for (const auto& tr : fit->second.tracks) out_tracks.push_back(tr);
+        }
+        SortTracks(out_tracks);
+        return true;
+    }
+
+    // Remove cached folder snapshot when a root folder is deleted from the library
+    bool RemoveFolderSnapshot(const std::wstring& folder) {
+        std::wstring fkey = NormPathKey(folder);
+        while (fkey.size() > 3 && fkey.back() == L'\\') fkey.pop_back();
+        std::lock_guard<std::mutex> lk(mu_);
+        bool removed = false;
+        for (auto it = folders_.begin(); it != folders_.end(); ) {
+            std::wstring k = it->first;
+            while (k.size() > 3 && k.back() == L'\\') k.pop_back();
+            if (k == fkey || (k.size() > fkey.size() && k.rfind(fkey + L"\\", 0) == 0)) {
+                it = folders_.erase(it);
+                removed = true;
+            } else {
+                ++it;
+            }
+        }
+        return removed;
+    }
+
+    // Instant in-memory lookup for playlist preview (0 disk I/O!)
+    bool TryLookupTrackIdInMemory(const std::wstring& track_id, TrackInfo& out) const {
+        static const std::wstring kMarker = L"#track=";
+        auto pos = track_id.rfind(kMarker);
+        std::wstring base_key;
+        int want_trk = -1;
+        if (pos != std::wstring::npos) {
+            base_key = NormPathKey(track_id.substr(0, pos));
+            try { want_trk = std::stoi(track_id.substr(pos + kMarker.size())); } catch (...) { return false; }
+        } else {
+            base_key = NormPathKey(track_id);
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = files_.find(base_key);
+        if (it == files_.end() || it->second.tracks.empty()) return false;
+        if (want_trk >= 0) {
+            for (const auto& t : it->second.tracks) {
+                if (t.track_number == want_trk) { out = t; return true; }
+            }
+            return false;
+        }
+        out = it->second.tracks[0];
+        return true;
+    }
+
+    // Fast incremental stat-checked playlist track resolver (parses disk ONLY on cache miss / file change)
+    bool ResolveTrackIdCached(const std::wstring& track_id, TrackInfo& out, bool& out_cache_dirty) {
+        static const std::wstring kMarker = L"#track=";
+        auto pos = track_id.rfind(kMarker);
+        std::wstring base_path = (pos != std::wstring::npos) ? track_id.substr(0, pos) : track_id;
+        int want_trk = -1;
+        if (pos != std::wstring::npos) {
+            try { want_trk = std::stoi(track_id.substr(pos + kMarker.size())); } catch (...) { return false; }
+        }
+        FileStat st = QueryFileStat(base_path);
+        if (!st.valid) return false;
+        std::wstring base_key = NormPathKey(base_path);
+        const bool is_cue = IsCueFilename(base_path.c_str());
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = files_.find(base_key);
+            if (it != files_.end() && it->second.is_cue == is_cue &&
+                it->second.file_size == st.size && it->second.mtime == st.mtime) {
+                bool backings_ok = true;
+                if (is_cue) {
+                    for (const auto& b : it->second.cue_backings) {
+                        FileStat bst = QueryFileStat(b.path_key);
+                        if (!bst.valid || bst.size != b.size || bst.mtime != b.mtime) {
+                            backings_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (backings_ok && !it->second.tracks.empty()) {
+                    if (want_trk >= 0) {
+                        for (const auto& t : it->second.tracks) {
+                            if (t.track_number == want_trk) { out = t; return true; }
+                        }
+                        return false;
+                    }
+                    out = it->second.tracks[0];
+                    return true;
+                }
+            }
+        }
+
+        // Cache miss or modified file: parse only this file
+        CachedFileEntry fresh;
+        fresh.file_size = st.size;
+        fresh.mtime = st.mtime;
+        fresh.is_cue = is_cue;
+        std::filesystem::path bp(base_path);
+        if (is_cue) {
+            std::vector<std::wstring> claimed;
+            fresh.tracks = ParseCueFile(bp, &claimed);
+            for (const auto& cp : claimed) {
+                FileStat bst = QueryFileStat(cp);
+                fresh.cue_backings.push_back({ NormPathKey(cp), bst.size, bst.mtime });
+            }
+        } else {
+            fresh.tracks = ReadTracksForAudioFile(bp);
+        }
+
+        bool found = false;
+        if (!fresh.tracks.empty()) {
+            if (want_trk >= 0) {
+                for (const auto& t : fresh.tracks) {
+                    if (t.track_number == want_trk) { out = t; found = true; break; }
+                }
+            } else {
+                out = fresh.tracks[0];
+                found = true;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            files_[base_key] = std::move(fresh);
+        }
+        out_cache_dirty = true;
+        return found;
+    }
+
+    // Ultra-fast incremental delta scan using FindFirstFileExW (reuses unchanged cached files with 0 opens)
+    bool ScanFolderIncremental(const std::wstring& folder,
+                               bool unlim,
+                               const std::atomic<uint64_t>* cancel_gen,
+                               uint64_t my_gen,
+                               std::vector<TrackInfo>& out_tracks,
+                               bool& out_hit_limit,
+                               bool& out_cache_dirty,
+                               int& out_parsed_count) {
+        out_tracks.clear();
+        out_hit_limit = false;
+        out_cache_dirty = false;
+        out_parsed_count = 0;
+
+        auto cancelled = [&]() -> bool {
+            return cancel_gen && cancel_gen->load(std::memory_order_relaxed) != my_gen;
+        };
+
+        const int max_tracks = unlim ? 100000 : 3000;
+        const int max_depth = unlim ? 8 : 4;
+
+        struct DiscoveredFile {
+            std::wstring path;
+            std::wstring key;
+            uint64_t size = 0;
+            int64_t mtime = 0;
+        };
+        std::vector<DiscoveredFile> cue_files;
+        std::vector<DiscoveredFile> audio_files;
+        std::unordered_map<std::wstring, FileStat> audio_stats;
+
+        struct DirFrame {
+            std::wstring dir;
+            int depth = 0;
+        };
+        std::vector<DirFrame> stack;
+        stack.push_back({ folder, 0 });
+
+        while (!stack.empty()) {
+            if (cancelled()) return false;
+            DirFrame cur = std::move(stack.back());
+            stack.pop_back();
+
+            std::wstring base = cur.dir;
+            while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
+            std::wstring pattern = base + L"\\*";
+            if (pattern.size() >= 240 && pattern.rfind(L"\\\\?\\", 0) != 0) {
+                pattern = L"\\\\?\\" + pattern;
+            }
+
+            WIN32_FIND_DATAW fd{};
+            HANDLE h = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd,
+                                        FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+            if (h == INVALID_HANDLE_VALUE) continue;
+
+            std::vector<std::wstring> subdirs;
+            do {
+                if (cancelled()) { FindClose(h); return false; }
+                const wchar_t* name = fd.cFileName;
+                if (name[0] == L'.' && (name[1] == L'\0' || (name[1] == L'.' && name[2] == L'\0'))) continue;
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    if (cur.depth < max_depth && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                        subdirs.push_back(base + L"\\" + name);
+                    }
+                    continue;
+                }
+                const bool is_cue = IsCueFilename(name);
+                const bool is_aud = !is_cue && IsSupportedAudioFilename(name);
+                if (!is_cue && !is_aud) continue;
+
+                DiscoveredFile df;
+                df.path = base + L"\\" + name;
+                df.key = NormPathKey(df.path);
+                df.size = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | static_cast<uint64_t>(fd.nFileSizeLow);
+                df.mtime = (static_cast<int64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                           static_cast<int64_t>(fd.ftLastWriteTime.dwLowDateTime);
+                if (is_cue) {
+                    cue_files.push_back(std::move(df));
+                } else {
+                    audio_stats[df.key] = FileStat{ df.size, df.mtime, true };
+                    audio_files.push_back(std::move(df));
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+
+            // Push subdirectories in reverse alphabetical order so DFS visits alphabetically
+            std::sort(subdirs.begin(), subdirs.end(), [](const std::wstring& a, const std::wstring& b) {
+                return _wcsicmp(a.c_str(), b.c_str()) > 0;
+            });
+            for (auto& sd : subdirs) {
+                stack.push_back({ std::move(sd), cur.depth + 1 });
+            }
+        }
+
+        if (cancelled()) return false;
+
+        // Snapshot existing cache entries for lock-free reads during parsing
+        std::unordered_map<std::wstring, CachedFileEntry> local_updates;
+        std::unordered_set<std::wstring> cue_claimed;
+        std::vector<std::wstring> new_folder_keys;
+        new_folder_keys.reserve(cue_files.size() + audio_files.size());
+
+        auto try_get_cached = [&](const std::wstring& key, CachedFileEntry& out_ent) -> bool {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = files_.find(key);
+            if (it == files_.end()) return false;
+            out_ent = it->second;
+            return true;
+        };
+
+        // 1. Process external .cue sheets first
+        for (const auto& cf : cue_files) {
+            if (cancelled()) return false;
+            if (static_cast<int>(out_tracks.size()) >= max_tracks) { out_hit_limit = true; break; }
+
+            CachedFileEntry cached;
+            bool hit = false;
+            if (try_get_cached(cf.key, cached) && cached.is_cue &&
+                cached.file_size == cf.size && cached.mtime == cf.mtime) {
+                hit = true;
+                for (const auto& b : cached.cue_backings) {
+                    auto sit = audio_stats.find(b.path_key);
+                    FileStat bst = (sit != audio_stats.end()) ? sit->second : QueryFileStat(b.path_key);
+                    if (!bst.valid || bst.size != b.size || bst.mtime != b.mtime) {
+                        hit = false;
+                        break;
+                    }
+                }
+            }
+
+            if (hit) {
+                if (!cached.tracks.empty()) {
+                    for (const auto& b : cached.cue_backings) cue_claimed.insert(b.path_key);
+                    new_folder_keys.push_back(cf.key);
+                    for (const auto& ct : cached.tracks) {
+                        if (static_cast<int>(out_tracks.size()) >= max_tracks) { out_hit_limit = true; break; }
+                        out_tracks.push_back(ct);
+                    }
+                }
+            } else {
+                std::vector<std::wstring> claimed;
+                auto cts = ParseCueFile(std::filesystem::path(cf.path), &claimed);
+                ++out_parsed_count;
+                CachedFileEntry fresh;
+                fresh.file_size = cf.size;
+                fresh.mtime = cf.mtime;
+                fresh.is_cue = true;
+                for (const auto& cl : claimed) {
+                    std::wstring ck = NormPathKey(cl);
+                    cue_claimed.insert(ck);
+                    auto sit = audio_stats.find(ck);
+                    FileStat bst = (sit != audio_stats.end()) ? sit->second : QueryFileStat(cl);
+                    fresh.cue_backings.push_back({ ck, bst.size, bst.mtime });
+                }
+                if (!cts.empty()) {
+                    new_folder_keys.push_back(cf.key);
+                    for (const auto& ct : cts) {
+                        if (static_cast<int>(out_tracks.size()) >= max_tracks) { out_hit_limit = true; break; }
+                        out_tracks.push_back(ct);
+                    }
+                }
+                fresh.tracks = std::move(cts);
+                local_updates[cf.key] = std::move(fresh);
+                out_cache_dirty = true;
+            }
+        }
+
+        // 2. Process audio files (skipping any backing files already claimed by .cue sheets)
+        for (const auto& af : audio_files) {
+            if (cancelled()) return false;
+            if (static_cast<int>(out_tracks.size()) >= max_tracks) { out_hit_limit = true; break; }
+            if (cue_claimed.count(af.key)) continue;
+
+            CachedFileEntry cached;
+            bool hit = try_get_cached(af.key, cached) && !cached.is_cue &&
+                       cached.file_size == af.size && cached.mtime == af.mtime && !cached.tracks.empty();
+
+            if (hit) {
+                new_folder_keys.push_back(af.key);
+                for (const auto& at : cached.tracks) {
+                    if (static_cast<int>(out_tracks.size()) >= max_tracks) { out_hit_limit = true; break; }
+                    out_tracks.push_back(at);
+                }
+            } else {
+                auto ats = ReadTracksForAudioFile(std::filesystem::path(af.path));
+                ++out_parsed_count;
+                new_folder_keys.push_back(af.key);
+                for (const auto& at : ats) {
+                    if (static_cast<int>(out_tracks.size()) >= max_tracks) { out_hit_limit = true; break; }
+                    out_tracks.push_back(at);
+                }
+                CachedFileEntry fresh;
+                fresh.file_size = af.size;
+                fresh.mtime = af.mtime;
+                fresh.is_cue = false;
+                fresh.tracks = std::move(ats);
+                local_updates[af.key] = std::move(fresh);
+                out_cache_dirty = true;
+            }
+        }
+
+        if (cancelled()) return false;
+
+        SortTracks(out_tracks);
+
+        // Merge updates and folder snapshot into shared cache
+        std::wstring fkey = NormPathKey(folder);
+        std::unordered_set<std::wstring> active_keys(new_folder_keys.begin(), new_folder_keys.end());
+        std::vector<std::wstring> old_removed_keys;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& [k, v] : local_updates) {
+                files_[k] = std::move(v);
+            }
+            auto prev_it = folders_.find(fkey);
+            bool snap_changed = (prev_it == folders_.end()) ||
+                                (prev_it->second.hit_limit != out_hit_limit) ||
+                                (prev_it->second.unlimited != unlim) ||
+                                (prev_it->second.file_keys != new_folder_keys);
+            if (prev_it != folders_.end()) {
+                for (const auto& ok : prev_it->second.file_keys) {
+                    if (!active_keys.count(ok)) old_removed_keys.push_back(ok);
+                }
+            }
+            if (snap_changed) {
+                folders_[fkey] = CachedFolderSnapshot{ out_hit_limit, unlim, std::move(new_folder_keys) };
+                out_cache_dirty = true;
+            }
+        }
+        // Prune deleted files from files_ cache if they no longer exist on disk
+        if (!old_removed_keys.empty()) {
+            std::vector<std::wstring> truly_gone;
+            for (const auto& ok : old_removed_keys) {
+                if (GetFileAttributesW(ok.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    truly_gone.push_back(ok);
+                }
+            }
+            if (!truly_gone.empty()) {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (const auto& gk : truly_gone) files_.erase(gk);
+                out_cache_dirty = true;
+            }
+        }
+        return true;
+    }
+
+    static void SortTracks(std::vector<TrackInfo>& tracks) {
+        std::sort(tracks.begin(), tracks.end(), [](const TrackInfo& a, const TrackInfo& b) {
+            if (a.album != b.album) return a.album < b.album;
+            if (a.track_number != b.track_number) return a.track_number < b.track_number;
+            if (a.file_path != b.file_path) return a.file_path < b.file_path;
+            return a.cue_start_sec < b.cue_start_sec;
+        });
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::unordered_map<std::wstring, CachedFileEntry> files_;
+    std::unordered_map<std::wstring, CachedFolderSnapshot> folders_;
 };
 
 } // namespace audio_tags

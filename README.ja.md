@@ -2,7 +2,7 @@
 
 **[English (README.md)](README.md)** | **日本語**
 
-[![Version](https://img.shields.io/badge/release-v2.1.0-d4b06c?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v2.1.1-d4b06c?style=flat-square)](CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-1b2434?style=flat-square)](#動作要件)
 [![UI](https://img.shields.io/badge/UI-Native%20C%2B%2B20%20GPU-60a5fa?style=flat-square)](#aurallis-core-が追求した技術とこだわり)
 [![Precision](https://img.shields.io/badge/DSP-64--bit%20FP64%20%2F%20106--bit%20DD-7ab2f5?style=flat-square)](#aurallis-core-が追求した技術とこだわり)
@@ -45,7 +45,7 @@
 
 - **依存ゼロの完全ネイティブ C++20 GPU 支援 UI（`Direct3D 11` + `Direct2D 1.1` + `DirectWrite` + `DirectComposition`）**：
   - 従来の WinForms（.NET）を完全に廃止し、領域別 GPU オフスクリーンキャッシュ＋部分ダーティ矩形更新（`Present1`）を備えた純ネイティブ C++20 UI へ全面刷新。4K・150% DPI でも定常描画 **0.3〜0.5 ms** の滑らかさを実現しています。
-  - **ダークモード ＆ ライトモード（フロストホワイト＆パステル配色）** の即時切替、**60 / 75 / 90 / 120 / 144 fps** VSync 同期フレームレート切替、日英即時切替、最大 23.8 秒の超長尺フィルター遅延にも完全追従する **DAC ハードウェア消費クロック直結 32 バンド FFT スペアナ**、CNG SHA-256 検証付き GitHub Releases 自動アップデートを搭載。
+  - **ダークモード ＆ Airy Sky ライトモード** の即時切替、**60 / 75 / 90 / 120 / 144 fps** VSync 同期フレームレート切替、日英即時切替、最大 23.8 秒の超長尺フィルター遅延にも完全追従する **DAC ハードウェア消費クロック直結 32 バンド FFT スペアナ（標準 20 kHz / 広帯域 50 kHz 切替対応・50 kHz 時は 20 kHz を左から 2/3 に配置して超高帯域を広々表示）**、サイドバー上部へ統合した **Player / 外部入力（ASIO 入力）切替＆ステータスカード**（再生中ロック・外部入力時は Player 系 UI をグレーアウト）、CNG SHA-256 検証付き GitHub Releases 自動アップデートを搭載。
 - **全段 106-bit Double-Double（`DD106`）＆ 64-bit FP64 パイプライン**：
   - 詳細設定から **`64-bit FP64` / `106-bit Double-Double`** Pre-DSP を再生中も 12 ms クロスフェードでライブ切替可能。**`aura-wta-4m-106bit` / `aura-wta-8m-106bit` / `aura-wta-16m-106bit`**（最大 **1,677 万タップ**・イメージ抑圧 **`-260 dB`**・CUDA PTX / OpenCL 106-bit FDL GPU オフロード・後段 `DoubleRate::run_dd` まで 53-bit 丸めゼロ）と組み合わせることで、入力から変調器直前まで切れ目のない **`106-bit FULL`** 直結処理を実現します。
   - **8M / 16M タップ NUPOLS Sinc**（`aura-sinc-8m-nupols` / `aura-sinc-16m-nupols`）、通過域リップル `10⁻⁹ dB` 未満・阻止域 **`-220 dB`** 級の独自 `aura-*` フィルター群、ゼロ位相 HPSS 調波保護で過渡時の高域ポンピングを `0.00157 dB` まで抑えた非 LTI ハイブリッド **`aura-analog-adaptive-transient`** も収録。
@@ -54,7 +54,7 @@
   - HOME 各所・選択中フィルター／モジュレーターに **`ⓘ` インフォボタン**、選択ドロップダウン右側に **ひとこと説明**、詳細設定上部に 4 タブ構成の **「使い方ガイド」**（使い方ガイド／用語説明／フィルター説明／モジュレーター説明）を内蔵しています。
 - **内蔵ダイレクト音楽プレーヤー（`Aurallis Core Player` / `PLAYER` タブ）大幅強化**：
   - 仮想ドライバを経由せず **FLAC**（独自ネイティブ `dr_flac` によるビット完全 FP64 展開）、**DSF ＆ DFF（DSDIFF）**（`-220 dB` 級 Byte-LUT SIMD `DsdDecimator64`・緑色 `DSD` バッジ）、**WAV**（PCM・32/64-bit float）、**AIFF/AIFC**、**MP3**、**M4A (ALAC/AAC)**、**WMA**、**OGG** をそのまま 106-bit / FP64 パイプラインへ直結再生。
-  - **真の 0 サンプル・ギャップレス再生**、外部 `.cue` ＆ FLAC 埋め込み `CUESHEET` 区間再生（分割 FLAC 誤展開防止ガード付き）、**全画面 Now Playing**（50:50 中央分割・ジャケットブラー背景・32 バンド OLED スペアナ展開・ドラッグ＆ドロップ再生リスト編集）、**同期歌詞エンジン**（`.lrc` → 埋め込み → LRCLIB 自動取得・TV サイズ除外・行クリックシーク）、**お気に入り（`♥`）**・プレイリスト（M3U/M3U8）・ジャケット拡大縮小・`????` 破損タグ自動修復を搭載。
+  - **真の 0 サンプル・ギャップレス再生**、**永続メタデータキャッシュ**（`library_cache.bin` による起動時・フォルダ切替時の即時復元＋差分高速スキャン）、**展開式ライブラリ検索バー**（`Ctrl+F`・クリックで下方展開し曲名／アーティスト／アルバム／フォルダ絞り込み＋全フォルダ横断検索＋日本語 IME 対応）、外部 `.cue` ＆ FLAC 埋め込み `CUESHEET` 区間再生（分割 FLAC 誤展開防止ガード付き）、**全画面 Now Playing**（50:50 中央分割・ジャケットブラー背景・**32 バンド OLED スペアナ** ＆ **デュアル・アナログ VU メーター** 切替搭載［IEC 300ms 減衰バリスティクス・テーマ連動／オブシディアン黒／温白色クラシック文字盤を詳細設定から選択可］・ドラッグ＆ドロップ再生リスト編集）、**同期歌詞エンジン**（`.lrc` → 埋め込み → LRCLIB 自動取得・TV サイズ除外・曲終わりの最終行までジャケット中央へ完全整列・詳細設定から文字サイズ変更可・行クリックシーク）、**お気に入り（`♥`）**・プレイリスト（M3U/M3U8）・ジャケット拡大縮小・`????` 破損タグ自動修復を搭載。
 - **次世代 DSD モジュレーター ＆ PCM マルチビット・ノイズシェーパー**：
   - **先読みビーム探索トレリス変調器 `Aurallis7`**：最大 8 候補を並列追跡し 48〜64 ビット先を見通して最適化（DR20 **229 dB 超**・NFM 1 dB 未満・過負荷リセット 0 回）。純 AVX2 ハイブリッド版 **`Aurallis7-256/512-AVX2`**、2 次 Volterra ISI ＆ SCF OOB 最適化を施した **`Aurallis7-256/512-AKM*`**、100% パリティ整合マルチコア高速化（`4 / 6 / 8` スレッド）に対応。
   - **9 次 NTF 変調器 `SDM9`**（`sdm9-balanced`：DSD256 DR20 **`246.93 dB`**、`sdm9-precision-512`）および軽量 `SDM7` / `SDM5` を搭載。
@@ -76,7 +76,7 @@
 | **[REFERENCE_DSP.md](REFERENCE_DSP.md)** | 独自 `aura-*` フィルター・`Aurallis7` トレリス変調器・GPU／QoS 設計の技術仕様と実測監査データ |
 | **[FILTERS.md](FILTERS.md)** | 汎用多相 Sinc（`casc-sinc-*`）・長大 FFT Sinc（`sinc-64k〜16m`）・1 ループ ΔΣ 変調器の仕様 |
 | **[README.txt](README.txt)** | メモ帳でもすぐ読める簡易導入・操作ガイド |
-| **[CHANGELOG.md](CHANGELOG.md)** | リリース履歴・v2.1.0 全変更内容 |
+| **[CHANGELOG.md](CHANGELOG.md)** | リリース履歴・v2.1.1 全変更内容 |
 
 ### ファイル構成
 
@@ -105,7 +105,7 @@
 
 ### ステップ 1：ZIP を移動しないフォルダーへ展開する
 
-1. **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** から `AurallisCore-2.1.0-win-x64.zip` をダウンロードし、**右クリック →「プロパティ」** を開いて下部に「許可する」が出ていればチェックを入れて **「OK」** を押します。
+1. **[Releases](https://github.com/hamu-Aurallis/AurallisCore/releases/latest)** から `AurallisCore-2.1.1-win-x64.zip` をダウンロードし、**右クリック →「プロパティ」** を開いて下部に「許可する」が出ていればチェックを入れて **「OK」** を押します。
 2. `C:\Tools\AurallisCore` や `ドキュメント\AurallisCore` など、**あとから場所を移動しないフォルダー** へ展開します。
    - ※仮想ドライバーを登録すると `bin\AurallisCoreDriver.dll` の絶対パスが Windows へ記録されます。展開先をあとから移動した場合は、再登録を行ってください。
 
@@ -135,7 +135,7 @@
 
 1. 下部タブバーの **`PLAYER`** を開きます（`HOME` の外部出力が停止していることを確認）。
 2. 左ペインの **`フォルダ`** からローカル音楽フォルダーを追加し、**FLAC / DSF・DFF（DSD64〜512）/ WAV / AIFF / MP3 / M4A (ALAC/AAC) / WMA / OGG**（`.cue`・埋め込み `CUESHEET`・0 サンプルギャップレス対応）をそのまま高音質再生できます。
-3. 下部のミニプレーヤーをクリックすると **全画面 Now Playing** が開き、同期歌詞・32 バンド OLED スペアナ・ドラッグ並び替え対応の再生リストを利用できます。
+3. 下部のミニプレーヤーをクリックすると **全画面 Now Playing** が開き、ジャケット中央整列の同期歌詞（文字サイズ変更可）・32 バンド OLED スペアナ・デュアルアナログ VU メーター・ドラッグ並び替え対応の再生リストを利用できます。
 
 #### 方法 B：Qobuz・foobar2000・Roon などの外部プレーヤーから聴く（`HOME` タブ・仮想 ASIO ドライバ）
 
@@ -153,7 +153,7 @@ powershell -ExecutionPolicy Bypass -File .\Register-Driver.ps1 -Unregister
 
    > **ヒント**：仮想ドライバーを使わず、ブラウザ・通常アプリやライン入力の音をそのまま処理したい場合は、`詳細設定` タブの「入力」を **「WASAPI ループバック / 入力」** へ切り替え、任意の再生ループバックまたは録音デバイスを選択できます。
 
-2. `HOME` 右下の金色の **`開始`** ボタンを押し、状態バッジが **「入力待機」** になったことを確認します。
+2. サイドバー最上部の切替を **`ASIO 入力`** にし、金色の **`外部入力を開始`** ボタンを押して状態バッジが **「入力待機」** になったことを確認します（外部入力モード中は Player 向けメニューと下部再生バーがグレーアウトされます）。
 3. Qobuz・foobar2000・Roon などのプレーヤー側の出力設定で、ASIO デバイス **「Aurallis Core」** を選んで再生を開始します。
    - **初回再生時はアンプや DAC の音量を十分に絞った状態で**、DAC 本体の表示が意図した DSD / PCM レートに切り替わっていることを確認してください。
 
